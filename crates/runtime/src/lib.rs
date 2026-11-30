@@ -277,6 +277,17 @@ pub enum Chosen {
    Text(String),
 }
 
+/// The engine when no other thread holds it, for callers that must not wait.
+pub fn try_engine() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
+   STATE.get()?.js.try_lock().map_or_else(
+      |err| match err {
+         std::sync::TryLockError::Poisoned(poisoned) => Some(poisoned.into_inner()),
+         std::sync::TryLockError::WouldBlock => None,
+      },
+      Some,
+   )
+}
+
 pub fn engine() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
    Some(
       STATE

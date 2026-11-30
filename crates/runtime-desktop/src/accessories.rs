@@ -11,14 +11,20 @@ use std::{
       OnceLock,
       RwLock,
       atomic::{
+         AtomicBool,
          AtomicUsize,
          Ordering,
       },
       mpsc,
    },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
+use phoenix_runtime::js::Engine;
 use phoenix_sigs::locate::{
    message,
    settings,
@@ -126,6 +132,7 @@ pub fn set_active_count(count: usize) {
 }
 
 pub fn clear_cache() {
+   SLOW.store(false, Ordering::Relaxed);
    if let Ok(mut map) = CACHE.write() {
       map.clear();
    }
@@ -232,27 +239,59 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
 }
 
 fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
-   if let Ok(map) = CACHE.read()
-      && let Some(entry) = map.get(message_id)
-   {
-      return match entry {
-         CacheEntry::Pending => None,
-         CacheEntry::Ready(items) if items.is_empty() => None,
-         CacheEntry::Ready(items) => Some(items.clone()),
-      };
+   let cached = || match CACHE.read().ok()?.get(message_id)? {
+      CacheEntry::Ready(items) if !items.is_empty() => Some(items.clone()),
+      _ => None,
+   };
+   if CACHE.read().is_ok_and(|map| map.contains_key(message_id)) {
+      return cached();
    }
-   let should_queue = CACHE.write().is_ok_and(|mut map| {
+   let revision = CACHE.write().ok().and_then(|mut map| {
       if map.contains_key(message_id) {
-         return false;
+         return None;
       }
       map.insert(message_id, CacheEntry::Pending);
-      true
-   });
-   if should_queue {
+      map.revision(message_id)
+   })?;
+   let Some(items) = render_now(&SLOW, |engine| {
+      crate::js::ui::render_accessories(engine, message_id, revision)
+   }) else {
       let _ = ensure_worker().send(message_id);
+      return None;
+   };
+   // The body's tint was read earlier in this render, so a tint needs another.
+   let tinted = items.iter().any(|item| item.tint.is_some());
+   if publish(message_id, items, revision) && tinted {
+      invalidate_discord_windows();
    }
-   None
+   cached()
 }
+
+/// Whether message accessories took too long to render inline.
+static SLOW: AtomicBool = AtomicBool::new(false);
+
+/// Runs `render` on the calling render thread when the plugin engine is free,
+/// so the first frame shows what it draws without a forced redraw. `None`
+/// leaves it to a worker: when another thread holds the engine, or for good
+/// once one render takes over [`INLINE_BUDGET`] (until the plugins change).
+pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Option<T> {
+   if slow.load(Ordering::Relaxed) {
+      return None;
+   }
+   let engine = phoenix_runtime::try_engine()?;
+   let started = Instant::now();
+   let out = render(&engine);
+   drop(engine);
+   let took = started.elapsed();
+   if took > INLINE_BUDGET && !slow.swap(true, Ordering::Relaxed) {
+      log::warn!("desktop decorations: a render took {took:?}, rendering off the UI thread");
+   }
+   Some(out)
+}
+
+/// What one inline render may cost Discord's frame before renders move to
+/// workers.
+const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
 /// Fast read-only tint lookup for `build_body_detour` (called inside
 /// `MessageRow::render`). Cache misses are queued right afterward by
@@ -272,10 +311,34 @@ pub const fn argb_to_rgba(argb: u32) -> u32 {
    ((argb & 0x00FF_FFFF) << 8) | a
 }
 
-/// Requests an immediate GPUI re-render on all visible Discord windows so
-/// updated message accessories appear right away.
+/// Re-renders the Discord windows so changed decorations show. A forced
+/// redraw rebuilds every view on Discord's main thread, and decorations land
+/// in bursts (87 a second while a member list loads), so requests share one
+/// redraw at most every 100 ms, the first drawn right away.
 pub fn invalidate_discord_windows() {
-   crate::modal::force_redraw();
+   const GAP: Duration = Duration::from_millis(100);
+   static PENDING: AtomicBool = AtomicBool::new(false);
+   static WORKER: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+   if PENDING.swap(true, Ordering::AcqRel) {
+      return;
+   }
+   let worker = WORKER.get_or_init(|| {
+      let (tx, rx) = mpsc::channel::<()>();
+      let _ = std::thread::Builder::new()
+         .name("sunbird-redraw".to_owned())
+         .spawn(move || {
+            while rx.recv().is_ok() {
+               PENDING.store(false, Ordering::Release);
+               crate::modal::force_redraw();
+               std::thread::sleep(GAP);
+            }
+         });
+      tx
+   });
+   if worker.send(()).is_err() {
+      PENDING.store(false, Ordering::Release);
+      crate::modal::force_redraw();
+   }
 }
 
 /// The message id currently being rendered on this thread on macOS arm64.

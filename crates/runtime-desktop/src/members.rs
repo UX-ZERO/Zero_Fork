@@ -13,6 +13,7 @@ use std::{
       OnceLock,
       RwLock,
       atomic::{
+         AtomicBool,
          AtomicUsize,
          Ordering,
       },
@@ -27,6 +28,7 @@ use crate::{
    accessories::{
       RenderedAccessory,
       invalidate_discord_windows,
+      render_now,
    },
    cache::{
       BoundedCache,
@@ -75,6 +77,8 @@ pub struct Decorations {
    active: AtomicUsize,
    cache:  LazyLock<RwLock<BoundedCache<CacheEntry>>>,
    worker: OnceLock<mpsc::Sender<u64>>,
+   /// Whether renders took too long to run inline.
+   slow:   AtomicBool,
 }
 
 pub static MEMBERS: Decorations = Decorations::new(Place::Members);
@@ -88,6 +92,7 @@ impl Decorations {
          active: AtomicUsize::new(0),
          cache: LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES))),
          worker: OnceLock::new(),
+         slow: AtomicBool::new(false),
       }
    }
 
@@ -103,6 +108,7 @@ impl Decorations {
    }
 
    pub fn clear_cache(&self) {
+      self.slow.store(false, Ordering::Relaxed);
       if let Ok(mut map) = self.cache.write() {
          map.clear();
       }
@@ -144,6 +150,7 @@ impl Decorations {
             .name(name.to_owned())
             .spawn(move || {
                while let Ok(id) = rx.recv() {
+                  let mut any_drawn = false;
                   for uid in batch(id, &rx) {
                      if self.active.load(Ordering::Acquire) == 0 {
                         break;
@@ -166,9 +173,10 @@ impl Decorations {
                         map.replace_at(uid, revision, CacheEntry::Ready(items))
                            .is_some()
                      });
-                     if published && drawn {
-                        self.redraw();
-                     }
+                     any_drawn |= published && drawn;
+                  }
+                  if any_drawn {
+                     self.redraw();
                   }
                }
             });
@@ -193,10 +201,20 @@ impl Decorations {
          map.insert(user_id, CacheEntry::Pending);
          true
       });
-      if queue {
-         let _ = self.ensure_worker().send(user_id);
+      if !queue {
+         return None;
       }
-      None
+      let Some(mut items) = render_now(&self.slow, |engine| {
+         crate::js::ui::render_decorations(engine, self.place, user_id)
+      }) else {
+         let _ = self.ensure_worker().send(user_id);
+         return None;
+      };
+      items.sort_by_key(|a| a.priority);
+      if let Ok(mut map) = self.cache.write() {
+         map.insert(user_id, CacheEntry::Ready(items.clone()));
+      }
+      (!items.is_empty()).then_some(items)
    }
 }
 
