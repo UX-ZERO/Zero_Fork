@@ -489,6 +489,10 @@ pub fn swap_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Er
       if is_loader && host::machine(&record.name, &entry.data()?)? == loader.machine {
          entries.push(Entry::stored(record.name, &loader.bytes[..])?);
          swapped = true;
+      } else if record.name == icon_aliases::PATH
+         && let Some(data) = icon_aliases::restore(&entry.data()?)
+      {
+         entries.push(Entry::stored(record.name, data)?);
       } else {
          entries.push(entry);
       }
