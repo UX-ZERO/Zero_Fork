@@ -6,6 +6,8 @@ pub mod call_idle;
 #[cfg(desktop_locators)]
 pub mod build_expiry;
 #[cfg(desktop_locators)]
+pub mod calls;
+#[cfg(desktop_locators)]
 pub mod channel;
 #[cfg(desktop_locators)]
 pub mod chat;
@@ -24,9 +26,15 @@ pub mod fields;
 #[cfg(desktop_locators)]
 pub mod forward;
 #[cfg(desktop_locators)]
+pub mod gateway;
+#[cfg(desktop_locators)]
 pub mod header;
 #[cfg(desktop_locators)]
+pub mod http;
+#[cfg(desktop_locators)]
 pub mod image;
+#[cfg(desktop_locators)]
+pub mod macos;
 #[cfg(desktop_locators)]
 pub mod media_viewer;
 #[cfg(desktop_locators)]
@@ -37,9 +45,13 @@ pub mod menu;
 #[cfg(desktop_locators)]
 pub mod rail;
 #[cfg(desktop_locators)]
+pub mod reactions;
+#[cfg(desktop_locators)]
 pub mod ready;
 #[cfg(desktop_locators)]
 pub mod rows;
+#[cfg(desktop_locators)]
+pub mod scale_fade;
 #[cfg(desktop_locators)]
 pub mod scroll;
 #[cfg(desktop_locators)]
@@ -121,6 +133,87 @@ impl CodePatch {
       patch.shipped[..len].copy_from_slice(shipped);
       patch.patched[..len].copy_from_slice(patched);
       Ok(patch)
+   }
+}
+
+/// What the island in front of a hooked call hands its detour after the
+/// callee's own arguments, and what frame slots are read from.
+#[cfg(desktop_locators)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Frame {
+   /// A register of the caller: `rbp`, which Win64 frames address their slots
+   /// from, or a callee-saved register holding a pointer the detour reads.
+   Reg(#[serde(with = "register")] iced_x86::Register),
+   /// The caller's `rsp` at the call. System V frames address their slots
+   /// from it, keeping no frame pointer.
+   Stack,
+}
+
+/// A register by its `iced_x86` number, for saved locator results.
+#[cfg(desktop_locators)]
+mod register {
+   use iced_x86::Register;
+   use serde::{
+      Deserialize,
+      Deserializer,
+      Serializer,
+      de::Error,
+   };
+
+   #[expect(
+      clippy::trivially_copy_pass_by_ref,
+      reason = "serde's `with` passes the field by reference"
+   )]
+   pub fn serialize<S: Serializer>(register: &Register, serializer: S) -> Result<S::Ok, S::Error> {
+      serializer.serialize_u8(*register as u8)
+   }
+
+   pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Register, D::Error> {
+      let number = u8::deserialize(deserializer)?;
+      Register::values()
+         .find(|register| *register as u8 == number)
+         .ok_or_else(|| D::Error::custom(format!("no register {number}")))
+   }
+}
+
+#[cfg(desktop_locators)]
+impl Frame {
+   /// What `abi` builds address frame slots from.
+   #[must_use]
+   pub const fn of(abi: phoenix_hook::x86::Abi) -> Self {
+      match abi {
+         phoenix_hook::x86::Abi::Win64 => Self::Reg(iced_x86::Register::RBP),
+         phoenix_hook::x86::Abi::SysV => Self::Stack,
+      }
+   }
+
+   /// The island code putting this into `arg`: `mov arg, reg`, or `lea arg,
+   /// [rsp+8]`, since the call into the island pushed a return address.
+   #[must_use]
+   pub fn island(self, arg: iced_x86::Register) -> Vec<u8> {
+      let split = |register: iced_x86::Register| {
+         let number = u8::try_from(register.number()).unwrap_or(0);
+         (number & 7, number >> 3 & 1)
+      };
+      let (to, to_ext) = split(arg);
+      match self {
+         Self::Reg(from) => {
+            let (from, from_ext) = split(from);
+            vec![0x48 | from_ext << 2 | to_ext, 0x89, 0xC0 | from << 3 | to]
+         },
+         Self::Stack => vec![0x48 | to_ext << 2, 0x8D, 0x44 | to << 3, 0x24, 0x08],
+      }
+   }
+}
+
+/// The register as `disasm` prints it, like `rbp`.
+#[cfg(desktop_locators)]
+impl std::fmt::Display for Frame {
+   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      match self {
+         Self::Reg(register) => f.write_str(&format!("{register:?}").to_lowercase()),
+         Self::Stack => f.write_str("rsp"),
+      }
    }
 }
 
@@ -412,6 +505,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "quick reaction take",
+      families: DESKTOP,
+      run:      |ix| reactions::quick_reaction_take(ix).map(|at| format!("{at:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "call buttons",
+      families: DESKTOP,
+      run:      |ix| calls::call_buttons(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "sticker send",
       families: DESKTOP,
       run:      |ix| sticker::sticker_send(ix).and_then(|func| hookable(ix, func)),
@@ -524,7 +629,7 @@ pub const LOCATORS: &[Locator] = &[
       name:     "message to_value",
       families: DESKTOP,
       // arm64 builds outline the drop glue past recognizing, and serialize
-      // through `macos::message_writer` instead.
+      // through `message::message_writer` instead.
       run:      |ix| {
          if ix.isa == crate::index::Isa::Aarch64 {
             Ok("arm64 serializes through the writer".to_owned())
@@ -1006,6 +1111,40 @@ pub fn resolve_font<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
       .one("resolve_font")
 }
 
+/// GPUI's Windows restart script.
+#[cfg(desktop_locators)]
+pub const WINDOWS_RESTART_SCRIPT: &str = r#"
+            $pidToWaitFor = $env:ZED_RESTART_PID
+            $exePath = $env:ZED_RESTART_EXECUTABLE
+            $argumentList = $env:ZED_RESTART_ARGUMENTS
+
+            [Environment]::SetEnvironmentVariable("ZED_RESTART_PID", $null)
+            [Environment]::SetEnvironmentVariable("ZED_RESTART_EXECUTABLE", $null)
+            [Environment]::SetEnvironmentVariable("ZED_RESTART_ARGUMENTS", $null)
+
+            while ($true) {
+                $process = Get-Process -Id $pidToWaitFor -ErrorAction SilentlyContinue
+                if (-not $process) {
+                    if ([string]::IsNullOrEmpty($argumentList)) {
+                        Start-Process -FilePath $exePath
+                    } else {
+                        Start-Process -FilePath $exePath -ArgumentList $argumentList
+                    }
+                    break
+                }
+                Start-Sleep -Seconds 0.1
+            }
+            "#;
+
+/// Where [`WINDOWS_RESTART_SCRIPT`] sits, read from the image alone.
+#[cfg(desktop_locators)]
+pub fn windows_restart_script(image: &Image<'_>) -> Found<usize> {
+   crate::one(
+      "Windows restart script",
+      &image.find_data(WINDOWS_RESTART_SCRIPT.as_bytes()),
+   )
+}
+
 /// The `ClientAccessGate` read the runtime makes answer "no gate". The
 /// blocked page calls the `signed_in && access(..) != 2` stub, whose first
 /// call is the read, and then the read itself.
@@ -1029,17 +1168,28 @@ pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    crate::one("access gate read", &reads)
 }
 
-/// `client_access::enforced` on Linux arm64, which the access read does not
-/// call there.
+/// `mov w0, #2; ret`, the access read answering "no gate".
+pub const NO_GATE: [u8; 8] = [0x40, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
+
+/// `mov w0, #0; ret`, an arm64 `bool` function answering false.
+pub const RETURN_FALSE: [u8; 8] = [0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
+
+/// `client_access::enforced` on arm64, the first call of macOS's access read.
+/// Linux's read does not call it, so there it is found by shape.
 ///
 /// `push_access` asks it and drops every message alert while it is true. In
-/// a frame it runs `ldr r, [x0]; bl state; ldrb f, [x0, #flag];
-/// mov o, #1; bic w0, o, f; ret`, with `add x0, r, #state; b read` outlined
-/// into `state` (reached through a veneer).
-pub fn elf_access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+/// a frame it runs `ldr r, [x0]; add x0, r, #state; bl read; ldrb f, [x0,
+/// #flag]; mov o, #1; bic w0, o, f; ret`. Linux outlines the `add` and a `b
+/// read` into a stub reached through a veneer.
+pub fn access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const OPEN: usize = 3;
    const MOST: usize = 0x40;
    let this = ix.isa.arg(0).ok_or("no first argument register")?;
+   if let Ok(first) = access_gate(ix).and_then(|read| read.call(0))
+      && enforced_shape(ix, &first.steps(), this)
+   {
+      return Ok(first);
+   }
    // `ldr r, [x0]` in the frame's first instructions keeps the scan short.
    let loads_this =
       |step: &Step| matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if base == this);
@@ -1050,19 +1200,35 @@ pub fn elf_access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
 
 /// Whether `steps` answer the inverse of a flag of the state `this` leads to.
 fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
-   // The frame's `ldp` and the `ret` follow the `bic`.
-   steps.windows(7).any(|window| {
-      let [load, call, flag, one, bic, ret @ ..] = window else {
+   steps.iter().enumerate().any(|(at, load)| {
+      let Op::Load {
+         reg: state,
+         base,
+         offset: 0,
+         size: 8,
+      } = load.op
+      else {
+         return false;
+      };
+      let offsets = |step: &Step| {
+         matches!(step.op, Op::Offset { reg, base, .. } if reg == this && base == state)
+      };
+      let outlined = |stub: usize| {
+         matches!(
+            ix.outlined(stub, 2).as_deref(),
+            Some([add, Step { op: Op::Jump(_), .. }]) if offsets(add)
+         )
+      };
+      let rest = match &steps[at + 1..] {
+         [add, Step { op: Op::Call(_), .. }, rest @ ..] if offsets(add) => rest,
+         [Step { op: Op::Call(stub), .. }, rest @ ..] if outlined(*stub) => rest,
+         _ => return false,
+      };
+      // The frame's `ldp` and the `ret` follow the `bic`.
+      let [flag, one, bic, tail @ ..] = rest else {
          return false;
       };
       let (
-         Op::Load {
-            reg: state,
-            base,
-            offset: 0,
-            size: 8,
-         },
-         Op::Call(stub),
          Op::Load {
             reg: flag,
             base: from,
@@ -1070,7 +1236,7 @@ fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
             ..
          },
          Op::Imm { reg: one, value: 1 },
-      ) = (load.op, call.op, flag.op, one.op)
+      ) = (flag.op, one.op)
       else {
          return false;
       };
@@ -1079,15 +1245,113 @@ fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
       base == this
          && from == this
          && ix.image.read_u32(bic.at) == Some(bic_not)
-         && ret.iter().any(|step| step.op == Op::Ret)
-         && matches!(
-            ix.outlined(stub, 2).as_deref(),
-            Some([
-               Step { op: Op::Offset { reg, base, .. }, .. },
-               Step { op: Op::Jump(_), .. },
-            ]) if *reg == this && *base == state
-         )
+         && tail.iter().take(2).any(|step| step.op == Op::Ret)
    })
+}
+
+/// Where the runtime makes the `surfaces` notification provider decline.
+///
+/// On System V, `client_access::enforced`'s start, to return false. On Win64,
+/// the `movzx eax, cl` in the predicate's kind mapping after its call to
+/// `enforced`, to zero; the `cmove eax, esi` after it moves an `esi` zeroed on
+/// entry.
+#[cfg(desktop_locators)]
+pub fn notification_gate(ix: &Index<'_>) -> Found<usize> {
+   const ENFORCED: usize = 9;
+   let crate::index::Isa::X86_64 { win64 } = ix.isa else {
+      return Err("the notification gate is x86-64 code".to_owned());
+   };
+   let this = ix.isa.arg(0).ok_or("no first argument register")?;
+   // The `mov eax, state` second keeps the scan of every function to two
+   // decodes.
+   let enforced = ix
+      .heads(2, |head| {
+         matches!(head, [_, Step {
+            op: Op::Imm { reg: 0, .. },
+            ..
+         }])
+      })
+      .filter(|func| x86_enforced_shape(ix, &func.head(ENFORCED + 1), this))
+      .one("client_access::enforced")?;
+   if !win64 {
+      return Ok(enforced.start);
+   }
+   let maps = enforced
+      .callers()
+      .iter()
+      .flat_map(|caller| kind_maps(&caller.steps()))
+      .collect::<Vec<_>>();
+   crate::one("notification gate", &maps)
+}
+
+/// Whether `head` is x86 `enforced`: `mov eax, state; add rax, [this];
+/// mov this, rax; call read; mov al, [rax + flag]; xor al, 1; ret` in a frame.
+#[cfg(desktop_locators)]
+fn x86_enforced_shape(ix: &Index<'_>, head: &[Step], this: Reg) -> bool {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Instruction,
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+   let [_, state, add, arg, call, flag, xor, _, ret] = head else {
+      return false;
+   };
+   let decode = |step: &Step| -> Option<Instruction> {
+      let code = ix.image.read(step.at, usize::from(step.len))?;
+      Some(Decoder::new(64, code, DecoderOptions::NONE).decode())
+   };
+   matches!(
+      (state.op, arg.op, call.op, flag.op, ret.op),
+      (
+         Op::Imm { reg: 0, .. },
+         Op::Move { dst, src: 0 },
+         Op::Call(_),
+         Op::Load { reg: 0, base: 0, size: 1, .. },
+         Op::Ret,
+      ) if dst == this
+   ) && decode(add).is_some_and(|insn| {
+      insn.mnemonic() == Mnemonic::Add
+         && insn.op0_register() == Register::RAX
+         && insn.op1_kind() == OpKind::Memory
+         && insn.memory_base().number() == usize::from(this)
+         && insn.memory_index() == Register::None
+         && insn.memory_displacement64() == 0
+   }) && decode(xor).is_some_and(|insn| {
+      insn.mnemonic() == Mnemonic::Xor
+         && insn.op0_register() == Register::AL
+         && insn.op1_kind() == OpKind::Immediate8
+         && insn.immediate8() == 1
+   })
+}
+
+/// The 3-byte `movzx eax, cl` of each `cmp al, 1; mov cl, 2; sbb cl, 0;
+/// cmp al, 2; movzx eax, cl; cmove eax, r` in `steps`.
+#[cfg(desktop_locators)]
+fn kind_maps(steps: &[Step]) -> Vec<usize> {
+   use iced_x86::Mnemonic;
+   steps
+      .windows(6)
+      .filter_map(|window| {
+         let [low, two, sbb, high, movzx, cmove] = window else {
+            return None;
+         };
+         let shape = matches!(
+            (low.op, two.op, high.op, movzx.op),
+            (
+               Op::Cmp { reg: 0, value: 1 },
+               Op::Imm { reg: 1, value: 2 },
+               Op::Cmp { reg: 0, value: 2 },
+               Op::Move { dst: 0, src: 1 },
+            )
+         ) && movzx.len == 3
+            && matches!(sbb.native, Native::X86(Mnemonic::Sbb))
+            && matches!(cmove.native, Native::X86(Mnemonic::Cmove));
+         shape.then_some(movzx.at)
+      })
+      .collect()
 }
 
 /// `b target` at `site`.
@@ -1553,11 +1817,19 @@ fn ready_parse<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
 pub fn hookable(ix: &Index<'_>, func: usize) -> Found<String> {
    match ix.isa {
       crate::index::Isa::X86_64 { .. } => {
-         crate::desktop::entry_moved(ix.image, func)
-            .map(|moved| format!("{func:#x} ({moved} bytes moved)"))
+         entry_moved(ix.image, func).map(|moved| format!("{func:#x} ({moved} bytes moved)"))
       },
       _ => entry_hookable(ix, func).map(|()| format!("{func:#x}")),
    }
+}
+
+/// How many bytes of `func`'s opening `Image::hook_entry` moves to a
+/// trampoline, or why it cannot.
+#[cfg(desktop_locators)]
+pub fn entry_moved(image: &Image<'_>, func: usize) -> Found<usize> {
+   phoenix_hook::x86::displaced(image, func)
+      .map(|displaced| displaced.iter().map(iced_x86::Instruction::len).sum())
+      .map_err(|err| format!("{func:#x}: {err}"))
 }
 
 /// Whether sunhook can hook `func`'s entry. On arm64 it jumps back from the
@@ -1618,5 +1890,39 @@ pub(crate) fn clear_winner(
             &ranked[..ranked.len().min(4)]
          ))
       },
+   }
+}
+
+#[cfg(all(test, desktop_locators))]
+mod tests {
+   use iced_x86::Register;
+
+   use super::Frame;
+
+   #[test]
+   fn islands_hand_over_the_frame() {
+      let text = |frame: Frame, arg: Register| {
+         let code = frame.island(arg);
+         let lines = phoenix_hook::x86::disasm(&code, 0, usize::MAX);
+         assert_eq!(lines.iter().map(|line| line.len).sum::<usize>(), code.len());
+         lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("; ")
+      };
+      assert_eq!(text(Frame::Reg(Register::RBP), Register::R9), "mov r9,rbp");
+      assert_eq!(text(Frame::Reg(Register::RBP), Register::R8), "mov r8,rbp");
+      assert_eq!(
+         text(Frame::Reg(Register::RBX), Register::RCX),
+         "mov rcx,rbx"
+      );
+      assert_eq!(
+         text(Frame::Reg(Register::R14), Register::RCX),
+         "mov rcx,r14"
+      );
+      assert_eq!(text(Frame::Stack, Register::RCX), "lea rcx,[rsp+8]");
+      assert_eq!(text(Frame::Stack, Register::RDX), "lea rdx,[rsp+8]");
+      assert_eq!(text(Frame::Stack, Register::R9), "lea r9,[rsp+8]");
    }
 }

@@ -10,10 +10,6 @@ use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
-   desktop::{
-      Gpui,
-      layout,
-   },
    index::{
       Func,
       Index,
@@ -28,10 +24,12 @@ use crate::{
          Val,
       },
    },
+   layout,
    locate::{
       arg_offset,
       clears,
       copies,
+      gpui::Gpui,
       off_stack,
       regs_of,
       seeded_steps,
