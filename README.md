@@ -66,6 +66,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`message-latency`](plugins/message-latency) | Flags messages with high send latency |
 | [`message-logger`](plugins/message-logger) | Keeps deleted messages and edit history |
 | [`no-reply-mention`](plugins/no-reply-mention) | Stops your replies from pinging the person you reply to |
+| [`quick-delete`](plugins/quick-delete) | Adds a message action that deletes your message without asking to confirm |
 | [`silent-message-toggle`](plugins/silent-message-toggle) | Sends messages without notifying anyone, always or when they start with a prefix |
 | [`silent-typing`](plugins/silent-typing) | Prevents Discord from sending typing indicators |
 | [`spoiler-mode`](plugins/spoiler-mode) | Adds a toggle to automatically spoiler everything you send |

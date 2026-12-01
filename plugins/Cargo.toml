@@ -22,6 +22,7 @@ members  = [
   "no-profile-themes",
   "no-reply-mention",
   "permissions-viewer",
+  "quick-delete",
   "platform-indicators",
   "read-all",
   "relationship-notifier",
