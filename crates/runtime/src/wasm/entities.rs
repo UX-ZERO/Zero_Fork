@@ -710,6 +710,13 @@ impl entities::HostMessage for Guest {
       decode_flags(raw, MessageFlags::empty(), &MESSAGE_BITS)
    }
 
+   fn encode_flags(&mut self, message: Resource<Entity>, value: MessageFlags) -> u64 {
+      let raw = self
+         .with_entity(&message, |message| message.number("flags"))
+         .unwrap_or(0);
+      encode_flags(value, raw, MessageFlags::empty(), &MESSAGE_BITS)
+   }
+
    fn set_flags(
       &mut self,
       message: Resource<Entity>,

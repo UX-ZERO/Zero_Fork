@@ -282,6 +282,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    let image = phoenix_runtime::target()?;
    located::load(&image, home);
    let ix = located::LazyIndex::new(&image);
+   located::prefetch(&ix);
    critical("access_gate", open_access_gate(&image, &ix));
    open_gate_extras(&image, &ix);
    match config::read(home) {
@@ -310,7 +311,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("staff", || staff::prepare(&ix));
    #[cfg(windows)]
    modal::install_redraw(&ix);
-   modal::install(&image);
+   modal::install(&image, &ix);
    feature("modal_dismiss", || modal::install_dismiss(&ix));
    if X86_CODE {
       selectable::install(&ix);
@@ -322,25 +323,23 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("context_menu", || context_menu::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));
-   // Before accessories hooks `MessageRow::render`, whose prologue the header
-   // locators check.
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
-   feature("members", || members::install(&image));
+   feature("members", || members::install(&image, &ix));
    feature("channels", || channels::install(&image, &ix));
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
       feature("message", || message::install(&ix));
    } else {
       #[cfg(arm64_desktop)]
-      feature("headers", || headers::arm64::install(&image));
+      feature("headers", || headers::arm64::install(&image, &ix));
    }
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
    feature("icons", || icons::install(&image, &ix));
-   feature("composer", || composer::install(&image));
+   feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
    if X86_CODE {
@@ -471,10 +470,9 @@ fn open_access_gate(
    } else {
       &phoenix_sigs::macos::NO_GATE[..]
    };
-   let access = crate::located::get("locate::access_gate", || {
-      phoenix_sigs::locate::access_gate(ix).map(|func| func.start)
-   })
-   .inspect_err(|err| log::warn!("access gate: {err}, leaving it"))?;
+   let access = located::ACCESS_GATE
+      .get(ix)
+      .inspect_err(|err| log::warn!("access gate: {err}, leaving it"))?;
    // SAFETY: Discord's own code, written from `DllMain` or the constructor
    // before it runs.
    match unsafe { image.write_code(access, allowed) } {
@@ -519,8 +517,10 @@ fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
       phoenix_sigs::locate::elf_access_enforced(ix).map(|func| func.start)
    });
    #[cfg(not(target_os = "linux"))]
-   let enforced = phoenix_sigs::macos::access_read(image)
-      .and_then(|read| phoenix_sigs::macos::access_enforced(image, read));
+   let enforced = located::get("macos::access_enforced", || {
+      phoenix_sigs::macos::access_read(image)
+         .and_then(|read| phoenix_sigs::macos::access_enforced(image, read))
+   });
    // SAFETY: as for the access function in `open_access_gate`.
    match enforced.map(|at| unsafe { image.write_code(at, &phoenix_sigs::macos::NOT_ENFORCED) }) {
       Ok(Ok(())) => log::info!("access gate: not enforced, message alerts are on"),
@@ -534,7 +534,9 @@ fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
 /// `LIBDISCORD_MAC_PAGES_OVER_FRAME`).
 #[cfg(target_os = "macos")]
 fn keep_pages_over_frame(image: &Image<'static>) {
-   let func = match phoenix_sigs::macos::pages_under_frame(image) {
+   let func = match located::get("macos::pages_under_frame", || {
+      phoenix_sigs::macos::pages_under_frame(image)
+   }) {
       Ok(func) => func,
       Err(err) => {
          log::warn!("webview pages_under_frame: {err}, leaving it");
@@ -604,9 +606,7 @@ fn open_notification_gate(image: &Image<'static>) {
 /// past its 14-day window keeps connecting instead of dropping the gateway
 /// and blocking on "Build expired".
 fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("build_expiry::state", || {
-      phoenix_sigs::locate::build_expiry::state(ix)
-   }) {
+   let found = match located::BUILD_EXPIRY.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("build expiry: {err}, leaving it");
@@ -1042,7 +1042,15 @@ impl Platform for Desktop {
          Notice::UpdateAvailable(update) => {
             let mut parts = Vec::new();
             if let Some(version) = &update.loader {
-               parts.push(format!("Sunbird {version} (restart to update)"));
+               #[cfg(not(target_os = "macos"))]
+               let hint = "restart to update";
+               #[cfg(target_os = "macos")]
+               let hint = match macos_loader_path() {
+                  Some(_) if macos_loader_is_installed(version) => "restart to apply",
+                  Some(_) => "apply in Sunbird Settings",
+                  None => "restart to update",
+               };
+               parts.push(format!("Sunbird {version} ({hint})"));
             }
             if !update.plugins.is_empty() {
                parts.push(format!("plugins: {}", update.plugins.join(", ")));
@@ -1521,6 +1529,20 @@ fn macos_loader_path() -> Option<PathBuf> {
    (path.is_file() && path.with_file_name("version").is_file()).then_some(path)
 }
 
+// Only record successful in-app installs. The launcher's version file can
+// disagree with the loader on disk after a failed replacement.
+#[cfg(target_os = "macos")]
+static INSTALLED_MACOS_UPDATE: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+fn macos_loader_is_installed(version: &str) -> bool {
+   INSTALLED_MACOS_UPDATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_deref()
+      .is_some_and(|installed| installed >= version)
+}
+
 #[cfg(target_os = "macos")]
 fn update_macos_loader(
    slot: &phoenix_runtime::update::Slot,
@@ -1531,6 +1553,9 @@ fn update_macos_loader(
 
    slot.step(format!("Downloading Sunbird {version}..."));
    recovery::install_loader(version, update)?;
+   *INSTALLED_MACOS_UPDATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner) = Some(version.to_owned());
    let failed_plugins = update::stage_plugins(version, update);
    Ok(if failed_plugins.is_empty() {
       format!("Updated to Sunbird {version}. Restart Sunbird to apply.")

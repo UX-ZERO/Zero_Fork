@@ -20,18 +20,26 @@ pub mod counts;
 #[cfg(desktop_locators)]
 pub mod dismiss_stack;
 #[cfg(desktop_locators)]
+pub mod fields;
+#[cfg(desktop_locators)]
 pub mod forward;
+#[cfg(desktop_locators)]
+pub mod header;
 #[cfg(desktop_locators)]
 pub mod image;
 #[cfg(desktop_locators)]
 pub mod media_viewer;
 #[cfg(desktop_locators)]
 pub mod message;
+#[cfg(desktop_locators)]
+pub mod modal;
 pub mod menu;
 #[cfg(desktop_locators)]
 pub mod rail;
 #[cfg(desktop_locators)]
 pub mod ready;
+#[cfg(desktop_locators)]
+pub mod rows;
 #[cfg(desktop_locators)]
 pub mod scroll;
 #[cfg(desktop_locators)]
@@ -45,6 +53,8 @@ pub mod staff;
 #[cfg(desktop_locators)]
 pub mod sticker;
 #[cfg(desktop_locators)]
+pub mod svg;
+#[cfg(desktop_locators)]
 pub mod stream;
 #[cfg(desktop_locators)]
 pub mod user_panel;
@@ -56,8 +66,23 @@ pub mod views;
 #[cfg(desktop_locators)]
 pub mod gpui;
 #[cfg(desktop_locators)]
+pub mod gpui_layout;
+#[cfg(desktop_locators)]
 pub mod mana_theme;
 
+#[cfg(desktop_locators)]
+use phoenix_hook::arm64::Insn;
+use phoenix_hook::image::Image;
+
+#[cfg(desktop_locators)]
+use crate::index::{
+   Native,
+   flow::{
+      self,
+      Regs,
+      Val,
+   },
+};
 use crate::{
    Found,
    index::{
@@ -97,6 +122,183 @@ impl CodePatch {
       patch.patched[..len].copy_from_slice(patched);
       Ok(patch)
    }
+}
+
+/// `(base, offset, size)` of an x86 `and [base + offset], 0`, which clears
+/// the field as a store of zero would.
+#[cfg(desktop_locators)]
+pub(crate) fn clears(ix: &Index<'_>, step: &Step) -> Option<(Reg, isize, u8)> {
+   use crate::index::Native;
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+   if !matches!(step.native, Native::X86(Mnemonic::And)) {
+      return None;
+   }
+   let code = ix.image.read(step.at, usize::from(step.len))?;
+   let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
+   let base = insn.memory_base().full_register();
+   let clears = insn.op0_kind() == OpKind::Memory
+      && insn.op1_kind() != OpKind::Register
+      && insn.immediate(1) == 0
+      && insn.memory_index() == Register::None
+      && base.is_gpr64();
+   if !clears {
+      return None;
+   }
+   Some((
+      Reg::try_from(base.number()).ok()?,
+      isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
+      u8::try_from(insn.memory_size().size()).ok()?,
+   ))
+}
+
+/// Each step's registers before it.
+#[cfg(desktop_locators)]
+pub(crate) fn regs_of(ix: &Index<'_>, steps: &[Step]) -> Vec<Regs> {
+   let mut regs = Vec::with_capacity(steps.len());
+   flow::walk(ix.isa, steps, |_, _, before| regs.push(*before));
+   regs
+}
+
+/// Whether `base` addresses a struct elsewhere than the stack frame.
+#[cfg(desktop_locators)]
+pub(crate) fn off_stack(ix: &Index<'_>, regs: &Regs, base: Reg) -> bool {
+   base != ix.isa.sp() && !matches!(regs[usize::from(base)], Val::Stack(_))
+}
+
+/// A frame address far above any real one, which [`seeded_steps`] points an
+/// entry argument at.
+#[cfg(desktop_locators)]
+const ARG: isize = 1 << 40;
+
+/// `steps` behind synthetic first steps pointing each seeded register at
+/// [`ARG`] plus its offset, so that [`Val::Stack`] values past `ARG / 2` are
+/// offsets into what the seeds point into. An x86 `inc` and an arm64
+/// pre- or post-indexed access, which `Op` leaves out, move their register.
+#[cfg(desktop_locators)]
+pub(crate) fn seeded_steps(
+   ix: &Index<'_>,
+   mut steps: Vec<Step>,
+   seeds: &[(Reg, isize)],
+) -> Vec<Step> {
+   for step in &mut steps {
+      match step.native {
+         Native::Arm64(Insn::Writeback { rn, imm, .. }) => step.writeback = Some((rn, imm)),
+         _ => {
+            if let Some(reg) = incremented(ix, step) {
+               step.op = Op::Offset {
+                  reg,
+                  base: reg,
+                  offset: 1,
+               };
+            }
+         },
+      }
+   }
+   let sp = ix.isa.sp();
+   let Some(&first) = steps.first() else {
+      return steps;
+   };
+   let seeded = seeds.iter().map(|&(reg, offset)| {
+      Step {
+         at: first.at.wrapping_sub(1),
+         len: 0,
+         op: Op::Offset {
+            reg,
+            base: sp,
+            offset: ARG + offset,
+         },
+         writeback: None,
+         writes: 0,
+         ..first
+      }
+   });
+   steps.splice(0..0, seeded);
+   steps
+}
+
+/// The offset a value [`seeded_steps`] walked stands for.
+#[cfg(desktop_locators)]
+pub(crate) const fn arg_offset(value: Val) -> Option<isize> {
+   match value {
+      Val::Stack(at) if at >= ARG / 2 => Some(at - ARG),
+      _ => None,
+   }
+}
+
+/// The register an x86 `inc r64` steps, which `Op` leaves as `Op::Other`.
+#[cfg(desktop_locators)]
+fn incremented(ix: &Index<'_>, step: &Step) -> Option<Reg> {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Mnemonic,
+      OpKind,
+   };
+   if !matches!(step.native, Native::X86(Mnemonic::Inc)) {
+      return None;
+   }
+   let code = ix.image.read(step.at, usize::from(step.len))?;
+   let insn = Decoder::new(64, code, DecoderOptions::NONE).decode();
+   let reg = insn.op0_register();
+   (insn.op0_kind() == OpKind::Register && reg.is_gpr64())
+      .then(|| Reg::try_from(reg.number()).ok())?
+}
+
+/// A copy of a constant length.
+#[cfg(desktop_locators)]
+#[derive(Clone, Copy)]
+pub(crate) struct Copied {
+   pub step: usize,
+   /// Where it copies to.
+   pub dest: Val,
+   pub len:  usize,
+}
+
+/// Every copy of a constant length: x86 `rep movsb` (into `rdi`, `rcx`
+/// bytes), or `memcpy(dest, src, len)` through a call, a tail jump or an
+/// arm64 `br` veneer.
+#[cfg(desktop_locators)]
+pub(crate) fn copies(ix: &Index<'_>, steps: &[Step], regs: &[Regs]) -> Vec<Copied> {
+   const RDI: Reg = 7;
+   const RCX: Reg = 1;
+   let (Some(dest), Some(len)) = (ix.isa.arg(0), ix.isa.arg(2)) else {
+      return Vec::new();
+   };
+   let repeats = |step: &Step| {
+      ix.image
+         .read(step.at, usize::from(step.len))
+         .is_some_and(|code| {
+            iced_x86::Decoder::new(64, code, iced_x86::DecoderOptions::NONE)
+               .decode()
+               .has_rep_prefix()
+         })
+   };
+   steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let (to, bytes) = match step.native {
+            Native::X86(iced_x86::Mnemonic::Movsb) if repeats(step) => (RDI, RCX),
+            Native::Arm64(Insn::Br { .. }) => (dest, len),
+            _ if flow::calls(step) || matches!(step.op, Op::Jump(_)) => (dest, len),
+            _ => return None,
+         };
+         let Val::Imm(bytes) = regs[at][usize::from(bytes)] else {
+            return None;
+         };
+         Some(Copied {
+            step: at,
+            dest: regs[at][usize::from(to)],
+            len:  usize::try_from(bytes).ok()?,
+         })
+      })
+      .collect()
 }
 
 /// Binaries built from one Rust tree.
@@ -161,6 +363,49 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "message header",
+      families: DESKTOP,
+      run:      |ix| header::message_header(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "composer gift",
+      families: DESKTOP,
+      run:      |ix| composer::composer_gift(ix).map(|patch| format!("{patch:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "native text fields",
+      families: DESKTOP,
+      run:      |ix| {
+         fields::text_fields(ix).map(|found| {
+            format!(
+               "single={:#x}, multi={:#x}, ti={:#x}, ta={:#x}, get={:#x}, set={:#x} {:x?}",
+               found.cx_new_single,
+               found.cx_new_multiline,
+               found.text_input_new,
+               found.text_area_new,
+               found.text_get,
+               found.set_value,
+               found.layout,
+            )
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "svg builders",
+      families: DESKTOP,
+      run:      |ix| svg::svg_builders(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "asset loader",
+      families: DESKTOP,
+      run:      |ix| svg::asset_load(ix).map(|func| format!("{func:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "stay after forward",
       families: DESKTOP,
       run:      |ix| forward::stay_after_forward(ix).map(|patch| format!("{patch:x?}")),
@@ -194,6 +439,12 @@ pub const LOCATORS: &[Locator] = &[
             ))
          })
       },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "message context menu",
+      families: DESKTOP,
+      run:      |ix| menu::message_context_menu(ix).map(|menu| format!("{menu:x?}")),
    },
    Locator {
       name:     "menu submenu",
@@ -249,6 +500,18 @@ pub const LOCATORS: &[Locator] = &[
             Ok("not a Linux build".to_owned())
          }
       },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "member row",
+      families: DESKTOP,
+      run:      |ix| rows::member_row(ix).map(|row| format!("{row:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "dm row",
+      families: DESKTOP,
+      run:      |ix| rows::dm_row(ix).map(|row| format!("{row:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -413,6 +676,18 @@ pub const LOCATORS: &[Locator] = &[
             .and_then(|section| settings::settings_page_changed(ix, section.page_offset))
             .and_then(|func| hookable(ix, func))
       },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "settings layer",
+      families: DESKTOP,
+      run:      |ix| settings::settings_layer(ix).map(|func| format!("{func:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "animation frame",
+      families: DESKTOP,
+      run:      |ix| modal::animation_frame(ix).map(|func| format!("{func:#x}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1289,30 +1564,59 @@ pub fn hookable(ix: &Index<'_>, func: usize) -> Found<String> {
 /// moved opening through `x17`, or `x16` when the opening sets `x17`, so an
 /// opening that sets both has no register left for the jump.
 pub fn entry_hookable(ix: &Index<'_>, func: usize) -> Found<()> {
+   if ix.isa != crate::index::Isa::Aarch64 {
+      return Ok(());
+   }
+   opening_hookable(ix.image, func, ix.func(func)?.end)
+}
+
+/// [`entry_hookable`] for the arm64 function `[func, end)`, read from the
+/// image alone.
+pub fn opening_hookable(image: &Image<'_>, func: usize, end: usize) -> Found<()> {
    /// The instructions an arm64 entry hook displaces.
    const DISPLACED: usize = 4;
    /// sunhook's jump when no island is in reach, as on macOS.
    const JUMP: usize = 20;
    /// `x16` and `x17`.
    const SCRATCH: u32 = 3 << 16;
-   if ix.isa != crate::index::Isa::Aarch64 {
-      return Ok(());
-   }
-   let opened = ix.func(func)?;
-   if opened.end - opened.start < JUMP {
+   if end.saturating_sub(func) < JUMP {
       return Err(format!(
          "{func:#x} is {} bytes, shorter than sunhook's {JUMP}-byte jump",
-         opened.end - opened.start
+         end.saturating_sub(func)
       ));
    }
-   let sets = opened
-      .head(DISPLACED)
-      .iter()
-      .fold(0, |seen, step| seen | step.writes & SCRATCH);
+   let sets =
+      crate::index::op::decode_head(image, crate::index::Isa::Aarch64, func, end, DISPLACED)
+         .iter()
+         .fold(0, |seen, step| seen | step.writes & SCRATCH);
    if sets == SCRATCH {
       return Err(format!(
          "{func:#x} sets x16 and x17 as it opens, leaving sunhook no register to jump back through"
       ));
    }
    Ok(())
+}
+
+/// The top `(count, value)` if it beats the runner-up `margin` times over.
+#[cfg(desktop_locators)]
+pub(crate) fn clear_winner(
+   what: &str,
+   counts: impl IntoIterator<Item = (usize, usize)>,
+   margin: usize,
+) -> Found<usize> {
+   let mut ranked = counts.into_iter().collect::<Vec<_>>();
+   ranked.sort_unstable_by(|a, b| b.cmp(a));
+   match ranked[..] {
+      [(top, value), ref rest @ ..]
+         if rest.first().is_none_or(|&(next, _)| top >= margin * next) =>
+      {
+         Ok(value)
+      },
+      _ => {
+         Err(format!(
+            "{what} is ambiguous ({:x?})",
+            &ranked[..ranked.len().min(4)]
+         ))
+      },
+   }
 }

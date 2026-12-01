@@ -29,7 +29,6 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::server_tooltip;
 
 use crate::{
    accessories::{
@@ -112,9 +111,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
    // Without it, plugins' icons show as their text.
-   gpui::locate_svg(image);
-   let found = match crate::located::get("server_tooltip::tooltip", || server_tooltip::tooltip(ix))
-   {
+   gpui::locate_svg(ix);
+   let found = match crate::located::SERVER_TOOLTIP.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("server tooltip: {err}");

@@ -119,6 +119,9 @@ interface entities {
       set-content: func(text: string) -> result<_, edit-error>;
       %flags: func() -> message-flags;
       set-flags: func(value: message-flags) -> result<_, edit-error>;
+      /// Discord's number for `value`, keeping the bits this message has that `message-flags`
+      /// doesn't name, since an edit request must send every flag the message already has.
+      encode-flags: func(value: message-flags) -> u64;
       nonce: func() -> option<string>;
       embeds: func() -> list<embed>;
       /// Drops the embeds at `indices` of `embeds`.

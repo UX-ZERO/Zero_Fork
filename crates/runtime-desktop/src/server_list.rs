@@ -113,8 +113,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       log::warn!("server list: GPUI push primitives unavailable, no plugin buttons");
       return;
    }
-   let found = crate::located::get("rail::list", || rail::list(ix))
-      .and_then(|list| Ok((list, crate::located::get("rail::item", || rail::item(ix))?)));
+   let found = crate::located::RAIL_LIST
+      .get(ix)
+      .and_then(|list| Ok((list, crate::located::RAIL_ITEM.get(ix)?)));
    let (list, entries) = match found {
       Ok(found) => found,
       Err(err) => {

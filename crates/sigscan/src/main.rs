@@ -96,7 +96,7 @@ fn main() -> misstep::Result<()> {
       Some("check") => {
          let macho = matches!(parsed, BinaryFile::MachO(_));
          let family = if parsed.machine() == Machine::X86_64
-            || parsed.machine() == Machine::Aarch64 && !image.find_bytes(DESKTOP_GATE).is_empty()
+            || parsed.machine() == Machine::Aarch64 && !image.find_data(DESKTOP_GATE).is_empty()
          {
             Family::Desktop
          } else {
@@ -343,20 +343,18 @@ fn check(
                None => Err("no http transport".to_owned()),
             },
          );
-         report("settings layer", desktop::settings_layer(image).map(at));
-         report("animation frame", desktop::animation_frame(image).map(at));
          report("notification gate", desktop::notification_gate(image).map(at));
          if abi == x86::Abi::SysV {
             report(
                "va scaler lookup",
-               desktop::va_scaler_lookup(image).map(|skip| at(skip.at)),
+               locate::video::va_scaler(ix).map(|skip| at(skip.site)),
             );
          }
          let gpui = locate::gpui::gpui(ix);
          let layouts = gpui
             .as_ref()
             .map_err(|_| "needs the builders".to_owned())
-            .and_then(|gpui| desktop::gpui_layouts(image, gpui));
+            .and_then(|gpui| locate::gpui_layout::gpui_layouts(ix, gpui));
          report(
             "gpui layouts",
             layouts
@@ -383,39 +381,6 @@ fn check(
             );
          }
          report(
-            "member row",
-            desktop::member_row(image).map(|row| {
-               let closure = match row.name.closure_slot {
-                  Some(slot) => format!("frame +{slot:#x}"),
-                  None => format!("closure in {}", row.name.frame),
-               };
-               format!(
-                  "{} (name calls {:x?}, {closure}, env +{:#x})",
-                  at(row.func),
-                  row.name.sites,
-                  row.name.env
-               )
-            }),
-         );
-         report(
-            "dm row",
-            desktop::dm_row(image).map(|row| {
-               format!(
-                  "{} (name call {}, recipient [{frame}+{:#x}] if [{frame}+{:#x}])",
-                  at(row.func),
-                  at(row.site),
-                  row.user,
-                  row.some,
-                  frame = row.frame
-               )
-            }),
-         );
-         report(
-            "svg builders",
-            desktop::svg_builders(image).map(|svg| format!("{svg:x?}")),
-         );
-         report("asset loader", desktop::asset_load(image).map(at));
-         report(
             "img builders",
             layouts
                .as_ref()
@@ -427,20 +392,6 @@ fn check(
             "icon names",
             desktop::icon_names(image).map(|names| format!("{} names", names.len())),
          );
-         let row = locate::message::message_row(ix);
-         report(
-            "message context menu",
-            desktop::message_context_menu(image).map(|menu| {
-               format!(
-                  "{} (msg +{:#x}, id +{:#x}, ch +{:#x}) {:x?}",
-                  at(menu.build_fn),
-                  menu.msg_ptr_offset,
-                  menu.msg_id_offset,
-                  menu.channel_id_offset,
-                  menu.layout,
-               )
-            }),
-         );
          report(
             "native modal",
             gpui
@@ -450,71 +401,17 @@ fn check(
                   let layouts = layouts
                      .as_ref()
                      .map_err(|_| "needs the layouts".to_owned())?;
-                  desktop::modal(image, gpui.div_into_any, &layouts.div)
+                  locate::modal::modal(ix, gpui.div_into_any, &layouts.div)
                })
-               .map(|m| {
-                  format!(
-                     "overlay={}, push={}, new={}, into_any={}, div_id={}, mouse_down=+{:#x}, listener_push={}, is_hovered={}, propagate=+{:#x} {:x?}",
-                     at(m.overlay_render),
-                     at(m.vec_push_any),
-                     at(m.modal_new),
-                     at(m.modal_into_any),
-                     at(m.div_id),
-                     m.dismiss.mouse_down_listeners,
-                     at(m.dismiss.listener_push),
-                     at(m.dismiss.hitbox_is_hovered),
-                     m.dismiss.propagate_event,
-                     m.layout,
-                  )
-               }),
+               .map(|found| modal_line(&found)),
          );
-         report(
-            "native text fields",
-            desktop::text_fields(image).map(|tf| {
-               format!(
-                  "single={}, multi={}, ti={}, ta={}, get={}, set={} {:x?}",
-                  at(tf.cx_new_single),
-                  at(tf.cx_new_multiline),
-                  at(tf.text_input_new),
-                  at(tf.text_area_new),
-                  at(tf.text_get),
-                  at(tf.set_value),
-                  tf.layout,
-               )
-            }),
-         );
-         report("composer gift", desktop::composer_gift(image).map(at));
-         let header = row
-            .as_ref()
-            .map_err(|_| "needs the message row".to_owned())
-            .and_then(|row| locate::message::message_body(ix, row.func))
-            .and_then(|body| desktop::message_header(image, body.func));
-         report(
-            "message header",
-            header.as_ref().map_err(Clone::clone).map(|header| {
-               let sites = header
-                  .sites
-                  .iter()
-                  .map(|site| format!("{} [{}+{:#x}]", at(site.site), header.frame, site.slot))
-                  .collect::<Vec<_>>()
-                  .join(", ");
-               format!(
-                  "name calls {sites}; child_node {}, svg_new {}, push_svg {}, leaf {:#x} (color \
-                   +{:#x})",
-                  at(header.child_node),
-                  at(header.svg.new),
-                  at(header.svg.push),
-                  header.svg.size,
-                  header.svg.color
-               )
-            }),
-         );
+         let header = locate::header::message_header(ix);
          report(
             "header text",
             header
                .as_ref()
                .map_err(|_| "needs the message header".to_owned())
-               .and_then(|header| desktop::node_text(image, header))
+               .and_then(|header| locate::header::node_text(ix, header))
                .map(|text| {
                   format!(
                      "node_new {}, text_color {}, push_text {}",
@@ -529,7 +426,7 @@ fn check(
             header
                .as_ref()
                .map_err(|_| "needs the message header".to_owned())
-               .and_then(|header| desktop::name_style(image, header))
+               .and_then(|header| locate::header::name_style(ix, header))
                .map(|style| {
                   format!(
                      "typography {} style {:#x}, scale {}, line_height {} {}px",
@@ -543,13 +440,13 @@ fn check(
          );
       },
       // Desktop Phoenix built for arm64, on macOS or Linux.
-      Machine::Aarch64 if !image.find_bytes(DESKTOP_GATE).is_empty() => {
+      Machine::Aarch64 if !image.find_data(DESKTOP_GATE).is_empty() => {
          // macOS re-execs itself with its malloc settings; Linux doesn't.
          if macho {
             report(
                "malloc re-exec",
                image
-                  .find_bytes(phoenix_sigs::MACOS_REEXEC.as_bytes())
+                  .find_data(phoenix_sigs::MACOS_REEXEC.as_bytes())
                   .first()
                   .map(|&found| at(found))
                   .ok_or_else(|| "the loader waits for a re-exec this build never does".to_owned()),
@@ -557,7 +454,7 @@ fn check(
             report(
                "malloc settings",
                image
-                  .find_bytes(phoenix_sigs::MACOS_MALLOC.as_bytes())
+                  .find_data(phoenix_sigs::MACOS_MALLOC.as_bytes())
                   .first()
                   .map(|&found| at(found))
                   .ok_or_else(|| "the loader can't tell a launch that never re-execs".to_owned()),
@@ -608,21 +505,6 @@ fn check(
                   .join(", ")
             }),
          );
-         report(
-            "composer gift",
-            phoenix_sigs::macos::composer_gift(image).map(|gift| {
-               format!(
-                  "{} (shown {:#010x}, hidden {:#010x})",
-                  at(gift.site),
-                  gift.shown,
-                  gift.hidden
-               )
-            }),
-         );
-         report(
-            "message context menu",
-            phoenix_sigs::macos::message_context_menu(image).map(|menu| format!("{menu:x?}")),
-         );
          let gpui = locate::gpui::gpui(ix);
          report(
             "host allocator",
@@ -635,21 +517,13 @@ fn check(
          let gpui_layout = gpui
             .as_ref()
             .map_err(|_| "needs gpui builders".to_owned())
-            .and_then(|gpui| phoenix_sigs::macos::gpui_layouts(image, gpui));
+            .and_then(|gpui| locate::gpui_layout::gpui_layouts(ix, gpui));
          report(
             "gpui layouts",
             gpui_layout
                .as_ref()
                .map(|layout| format!("{layout:x?}"))
                .map_err(Clone::clone),
-         );
-         report(
-            "settings layer",
-            phoenix_sigs::macos::settings_layer(image).map(at),
-         );
-         report(
-            "animation frame",
-            phoenix_sigs::macos::animation_frame(image).map(at),
          );
          report(
             "scale fade",
@@ -671,35 +545,9 @@ fn check(
                   let layout = gpui_layout
                      .as_ref()
                      .map_err(|_| "needs gpui layouts".to_owned())?;
-                  phoenix_sigs::macos::modal(image, gpui.div_into_any, &layout.div)
+                  locate::modal::modal(ix, gpui.div_into_any, &layout.div)
                })
-               .map(|modal| {
-                  format!(
-                     "overlay {}, modal {}, {:x?}",
-                     at(modal.overlay_render),
-                     at(modal.modal_new),
-                     modal.layout
-                  )
-               }),
-         );
-         report(
-            "native text fields",
-            phoenix_sigs::macos::text_fields(image).map(|fields| {
-               format!(
-                  "single {}, multi {}, {:x?}",
-                  at(fields.cx_new_single),
-                  at(fields.cx_new_multiline),
-                  fields.layout
-               )
-            }),
-         );
-         report(
-            "svg builders",
-            phoenix_sigs::macos::svg_builders(image).map(|svg| format!("{svg:x?}")),
-         );
-         report(
-            "asset loader",
-            phoenix_sigs::macos::asset_load(image).map(at),
+               .map(|found| modal_line(&found)),
          );
          report(
             "img builders",
@@ -714,20 +562,8 @@ fn check(
             gpui_layout
                .as_ref()
                .map_err(|_| "needs gpui layouts".to_owned())
-               .and_then(|layout| phoenix_sigs::macos::mouse_down(image, &layout.div))
+               .and_then(|layout| locate::modal::dismiss(ix, &layout.div))
                .map(|dismiss| format!("{dismiss:x?}")),
-         );
-         report(
-            "message header",
-            phoenix_sigs::macos::message_header(image).map(|header| format!("{header:x?}")),
-         );
-         report(
-            "member row",
-            phoenix_sigs::macos::member_row(image).map(|row| format!("{row:x?}")),
-         );
-         report(
-            "dm row",
-            phoenix_sigs::macos::dm_row(image).map(|row| format!("{row:x?}")),
          );
          report(
             "message json",
@@ -755,7 +591,7 @@ fn check(
             );
             report(
                "va scaler",
-               phoenix_sigs::macos::va_scaler_lookup(image).map(|skip| at(skip.at)),
+               locate::video::va_scaler(ix).map(|skip| at(skip.site)),
             );
          }
       },
@@ -1062,4 +898,20 @@ impl Tools<'_> {
          }
       }
    }
+}
+
+fn modal_line(found: &locate::modal::Modal) -> String {
+   format!(
+      "overlay {:#x}, push {:#x}, new {:#x}, into_any {:#x}, child {:#x}, footer {:#x}, div_id \
+       {:#x}, {:x?}, {:x?}",
+      found.overlay_render,
+      found.vec_push_any,
+      found.modal_new,
+      found.modal_into_any,
+      found.modal_child_div,
+      found.modal_footer_button,
+      found.div_id,
+      found.dismiss,
+      found.layout,
+   )
 }

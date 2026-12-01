@@ -56,15 +56,25 @@ use phoenix_runtime::{
    },
    js::At,
 };
-use phoenix_sigs::desktop::{
-   self,
-   Dismiss,
-   FieldLayout,
-   ModalLayout,
-   ScaleFadeLayout,
-   layout,
+#[cfg(arm64_desktop)]
+use phoenix_sigs::locate::{
+   gpui_layout::DivLayout,
+   modal,
 };
-use phoenix_sigs::locate::dismiss_stack;
+use phoenix_sigs::{
+   desktop::{
+      ScaleFadeLayout,
+      layout,
+   },
+   locate::{
+      fields::FieldLayout,
+      modal::{
+         Dismiss,
+         ModalLayout,
+      },
+      settings,
+   },
+};
 
 use crate::{
    gpui::{
@@ -83,6 +93,7 @@ use crate::{
       gpui_px,
       intern_str,
    },
+   located::LazyIndex,
    os::{
       DesktopOs,
       Os,
@@ -1228,9 +1239,7 @@ fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_void) {
 
 /// Locates mana's dismiss stack registration for [`register_dismiss`].
 pub fn install_dismiss(ix: &crate::located::LazyIndex<'_>) {
-   let found = crate::located::get("dismiss_stack::dismiss_stack", || {
-      dismiss_stack::dismiss_stack(ix)
-   });
+   let found = crate::located::DISMISS_STACK.get(ix);
    let found = match found {
       Ok(found) => found,
       Err(err) => {
@@ -1985,8 +1994,8 @@ fn set_dismiss(found: &Dismiss, interactivity: usize) {
 /// Fallback on macOS if native modal resolution fails: still resolve
 /// `mouse_down` so `rowDoubleTap` keeps working.
 #[cfg(arm64_desktop)]
-fn install_mouse_down_fallback(image: &Image<'static>, div: &desktop::DivLayout) {
-   match phoenix_sigs::macos::mouse_down(image, div) {
+fn install_mouse_down_fallback(ix: &LazyIndex<'_>, div: &DivLayout) {
+   match crate::located::get("modal::dismiss", || modal::dismiss(ix, div)) {
       Ok(found) => {
          set_dismiss(&found, div.interactivity);
          log::info!("desktop mouse_down: resolved {found:x?}");
@@ -1998,8 +2007,8 @@ fn install_mouse_down_fallback(image: &Image<'static>, div: &desktop::DivLayout)
 /// Locates Discord's native `Modal`, `Div::id`, `TextInput`/`TextArea`, and
 /// window root render, then hooks `WindowRoot::render`.
 #[expect(clippy::too_many_lines, reason = "one symbol table per located group")]
-pub fn install(image: &Image<'static>) {
-   let (Some(div_into_any), Some(gpui_layout)) = (gpui::div_into_any_addr(), gpui::layout()) else {
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let (Some(_), Some(gpui_layout)) = (gpui::div_into_any_addr(), gpui::layout()) else {
       log::warn!("desktop modal: GPUI builders unavailable, skipping");
       return;
    };
@@ -2007,19 +2016,13 @@ pub fn install(image: &Image<'static>) {
       log::warn!("desktop modal: Div::child(AnyElement) unavailable, skipping");
       return;
    }
-   let located = if crate::X86_CODE {
-      crate::located::get("desktop::modal", || {
-         desktop::modal(image, div_into_any, &gpui_layout.div)
-      })
-   } else {
-      phoenix_sigs::macos::modal(image, div_into_any, &gpui_layout.div)
-   };
+   let located = crate::located::MODAL.get(ix);
    let found = match located {
       Ok(m) => m,
       Err(err) => {
          log::warn!("desktop modal: {err}, native modals disabled");
          #[cfg(arm64_desktop)]
-         install_mouse_down_fallback(image, &gpui_layout.div);
+         install_mouse_down_fallback(ix, &gpui_layout.div);
          return;
       },
    };
@@ -2055,12 +2058,7 @@ pub fn install(image: &Image<'static>) {
    };
    let _ = MODAL_SYM.set(modal_sym);
 
-   let tf = if crate::X86_CODE {
-      crate::located::get("desktop::text_fields", || desktop::text_fields(image))
-   } else {
-      phoenix_sigs::macos::text_fields(image)
-   };
-   match tf {
+   match crate::located::TEXT_FIELDS.get(ix) {
       Ok(tf) => {
          let wrapped = (|| -> Result<TextFieldSymbols, &'static str> {
             let cx_new_single = sret_wrap(tf.cx_new_single)?;
@@ -2130,8 +2128,8 @@ pub fn install(image: &Image<'static>) {
       return;
    };
    let _ = ORIG_OVERLAY_RENDER.set(orig);
-   install_settings_layer(image);
-   install_transitions(image);
+   install_settings_layer(image, ix);
+   install_transitions(image, ix);
    crate::notices::enable();
    log::info!(
       "desktop modal: hooked Workspace::render_overlays @ {:#x} (push={:#x}) {:x?}",
@@ -2143,12 +2141,8 @@ pub fn install(image: &Image<'static>) {
 
 /// Hooks the Settings layer's render, so modals opened over Settings draw
 /// above it.
-fn install_settings_layer(image: &Image<'static>) {
-   let located = if crate::X86_CODE {
-      crate::located::get("desktop::settings_layer", || desktop::settings_layer(image))
-   } else {
-      phoenix_sigs::macos::settings_layer(image)
-   };
+fn install_settings_layer(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let located = crate::located::get("settings::settings_layer", || settings::settings_layer(ix));
    let func = match located {
       Ok(func) => func,
       Err(err) => {
@@ -2171,14 +2165,8 @@ fn install_settings_layer(image: &Image<'static>) {
    }
 }
 
-fn install_transitions(image: &Image<'static>) {
-   let anim = if crate::X86_CODE {
-      crate::located::get("desktop::animation_frame", || {
-         desktop::animation_frame(image)
-      })
-   } else {
-      phoenix_sigs::macos::animation_frame(image)
-   };
+fn install_transitions(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let anim = crate::located::ANIMATION_FRAME.get(ix);
    match anim {
       Ok(addr) => {
          // SAFETY: resolved GPUI `animation_frame(window, app)` with C/Rust ABI.
@@ -2191,7 +2179,9 @@ fn install_transitions(image: &Image<'static>) {
    }
 
    if !crate::X86_CODE {
-      match phoenix_sigs::macos::scale_fade(image) {
+      match crate::located::get("macos::scale_fade", || {
+         phoenix_sigs::macos::scale_fade(image)
+      }) {
          Ok(sf) => {
             match sret_wrap(sf.into_any) {
                Ok(into_any) => {

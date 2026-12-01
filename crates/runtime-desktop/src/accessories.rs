@@ -474,7 +474,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
 
-   let row = match crate::located::get("message::message_row", || message::message_row(ix)) {
+   let row = match crate::located::MESSAGE_ROW.get(ix) {
       Ok(row) => row,
       Err(err) => {
          log::warn!("desktop accessories: {err}, skipping");
@@ -804,10 +804,7 @@ mod arm64 {
    };
 
    use phoenix_hook::image::Image;
-   use phoenix_sigs::locate::message::{
-      self,
-      MessageRow,
-   };
+   use phoenix_sigs::locate::message::MessageRow;
 
    use super::{
       RawAnyElement,
@@ -847,7 +844,7 @@ mod arm64 {
    }
 
    pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let row = match crate::located::get("message::message_row", || message::message_row(ix)) {
+      let row = match crate::located::MESSAGE_ROW.get(ix) {
          Ok(row) => row,
          Err(err) => {
             log::warn!("desktop accessories: {err}, skipping");

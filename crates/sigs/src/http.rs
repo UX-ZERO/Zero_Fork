@@ -96,7 +96,7 @@ impl DesktopHttpTransport {
       let abi = Abi::of(image);
 
       // 1. The unique anchor string inside `ReqwestTransport::send`.
-      let anchor = crate::one("transport anchor", &image.find_bytes(HOST_FILE_ANCHOR))?;
+      let anchor = crate::one("transport anchor", &image.find_data(HOST_FILE_ANCHOR))?;
       let lea = *crate::desktop::lea_refs(image, anchor)
          .first()
          .ok_or("transport anchor is never loaded")?;
@@ -198,7 +198,7 @@ fn request_layout(abi: Abi, code: &[u8], ip: usize) -> Found<RequestLayout> {
    if fields
       .windows(2)
       .any(|pair| pair[0].0 + pair[0].1 > pair[1].0)
-      || fields.iter().any(|&(offset, _)| offset % 8 != 0)
+      || fields.iter().any(|&(offset, _)| !offset.is_multiple_of(8))
    {
       return Err(format!(
          "body {body:#x}, url {url:#x} and method {method:#x} overlap"
