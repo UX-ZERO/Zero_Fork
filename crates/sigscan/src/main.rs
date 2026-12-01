@@ -37,16 +37,10 @@ use phoenix_hook::{
 };
 use phoenix_sigs::{
    Found,
-   desktop,
    file::{
       BinaryFile,
       Machine,
    },
-   gateway_send::{
-      DesktopGatewayRecv,
-      DesktopGatewaySend,
-   },
-   http::DesktopHttpTransport,
    index::{
       Index,
       Isa,
@@ -92,7 +86,7 @@ fn main() -> misstep::Result<()> {
       arm64: parsed.machine() == Machine::Aarch64,
    };
    match args.get(1).map(String::as_str) {
-      None => dump(image, tools.arm64),
+      None => dump(image, isa_of(image, parsed.machine())),
       Some("check") => {
          let macho = matches!(parsed, BinaryFile::MachO(_));
          let family = if parsed.machine() == Machine::X86_64
@@ -281,14 +275,14 @@ fn check(
          if abi == x86::Abi::Win64 {
             report(
                "Windows restart",
-               desktop::windows_restart_script(image).map(at),
+               locate::windows_restart_script(image).map(at),
             );
          }
-         let http = DesktopHttpTransport::locate(image);
+         let http = locate::http::http_transport(ix);
          report(
             "http transport",
             http.as_ref().map_err(Clone::clone).and_then(|http| {
-               desktop::entry_moved(image, http.send_fn)
+               locate::entry_moved(image, http.send_fn)
                   .map(|_| format!("{} request {:x?}", at(http.send_fn), http.request))
             }),
          );
@@ -303,7 +297,7 @@ fn check(
          );
          report(
             "gateway send",
-            DesktopGatewaySend::locate(image).map(|gw| {
+            locate::gateway::send(ix).map(|gw| {
                format!(
                   "{} ({} slots, ok {:#x})",
                   at(gw.start_send_fn),
@@ -314,7 +308,7 @@ fn check(
          );
          report(
             "gateway receive",
-            DesktopGatewayRecv::locate(image).map(|recv| {
+            locate::gateway::recv(ix).map(|recv| {
                recv
                   .streams
                   .iter()
@@ -343,7 +337,7 @@ fn check(
                None => Err("no http transport".to_owned()),
             },
          );
-         report("notification gate", desktop::notification_gate(image).map(at));
+         report("notification gate", locate::notification_gate(ix).map(at));
          if abi == x86::Abi::SysV {
             report(
                "va scaler lookup",
@@ -390,7 +384,7 @@ fn check(
          );
          report(
             "icon names",
-            desktop::icon_names(image).map(|names| format!("{} names", names.len())),
+            locate::menu::icon_names(image).map(|names| format!("{} names", names.len())),
          );
          report(
             "native modal",
@@ -460,7 +454,7 @@ fn check(
                   .ok_or_else(|| "the loader can't tell a launch that never re-execs".to_owned()),
             );
          }
-         let http = phoenix_sigs::macos::http_transport(image);
+         let http = locate::http::http_transport(ix);
          report(
             "http transport",
             http.as_ref().map_err(Clone::clone).map(|http| {
@@ -485,7 +479,7 @@ fn check(
          );
          report(
             "gateway send",
-            phoenix_sigs::macos::gateway_send(image).map(|gw| {
+            locate::gateway::send(ix).map(|gw| {
                format!(
                   "{} ({} slots, ok {:#x})",
                   at(gw.start_send_fn),
@@ -496,7 +490,7 @@ fn check(
          );
          report(
             "gateway receive",
-            phoenix_sigs::macos::gateway_recv(image).map(|recv| {
+            locate::gateway::recv(ix).map(|recv| {
                recv
                   .streams
                   .iter()
@@ -511,7 +505,7 @@ fn check(
             gpui
                .as_ref()
                .map_err(|_| "needs gpui builders".to_owned())
-               .and_then(|gpui| phoenix_sigs::macos::host_allocator(image, gpui.alloc_or_oom))
+               .and_then(|gpui| locate::http::host_allocator(ix, gpui.alloc_or_oom))
                .map(|(alloc, dealloc)| format!("alloc {}, dealloc {}", at(alloc), at(dealloc))),
          );
          let gpui_layout = gpui
@@ -527,7 +521,7 @@ fn check(
          );
          report(
             "scale fade",
-            phoenix_sigs::macos::scale_fade(image).map(|sf| {
+            locate::scale_fade::scale_fade(ix).map(|sf| {
                format!(
                   "{} (loc {}) {:x?}",
                   at(sf.into_any),
@@ -567,28 +561,22 @@ fn check(
          );
          report(
             "message json",
-            phoenix_sigs::macos::message_writer(image).map(|found| format!("{found:x?}")),
+            locate::message::message_writer(ix).map(|found| format!("{found:x?}")),
+         );
+         report(
+            "access enforced",
+            phoenix_sigs::locate::access_enforced(ix).map(|func| at(func.start)),
          );
          if macho {
             report(
-               "access enforced",
-               phoenix_sigs::macos::access_read(image)
-                  .and_then(|read| phoenix_sigs::macos::access_enforced(image, read))
-                  .map(at),
-            );
-            report(
                "pages under frame",
-               phoenix_sigs::macos::pages_under_frame(image).map(at),
+               locate::macos::pages_under_frame(ix).map(at),
             );
             report(
                "relaunch script",
-               phoenix_sigs::macos::relaunch_script(image).map(at),
+               locate::macos::relaunch_script(ix).map(at),
             );
          } else {
-            report(
-               "access enforced",
-               phoenix_sigs::locate::elf_access_enforced(ix).map(|func| at(func.start)),
-            );
             report(
                "va scaler",
                locate::video::va_scaler(ix).map(|skip| at(skip.site)),
@@ -619,6 +607,10 @@ fn check(
             locate::mobile::access_gate(ix)
                .map(|[first, second]| format!("{first:#x}, {second:#x}")),
          );
+         report(
+            "build expiry",
+            locate::mobile::build_expiry(ix).map(|check| format!("{check:#x}")),
+         );
       },
       Machine::Aarch64 | Machine::Arm => {},
    }
@@ -646,7 +638,7 @@ fn check(
    Ok(())
 }
 
-fn dump(image: &Image<'_>, arm64: bool) -> misstep::Result<()> {
+fn dump(image: &Image<'_>, isa: Isa) -> misstep::Result<()> {
    match image.build_id {
       Some(id) => println!("{} build {id}", image.file_name()),
       None => println!("{} without a build ID", image.file_name()),
@@ -677,12 +669,7 @@ fn dump(image: &Image<'_>, arm64: bool) -> misstep::Result<()> {
 
       println!("   {:<40} {:#010x}{note}", entry.name, entry.handler);
    }
-   let http = if arm64 {
-      phoenix_sigs::macos::http_transport(image)
-   } else {
-      DesktopHttpTransport::locate(image)
-   };
-   if let Ok(http) = http {
+   if let Ok(http) = locate::http::http_transport(&Index::new(image, isa)) {
       let fmt_opt = |addr: Option<usize>| {
          addr.map_or_else(|| "none".to_owned(), |addr| format!("{addr:#010x}"))
       };
@@ -712,36 +699,48 @@ impl Tools<'_> {
    /// pairs load (with the bytes there when they read as text).
    fn flat(&self, from: usize, to: usize) {
       use phoenix_hook::arm64::Insn;
-      let Some(func) = self.image.function_containing(from) else {
-         println!("{} is in no function", self.at(from));
-         return;
+      use phoenix_sigs::index::{
+         Native,
+         Op,
       };
-      let mut pages = [None::<usize>; 32];
-      for (pc, insn) in phoenix_sigs::macos::flattened_at(self.image, func) {
-         if let Insn::Adrp { rd, page } = insn {
-            pages[usize::from(rd)] = Some(page);
-         }
-         if !(from..to).contains(&pc) {
+      let ix = Index::new(self.image, Isa::Aarch64);
+      let func = match self.image.function_containing(from).map(|func| ix.func(func)) {
+         Some(Ok(func)) => func,
+         Some(Err(err)) => {
+            println!("{err}");
+            return;
+         },
+         None => {
+            println!("{} is in no function", self.at(from));
+            return;
+         },
+      };
+      // An inlined stub's steps print at the call they replace, the
+      // instruction after the last one of the function's own.
+      let mut next = func.start;
+      for step in func.flat_steps() {
+         let site = if (func.start..func.end).contains(&step.at) {
+            next = step.at + 4;
+            step.at
+         } else {
+            next
+         };
+         if !(from..to).contains(&site) {
             continue;
          }
-         let text = match insn {
-            Insn::Bl { target } => format!("call {target:#x}"),
-            Insn::AddImm { rd, rn, imm } => {
-               match pages[usize::from(rn)] {
-                  Some(page) if rn != 31 => {
-                     let addr = page + imm;
-                     let preview = self.image.read(addr, 24).map_or_else(String::new, |bytes| {
-                        String::from_utf8_lossy(bytes).replace(|c: char| c.is_control(), ".")
-                     });
-                     format!("x{rd} = {addr:#x} \"{preview}\"")
-                  },
-                  _ => format!("{insn:x?}"),
-               }
+         let text = match (step.op, step.native) {
+            (_, Native::Arm64(Insn::Adrp { .. })) => continue,
+            (Op::Call(target), _) => format!("call {target:#x}"),
+            (Op::Addr { reg, target }, _) => {
+               let preview = self.image.read(target, 24).map_or_else(String::new, |bytes| {
+                  String::from_utf8_lossy(bytes).replace(|c: char| c.is_control(), ".")
+               });
+               format!("x{reg} = {target:#x} \"{preview}\"")
             },
-            Insn::Adrp { .. } => continue,
-            other => format!("{other:x?}"),
+            (_, Native::Arm64(insn)) => format!("{insn:x?}"),
+            (op, _) => format!("{op:x?}"),
          };
-         println!("{pc:#x}  {text}");
+         println!("{site:#x}  {text}");
       }
    }
 
