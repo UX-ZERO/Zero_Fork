@@ -1,5 +1,7 @@
 //! `appearance`: themes and fonts, through the platform.
 
+use std::time::Duration;
+
 use wasmtime::component::{
    Accessor,
    HasSelf,
@@ -16,9 +18,11 @@ use crate::{
          Theme,
       },
       imports::{
+         flush,
          next_id,
-         off_thread,
+         owner,
       },
+      session::off_thread,
    },
 };
 
@@ -98,6 +102,7 @@ impl appearance::Host for Guest {
    }
 
    fn restart(&mut self) -> Result<(), appearance::LookError> {
+      flush(Duration::from_secs(2));
       Ok(platform()?.restart()?)
    }
 }
@@ -111,8 +116,9 @@ impl appearance::HostLook for Guest {
 
 impl<T: Send> appearance::HostWithStore<T> for HasSelf<Guest> {
    async fn import_font(accessor: &Accessor<T, Self>) -> Result<bool, appearance::LookError> {
-      let plugin = accessor.with(|mut access| access.get().plugin.name.clone());
-      off_thread("sunbird-wasm-font", move || Ok(platform()?.import_font(&plugin)?))
+      let plugin = owner(accessor);
+      let name = plugin.name.clone();
+      off_thread(&plugin, move || Ok(platform()?.import_font(&name)?))
          .await
          .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
    }
@@ -121,13 +127,14 @@ impl<T: Send> appearance::HostWithStore<T> for HasSelf<Guest> {
       accessor: &Accessor<T, Self>,
       face: appearance::Face,
    ) -> Result<(), appearance::LookError> {
-      let plugin = accessor.with(|mut access| access.get().plugin.name.clone());
+      let plugin = owner(accessor);
+      let name = plugin.name.clone();
       let face = match face {
          appearance::Face::Discord => Face::Discord,
          appearance::Face::System => Face::System,
          appearance::Face::Imported => Face::Imported,
       };
-      off_thread("sunbird-wasm-font", move || Ok(platform()?.set_face(&plugin, face)?))
+      off_thread(&plugin, move || Ok(platform()?.set_face(&name, face)?))
          .await
          .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
    }

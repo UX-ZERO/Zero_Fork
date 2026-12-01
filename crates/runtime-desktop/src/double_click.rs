@@ -184,10 +184,7 @@ pub mod pane {
       },
    };
 
-   use phoenix_sigs::locate::chat::{
-      self,
-      PaneCommands,
-   };
+   use phoenix_sigs::locate::chat::PaneCommands;
 
    /// `WeakEntity<ChatPaneView>`: its id, ref counts and type.
    type Handle = [u8; HANDLE];
@@ -206,7 +203,7 @@ pub mod pane {
       LazyLock::new(|| Mutex::new(HashMap::new()));
 
    pub fn install(ix: &crate::located::LazyIndex<'_>) {
-      match crate::located::get("chat::pane_commands", || chat::pane_commands(ix)) {
+      match crate::located::PANE_COMMANDS.get(ix) {
          Ok(found) => {
             let _ = COMMANDS.set(found);
          },

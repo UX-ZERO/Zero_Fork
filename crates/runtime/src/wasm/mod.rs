@@ -1,12 +1,12 @@
 //! Wasm component plugins, run by wasmtime beside the `QuickJS` engine.
 //!
-//! - Each plugin owns a `Store` behind a mutex. Blocking hooks (gateway
-//!   rewrites, send interceptors) take the lock and call into the guest on the
-//!   caller's thread, since a hop to another thread costs up to 1.8 ms on
+//! - Each running plugin is a [`Session`] owning one `Store`. Blocking hooks
+//!   (gateway rewrites, send interceptors) lock it and call into the guest on
+//!   the caller's thread, since a hop to another thread costs up to 1.8 ms on
 //!   phones against 2.4 µs for a direct call.
-//! - A worker thread per plugin drives async exports (`init`, after-hooks,
-//!   button presses) while they wait on the host, and gives the store up when a
-//!   blocking hook asks for it. Pending guest tasks survive that.
+//! - One executor thread drives every plugin's async exports (`init`,
+//!   after-hooks, button presses), holding a store only while its guest code
+//!   runs.
 //! - A trap leaves the guest's memory in an unknown state, so the store is
 //!   dropped, which unregisters everything it held, and the plugin restarts
 //!   after a backoff.
@@ -23,6 +23,7 @@ pub mod json;
 pub mod pages;
 pub mod picks;
 pub mod regex;
+pub mod session;
 pub mod tabs;
 
 use std::{
@@ -31,32 +32,28 @@ use std::{
       BTreeSet,
    },
    fmt::Write,
+   panic::{
+      self,
+      AssertUnwindSafe,
+   },
    path::{
       Path,
       PathBuf,
    },
-   pin::{
-      Pin,
-      pin,
-   },
+   pin::Pin,
    sync::{
       Arc,
       Mutex,
       MutexGuard,
       OnceLock,
       PoisonError,
+      Weak,
       atomic::{
          AtomicBool,
-         AtomicU32,
          AtomicU64,
          AtomicUsize,
          Ordering,
       },
-   },
-   task::{
-      Context,
-      Poll,
-      Waker,
    },
    thread,
    time::{
@@ -65,17 +62,17 @@ use std::{
    },
 };
 
-use futures::{
-   FutureExt,
-   StreamExt,
-   channel::mpsc as async_mpsc,
+use session::{
+   Clock,
+   Io,
+   Live,
+   Session,
 };
 use sha2::Digest;
 use wasmtime::{
    Config,
    Engine,
    Store,
-   UpdateDeadline,
    component::{
       Component,
       HasSelf,
@@ -101,28 +98,12 @@ use crate::{
 /// carry this bit, so callers route them without a lookup.
 pub const OWNED: u64 = 1 << 63;
 
-/// How long a blocking hook waits for a plugin busy with async work.
-const LOCK_WAIT: Duration = Duration::from_millis(2);
+/// Thread CPU time instantiation may use.
+const INSTANTIATE_BUDGET: Duration = Duration::from_secs(5);
 
-/// Epoch ticks a blocking call may run, one tick per [`TICK`]. Ticks count
-/// wall time, so time the OS keeps the thread paused counts too. A 10 ms
-/// budget killed a healthy plugin on a Windows VM while others compiled, and
-/// hooks measured at most 0.87 ms on the Fold.
-const BLOCKING_TICKS: u64 = 100;
-/// A blocking call longer than this is logged, well before it is killed.
-const BLOCKING_SLOW: Duration = Duration::from_millis(10);
-const TICK: Duration = Duration::from_millis(1);
-/// The tick while only async work runs, which yields once per tick.
-const ASYNC_TICK: Duration = Duration::from_millis(10);
-/// Yields this close together mean the guest ran in between without waiting
-/// on the host.
-const ASYNC_GAP: Duration = Duration::from_millis(30);
-/// How long async guest code may run without waiting on the host.
-const ASYNC_BUDGET: Duration = Duration::from_secs(5);
-/// Callbacks queued for a plugin's worker before more are dropped.
-const QUEUED: usize = 256;
-/// Callbacks a plugin may have running at once, waiting on the host.
-const IN_FLIGHT: usize = 64;
+/// Threads that compile plugins at once on a cold start, at most, which
+/// bounds its peak memory: the 39 bundled plugins peak at 87 MB on 8.
+const COMPILERS: usize = 8;
 
 /// Restarts after a trap, in order. A plugin that traps once more stays off.
 const BACKOFF: [Duration; 3] = [
@@ -191,20 +172,22 @@ const GRANTED: [(&str, Option<Permission>); 21] = [
 /// What a guest's store holds: the host side of every resource it created.
 pub struct Guest {
    plugin:   Arc<Shared>,
-   /// This store's id, which registrations carry so a callback never reaches
-   /// the store that replaced it.
-   store:    u64,
+   /// The session that owns this store, which registrations hold.
+   session:  Weak<Session>,
    table:    ResourceTable,
    /// What each held switch holds, by setting key.
    holds:    BTreeMap<String, imports::Held>,
    blocking: bool,
-   /// When the guest last hit its deadline, and how long it has run since it
-   /// last waited on the host.
-   slice:    Instant,
-   busy:     Duration,
+   /// Time the guest has run since its tasks last all waited on the host,
+   /// for the async budget. Time queued behind other plugins doesn't count.
+   burst:    Duration,
+   /// The thread CPU time when the running call started, and how much of it
+   /// the call may use.
+   cpu_at:   Duration,
+   allowed:  Duration,
+   /// Why `init` refused, which the executor turns into the failed state.
+   refused:  Option<String>,
 }
-
-static STORES: AtomicU64 = AtomicU64::new(1);
 
 /// A plugin's state that outlives its store across restarts.
 pub struct Shared {
@@ -213,8 +196,8 @@ pub struct Shared {
    specs:       Mutex<Vec<bindings::sunbird::plugin::settings::Spec>>,
    chosen:      Mutex<BTreeMap<String, Chosen>>,
    storage:     PathBuf,
-   /// Blocking callers waiting for the worker to give the store up.
-   wanted:      AtomicUsize,
+   io:          Mutex<Io>,
+   stored:      Arc<Mutex<imports::Stored>>,
 }
 
 /// The handler interfaces a plugin exports. Only `lifecycle` is required,
@@ -259,12 +242,8 @@ impl Exports {
    }
 }
 
-struct Live {
-   store:    Store<Guest>,
-   instance: Arc<Exports>,
-}
 
-/// Work the worker runs inside `run_concurrent`.
+/// Work the executor runs inside `run_concurrent`.
 type Job = Box<
    dyn for<'a> FnOnce(
          &'a wasmtime::component::Accessor<Guest>,
@@ -273,54 +252,36 @@ type Job = Box<
       + Send,
 >;
 
-/// Why the worker left `run_concurrent`.
-enum Woke {
-   Job(u64, Job),
-   /// Every task ended.
-   Idle,
-   /// A blocking hook wants the store.
-   Nudged,
-   /// The plugin stopped, or its `init` failed.
-   Closed,
+/// Where a plugin is in its life. Every start carries a token, so a restart
+/// or start that a stop or another start overtook never publishes.
+enum Lifecycle {
+   Off,
+   Starting { token: u64, traps: u32 },
+   Running { session: Arc<Session>, traps: u32 },
+   Backoff { token: u64, traps: u32 },
+   Failed(String),
 }
 
-struct Plugin {
-   shared:     Arc<Shared>,
-   bytes:      Arc<[u8]>,
-   header:     Header,
-   live:       Mutex<Option<Live>>,
-   jobs:       Mutex<Option<async_mpsc::Sender<(u64, Job)>>>,
-   /// Wakes the worker out of `run_concurrent` so a blocking hook can lock.
-   nudge:      Mutex<Option<async_mpsc::UnboundedSender<()>>>,
-   traps:      AtomicU32,
-   enabled:    AtomicBool,
-   failed:     Mutex<Option<String>>,
-   /// The store whose `init` refused and why, which the worker turns into the
-   /// failed state once it lets go of the store.
-   refused:    Mutex<Option<(u64, String)>>,
-   /// Bumped on every stop and start, so a restart scheduled before one of
-   /// them never boots.
-   generation: AtomicU64,
-   /// The id of the store that runs now.
-   current:    AtomicU64,
+fn token() -> u64 {
+   static NEXT: AtomicU64 = AtomicU64::new(1);
+   NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) struct Plugin {
+   shared: Arc<Shared>,
+   bytes:  Arc<[u8]>,
+   header: Header,
+   state:  Mutex<Lifecycle>,
 }
 
 pub struct Host {
-   engine:   Engine,
-   linker:   Linker<Guest>,
-   plugins:  Mutex<BTreeMap<String, Arc<Plugin>>>,
+   engine:  Engine,
+   linker:  Linker<Guest>,
+   plugins: Mutex<BTreeMap<String, Arc<Plugin>>>,
    /// The components the patcher bundled, which a Discord update carries over.
-   bundled:  Mutex<BTreeMap<String, Arc<[u8]>>>,
-   /// Blocking calls in flight, which the ticker advances the epoch for every
-   /// [`TICK`].
-   blocking: AtomicUsize,
-   /// Workers running guest tasks, which the ticker advances the epoch for
-   /// every [`ASYNC_TICK`].
-   running:  AtomicUsize,
-   /// Blocking callers waiting out their deadline, woken every tick.
-   waiting:  Mutex<Vec<Waker>>,
-   ticker:   thread::Thread,
-   cache:    PathBuf,
+   bundled: Mutex<BTreeMap<String, Arc<[u8]>>>,
+   clock:   Clock,
+   cache:   PathBuf,
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
@@ -339,6 +300,15 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
    if let Some(host) = HOST.get() {
       return Ok(host);
    }
+   let failed = |name: &str| {
+      let name = name.to_owned();
+      move |err: wasmtime::Error| {
+         WasmError::Start {
+            name,
+            message: err.to_string(),
+         }
+      }
+   };
    let mut config = Config::new();
    config
       .wasm_component_model_async(true)
@@ -357,99 +327,34 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
       None
    };
    if let Some(pulley) = pulley {
-      config.target(pulley).map_err(|err| {
-         WasmError::Start {
-            name:    "engine".to_owned(),
-            message: err.to_string(),
-         }
-      })?;
+      config.target(pulley).map_err(failed("engine"))?;
    }
-   let engine = Engine::new(&config).map_err(|err| {
-      WasmError::Start {
-         name:    "engine".to_owned(),
-         message: err.to_string(),
-      }
-   })?;
+   let engine = Engine::new(&config).map_err(failed("engine"))?;
    let mut linker = Linker::new(&engine);
-   bindings::Plugin::add_to_linker::<Guest, HasSelf<Guest>>(&mut linker, |guest| guest).map_err(
-      |err| {
-         WasmError::Start {
-            name:    "linker".to_owned(),
-            message: err.to_string(),
-         }
-      },
-   )?;
+   bindings::Plugin::add_to_linker::<Guest, HasSelf<Guest>>(&mut linker, |guest| guest)
+      .map_err(failed("linker"))?;
    let cache = home.join("cache").join("wasm").join(format!(
       "{:016x}",
       hash(&engine.precompile_compatibility_hash())
    ));
-   let ticker = thread::Builder::new()
-      .name("sunbird-wasm-epoch".to_owned())
-      .spawn(tick)
-      .map_err(|err| {
-         WasmError::Start {
-            name:    "epoch thread".to_owned(),
-            message: err.to_string(),
-         }
-      })?;
-   let host = HOST.get_or_init(|| {
+   let threads = |err: std::io::Error| {
+      WasmError::Start {
+         name:    "threads".to_owned(),
+         message: err.to_string(),
+      }
+   };
+   let clock = Clock::start(engine.clone()).map_err(threads)?;
+   session::start_exec().map_err(threads)?;
+   Ok(HOST.get_or_init(|| {
       Host {
          engine,
          linker,
          plugins: Mutex::new(BTreeMap::new()),
          bundled: Mutex::new(BTreeMap::new()),
-         blocking: AtomicUsize::new(0),
-         running: AtomicUsize::new(0),
-         waiting: Mutex::new(Vec::new()),
-         ticker: ticker.thread().clone(),
+         clock,
          cache,
       }
-   });
-   ticker.thread().unpark();
-   Ok(host)
-}
-
-/// Advances the epoch while guest code runs, once [`HOST`] is set.
-fn tick() {
-   let host = loop {
-      match HOST.get() {
-         Some(host) => break host,
-         None => thread::park(),
-      }
-   };
-   loop {
-      let tick = if host.blocking.load(Ordering::Acquire) > 0 {
-         TICK
-      } else if host.running.load(Ordering::Acquire) > 0 {
-         ASYNC_TICK
-      } else {
-         thread::park();
-         continue;
-      };
-      thread::park_timeout(tick);
-      host.engine.increment_epoch();
-      for waker in lock(&host.waiting).drain(..) {
-         waker.wake();
-      }
-   }
-}
-
-/// Resolves once `at` passes, polled again on every tick.
-struct Deadline {
-   host: &'static Host,
-   at:   Instant,
-}
-
-impl Future for Deadline {
-   type Output = ();
-
-   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-      if Instant::now() >= self.at {
-         return Poll::Ready(());
-      }
-      lock(&self.host.waiting).push(cx.waker().clone());
-      Poll::Pending
-   }
+   }))
 }
 
 fn hash(value: &impl std::hash::Hash) -> u64 {
@@ -462,15 +367,85 @@ fn hash(value: &impl std::hash::Hash) -> u64 {
 }
 
 impl Host {
-   /// Counts a thread into `counter` and wakes the ticker when it was idle.
-   fn count_in(&self, counter: &AtomicUsize) {
-      if counter.fetch_add(1, Ordering::AcqRel) == 0 {
-         self.ticker.unpark();
+   /// Compiles the plugins in `found` whose code isn't cached yet, several at
+   /// once, so [`Self::load_installed`] finds each one cached and starts them
+   /// in order, as closely spaced as on a warm start.
+   fn compile_missing(&self, found: &BTreeMap<String, std::io::Result<Vec<u8>>>) {
+      // Android loads plugins in the library's constructor, under the linker's
+      // lock, which a compiler panic unwinding on another thread would wait on
+      // forever while the constructor waits for that thread.
+      if cfg!(target_os = "android") {
+         return;
       }
+      // Largest first, so the slowest compile never starts last.
+      let mut plugins = found
+         .iter()
+         .filter_map(|(name, bytes)| Some((name, bytes.as_ref().ok()?)))
+         .collect::<Vec<_>>();
+      plugins.sort_by_key(|(_, bytes)| std::cmp::Reverse(bytes.len()));
+      let threads = thread::available_parallelism()
+         .map_or(1, std::num::NonZero::get)
+         .min(COMPILERS)
+         .min(plugins.len());
+      if threads < 2 {
+         return;
+      }
+      // Without a cache the load loop would compile every plugin again.
+      if let Err(err) = std::fs::create_dir_all(&self.cache) {
+         log::warn!(
+            "wasm: no code cache at {}, compiling plugins one at a time: {err}",
+            self.cache.display()
+         );
+         return;
+      }
+      let next = AtomicUsize::new(0);
+      let unwritable = AtomicBool::new(false);
+      // The threads hash the plugins too, which is all a warm start does here.
+      let work = || {
+         while let Some((name, bytes)) = plugins.get(next.fetch_add(1, Ordering::Relaxed)) {
+            // The load loop turns these away before compiling them.
+            if unwritable.load(Ordering::Relaxed) || vet(name, bytes).is_err() {
+               continue;
+            }
+            let cached = self.cache_path(bytes);
+            if !cached.exists() {
+               // The load loop compiles a plugin that fails or panics here
+               // again, and reports it there after the plugins before it
+               // have started.
+               let built =
+                  panic::catch_unwind(AssertUnwindSafe(|| self.build(name, bytes, &cached)));
+               // A cache that takes no file would have the loop compile
+               // every plugin a second time.
+               if matches!(built, Ok(Ok(_))) && !cached.exists() {
+                  unwritable.store(true, Ordering::Relaxed);
+               }
+            }
+         }
+      };
+      thread::scope(|scope| {
+         for _ in 0..threads {
+            // A thread the OS refuses leaves its share to the others, or to
+            // the load loop.
+            if let Err(err) = thread::Builder::new()
+               .name("sunbird-wasm-compile".to_owned())
+               .spawn_scoped(scope, work)
+            {
+               log::warn!("wasm: could not start a compile thread: {err}");
+            }
+         }
+      });
    }
 
    /// Compiles `bytes`, or loads the cached code for them.
    fn compile(&self, name: &str, bytes: &[u8]) -> Result<Component, WasmError> {
+      let cached = self.cache_path(bytes);
+      self
+         .cached(name, &cached)
+         .map_or_else(|| self.build(name, bytes, &cached), Ok)
+   }
+
+   /// Where the code compiled from `bytes` is cached.
+   fn cache_path(&self, bytes: &[u8]) -> PathBuf {
       let mut file = sha2::Sha256::digest(bytes)
          .iter()
          .fold(String::new(), |mut file, byte| {
@@ -478,12 +453,27 @@ impl Host {
             file
          });
       file.push_str(".cwasm");
-      let cached = self.cache.join(file);
+      self.cache.join(file)
+   }
+
+   /// The code cached at `cached`. One that exists and won't load is logged,
+   /// since every launch then compiles it again.
+   fn cached(&self, name: &str, cached: &Path) -> Option<Component> {
       // SAFETY: the cache directory is keyed by this engine's compatibility
       // hash and only this process writes `.cwasm` files into it.
-      if let Ok(component) = unsafe { Component::deserialize_file(&self.engine, &cached) } {
-         return Ok(component);
+      match unsafe { Component::deserialize_file(&self.engine, cached) } {
+         Ok(component) => Some(component),
+         Err(err) => {
+            if cached.exists() {
+               log::warn!("wasm: cached code for {name} did not load, compiling again: {err:#}");
+            }
+            None
+         },
       }
+   }
+
+   /// Compiles `bytes` and caches the code at `cached`.
+   fn build(&self, name: &str, bytes: &[u8], cached: &Path) -> Result<Component, WasmError> {
       let started = Instant::now();
       let component = Component::new(&self.engine, bytes).map_err(|err| {
          WasmError::Compile {
@@ -494,7 +484,7 @@ impl Host {
       log::info!("wasm: compiled {name} in {:?}", started.elapsed());
       if let Ok(code) = component.serialize()
          && std::fs::create_dir_all(&self.cache).is_ok()
-         && let Err(err) = crate::atomic_file::replace(&cached, &code)
+         && let Err(err) = crate::atomic_file::replace(cached, &code)
       {
          log::warn!("wasm: could not cache {name}: {err}");
       }
@@ -531,19 +521,7 @@ impl Host {
       name: &str,
       bytes: &[u8],
    ) -> Result<(Manifest, Component, BTreeSet<Permission>), WasmError> {
-      let manifest = manifest(bytes).ok_or_else(|| {
-         WasmError::Manifest {
-            name: name.to_owned(),
-         }
-      })?;
-      if let Some(min) = &manifest.min_sunbird
-         && crate::update::outdated(min)
-      {
-         return Err(WasmError::TooOld {
-            name: name.to_owned(),
-            min:  min.clone(),
-         });
-      }
+      let manifest = vet(name, bytes)?;
       let component = self.compile(name, bytes)?;
       let grants = self.grants(name, &component)?;
       let pre = self.linker.instantiate_pre(&component).map_err(|err| {
@@ -579,295 +557,101 @@ impl Host {
       };
       let old = lock(&self.plugins).remove(name);
       if let Some(old) = old {
-         old.stop();
+         old.stop(Lifecycle::Off);
       }
       let Choices { enabled, chosen } = choices;
       let on = enabled.unwrap_or(!header.default_off);
       let state = crate::state().ok_or(WasmError::NotStarted)?;
+      let token = token();
+      let storage = state.storage_path(name);
       let plugin = Arc::new(Plugin {
          shared: Arc::new(Shared {
             name:        name.to_owned(),
             permissions: Arc::new(Permissions::Declared(grants)),
             specs:       Mutex::new(Vec::new()),
             chosen:      Mutex::new(chosen),
-            storage:     state.storage_path(name),
-            wanted:      AtomicUsize::new(0),
+            stored:      imports::stored(&storage),
+            storage,
+            io:          Mutex::default(),
          }),
          bytes: bytes.into(),
          header,
-         live: Mutex::new(None),
-         jobs: Mutex::new(None),
-         nudge: Mutex::new(None),
-         traps: AtomicU32::new(0),
-         enabled: AtomicBool::new(on),
-         failed: Mutex::new(None),
-         refused: Mutex::new(None),
-         generation: AtomicU64::new(0),
-         current: AtomicU64::new(0),
+         state: Mutex::new(if on {
+            Lifecycle::Starting { token, traps: 0 }
+         } else {
+            Lifecycle::Off
+         }),
       });
       lock(&self.plugins).insert(name.to_owned(), Arc::clone(&plugin));
       if on {
-         self.boot(&plugin, &component, 0);
+         self.boot(&plugin, &component, token);
       }
       Ok(())
    }
 
-   /// Starts a store for `plugin` unless it stopped or started again since
-   /// `generation`.
-   fn boot(&'static self, plugin: &Arc<Plugin>, component: &Component, generation: u64) {
+   /// Starts a session for `plugin` if it is still starting under `token`.
+   fn boot(&'static self, plugin: &Arc<Plugin>, component: &Component, token: u64) {
+      let session = Arc::new(Session::new(
+         Arc::clone(&plugin.shared),
+         Arc::downgrade(plugin),
+      ));
       let guest = Guest {
          plugin:   Arc::clone(&plugin.shared),
-         store:    STORES.fetch_add(1, Ordering::Relaxed),
+         session:  Arc::downgrade(&session),
          table:    ResourceTable::new(),
          holds:    BTreeMap::new(),
          blocking: false,
-         slice:    Instant::now(),
-         busy:     Duration::ZERO,
+         burst:    Duration::ZERO,
+         cpu_at:   Duration::ZERO,
+         allowed:  Duration::ZERO,
+         refused:  None,
       };
-      let id = guest.store;
-      let mut store = Store::new(&self.engine, guest);
-      store.epoch_deadline_callback(|mut state| {
-         let guest = state.data_mut();
-         if guest.blocking {
-            wasmtime::bail!("a blocking hook ran past {BLOCKING_TICKS} ticks");
-         }
-         let now = Instant::now();
-         let gap = now.duration_since(guest.slice);
-         guest.busy = if gap <= ASYNC_GAP {
-            guest.busy + gap
-         } else {
-            Duration::ZERO
-         };
-         guest.slice = now;
-         if guest.busy > ASYNC_BUDGET {
-            wasmtime::bail!("ran {ASYNC_BUDGET:?} without waiting on the host");
-         }
-         Ok(UpdateDeadline::Yield(1))
-      });
-      // A yield outside `run_concurrent` is never resumed, and instantiating
-      // runs outside it, so the yielding deadline starts after.
-      store.set_epoch_deadline(u64::MAX / 2);
+      let mut store = session::store(&self.engine, guest);
+      session::arm(&mut store, INSTANTIATE_BUDGET);
+      self.clock.enter();
       let instance = self.linker.instantiate_pre(component).and_then(|pre| {
          let instance = futures::executor::block_on(pre.instantiate_async(&mut store))?;
          Exports::load(&mut store, &pre, &instance)
       });
-      store.set_epoch_deadline(1);
+      self.clock.leave();
       let instance = match instance {
          Ok(instance) => Arc::new(instance),
          Err(err) => {
-            plugin.fail(format!("{err:#}"));
+            plugin.fail_start(token, format!("{err:#}"));
             return;
          },
       };
-      let mut live = lock(&plugin.live);
-      if plugin.generation.load(Ordering::Acquire) != generation
-         || !plugin.enabled.load(Ordering::Acquire)
       {
-         return;
-      }
-      *live = Some(Live { store, instance });
-      plugin.current.store(id, Ordering::Release);
-      drop(live);
-      *lock(&plugin.failed) = None;
-      *lock(&plugin.refused) = None;
-      if let Err(err) = self.spawn_worker(plugin, id) {
-         plugin.fail(format!("no worker thread: {err}"));
-         return;
-      }
-      let refusing = Arc::clone(plugin);
-      plugin.run(
-         id,
-         Box::new(move |accessor, instance| {
-            Box::pin(async move {
-               let started = instance.lifecycle.call_init(accessor).await?;
-               if let Err(message) = started {
-                  *lock(&refusing.refused) = Some((id, message));
-               }
-               Ok(())
-            })
-         }),
-      );
-   }
-
-   fn spawn_worker(&'static self, plugin: &Arc<Plugin>, id: u64) -> std::io::Result<()> {
-      let (jobs, mut queue) = async_mpsc::channel::<(u64, Job)>(QUEUED);
-      let (nudge, mut nudged) = async_mpsc::unbounded::<()>();
-      let worker = Arc::clone(plugin);
-      let spawned = thread::Builder::new()
-         .name(format!("sunbird-wasm-{}", plugin.shared.name))
-         .spawn(move || {
-            let plugin = worker;
-            let mut pending = 0usize;
-            let (done, mut finished) = async_mpsc::unbounded::<()>();
-            loop {
-               if pending == 0 {
-                  let Some((id, job)) = futures::executor::block_on(queue.next()) else {
-                     return;
-                  };
-                  if plugin.spawn_job(id, job, &done) {
-                     pending += 1;
-                  }
-                  continue;
-               }
-               while plugin.shared.wanted.load(Ordering::Acquire) > 0 {
-                  thread::yield_now();
-               }
-               let mut live = lock(&plugin.live);
-               let Some(Live { store, .. }) = live.as_mut() else {
-                  return;
-               };
-               self.count_in(&self.running);
-               let outcome = futures::executor::block_on(store.run_concurrent(async |_| {
-                  let mut ended = 0;
-                  let woke = loop {
-                     let event = if pending - ended < IN_FLIGHT {
-                        futures::select! {
-                           job = queue.next() => job.map(|(id, job)| Some(Woke::Job(id, job))),
-                           end = finished.next() => end.map(|()| None),
-                           nudge = nudged.next() => nudge.map(|()| Some(Woke::Nudged)),
-                        }
-                     } else {
-                        futures::select! {
-                           end = finished.next() => end.map(|()| None),
-                           nudge = nudged.next() => nudge.map(|()| Some(Woke::Nudged)),
-                        }
-                     };
-                     match event {
-                        None => break Woke::Closed,
-                        Some(Some(woke)) => break woke,
-                        Some(None) => {
-                           ended += 1;
-                           if lock(&plugin.refused).as_ref().is_some_and(|(by, _)| *by == id) {
-                              break Woke::Closed;
-                           }
-                           if ended == pending {
-                              break Woke::Idle;
-                           }
-                        },
-                     }
-                  };
-                  (woke, ended)
-               }));
-               self.running.fetch_sub(1, Ordering::AcqRel);
-               drop(live);
-               let woke = match outcome {
-                  Ok((woke, ended)) => {
-                     pending -= ended;
-                     woke
-                  },
-                  Err(err) => {
-                     self.trapped(&plugin, &err);
-                     return;
-                  },
-               };
-               let refused = {
-                  let mut refused = lock(&plugin.refused);
-                  refused
-                     .as_ref()
-                     .is_some_and(|(by, _)| *by == id)
-                     .then(|| refused.take())
-                     .flatten()
-               };
-               if let Some((_, message)) = refused {
-                  plugin.fail_store(id, format!("init: {message}"));
-                  return;
-               }
-               match woke {
-                  Woke::Job(id, job) => {
-                     if plugin.spawn_job(id, job, &done) {
-                        pending += 1;
-                     }
-                  },
-                  Woke::Idle | Woke::Nudged => {},
-                  Woke::Closed => return,
-               }
-            }
-         });
-      spawned?;
-      *lock(&plugin.jobs) = Some(jobs);
-      *lock(&plugin.nudge) = Some(nudge);
-      Ok(())
-   }
-
-   fn trapped(&'static self, plugin: &Arc<Plugin>, err: &wasmtime::Error) {
-      let name = plugin.shared.name.clone();
-      plugin.stop();
-      let generation = plugin.generation.load(Ordering::Acquire);
-      let traps = plugin.traps.fetch_add(1, Ordering::AcqRel);
-      let Some(wait) = BACKOFF.get(traps as usize).copied() else {
-         plugin.fail(format!("trapped {} times, last: {err:#}", traps + 1));
-         log::error!(
-            "[{name}] turned off after trapping {} times: {err:#}",
-            traps + 1
-         );
-         return;
-      };
-      log::error!("[{name}] trapped, restarting in {wait:?}: {err:#}");
-      let restarting = Arc::clone(plugin);
-      let restart = thread::Builder::new()
-         .name(format!("sunbird-wasm-restart-{name}"))
-         .spawn(move || {
-            thread::sleep(wait);
-            if restarting.generation.load(Ordering::Acquire) != generation {
-               return;
-            }
-            match self.compile(&name, &restarting.bytes) {
-               Ok(component) => self.boot(&restarting, &component, generation),
-               Err(err) => restarting.fail(err.to_string()),
-            }
-         });
-      if let Err(err) = restart {
-         plugin.fail(format!("could not schedule a restart: {err}"));
-      }
-   }
-
-   /// Runs `call` on the caller's thread against the store `id` of `plugin`,
-   /// within [`BLOCKING_TICKS`], waits on the host included. `None` when that
-   /// store is gone, busy past [`LOCK_WAIT`], or trapped.
-   fn blocking<R>(
-      &'static self,
-      plugin: &Arc<Plugin>,
-      id: u64,
-      call: impl AsyncFnOnce(&wasmtime::component::Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
-   ) -> Option<R> {
-      let mut live = plugin.take_store()?;
-      let Live { store, instance } = live.as_mut()?;
-      if store.data().store != id {
-         return None;
-      }
-      let instance = Arc::clone(instance);
-      // A yield would just be resumed here, so the deadline traps instead.
-      store.data_mut().blocking = true;
-      store.set_epoch_deadline(BLOCKING_TICKS);
-      self.count_in(&self.blocking);
-      let started = Instant::now();
-      let budget = Deadline {
-         host: self,
-         at:   started + TICK * u32::try_from(BLOCKING_TICKS).unwrap_or(u32::MAX),
-      };
-      let outcome = futures::executor::block_on(store.run_concurrent(async |accessor| {
-         let mut call = pin!(call(accessor, &instance).fuse());
-         let mut budget = budget.fuse();
-         futures::select_biased! {
-            outcome = call => outcome.map(Some),
-            () = budget => Ok(None),
+         let mut state = lock(&plugin.state);
+         let Lifecycle::Starting { token: now, traps } = *state else {
+            return;
+         };
+         if now != token {
+            return;
          }
-      }));
-      let took = started.elapsed();
-      self.blocking.fetch_sub(1, Ordering::AcqRel);
-      if took > BLOCKING_SLOW {
-         log::warn!("[{}] a blocking hook took {took:?}", plugin.shared.name);
+         session.start(Live { store, instance });
+         *state = Lifecycle::Running {
+            session: Arc::clone(&session),
+            traps,
+         };
       }
-      store.data_mut().blocking = false;
-      store.set_epoch_deadline(1);
-      drop(live);
-      let failed = match outcome {
-         Ok(Ok(Some(value))) => return Some(value),
-         Ok(Ok(None)) => wasmtime::format_err!("a blocking hook waited past {took:?}"),
-         Ok(Err(err)) | Err(err) => err,
-      };
-      self.trapped(plugin, &failed);
-      None
+      session.run(Box::new(move |accessor, instance| {
+         Box::pin(async move {
+            let started = instance.lifecycle.call_init(accessor).await?;
+            if let Err(message) = started {
+               accessor.with(|mut access| access.get().refused = Some(message));
+            }
+            Ok(())
+         })
+      }));
+   }
+
+   /// Compiles plugin `plugin` and boots it under `token`.
+   fn restart(&'static self, plugin: &Arc<Plugin>, token: u64) {
+      match self.compile(&plugin.shared.name, &plugin.bytes) {
+         Ok(component) => self.boot(plugin, &component, token),
+         Err(err) => plugin.fail_start(token, err.to_string()),
+      }
    }
 
    fn plugin(&self, name: &str) -> Option<Arc<Plugin>> {
@@ -911,19 +695,19 @@ impl Host {
       let Some(plugin) = self.plugin(name) else {
          return;
       };
-      if plugin.enabled.swap(enabled, Ordering::AcqRel) == enabled {
+      if !enabled {
+         plugin.stop(Lifecycle::Off);
          return;
       }
-      if enabled {
-         plugin.traps.store(0, Ordering::Release);
-         let generation = plugin.generation.fetch_add(1, Ordering::AcqRel) + 1;
-         match self.compile(name, &plugin.bytes) {
-            Ok(component) => self.boot(&plugin, &component, generation),
-            Err(err) => plugin.fail(err.to_string()),
+      let token = token();
+      {
+         let mut state = lock(&plugin.state);
+         if !matches!(*state, Lifecycle::Off | Lifecycle::Failed(_)) {
+            return;
          }
-      } else {
-         plugin.stop();
+         *state = Lifecycle::Starting { token, traps: 0 };
       }
+      self.restart(&plugin, token);
    }
 
    /// Loads `bundled` and every `*.wasm` file in `dir`, a file replacing the
@@ -959,6 +743,11 @@ impl Host {
          };
          found.insert(name.to_owned(), std::fs::read(&path));
       }
+      let mut saved = SavedChoices::read(choices_path);
+      // No plugin starts without its choices, so none is compiled for nothing.
+      if saved.is_ok() {
+         self.compile_missing(&found);
+      }
       let mut names = Vec::new();
       for (name, bytes) in found {
          let loaded = bytes
@@ -968,7 +757,18 @@ impl Host {
                   message: err.to_string(),
                }
             })
-            .and_then(|bytes| self.load(&name, bytes, choices(choices_path, &name)?));
+            .and_then(|bytes| {
+               let choices = saved
+                  .as_mut()
+                  .map(|saved| saved.take(&name))
+                  .map_err(|message| {
+                     WasmError::Start {
+                        name:    name.clone(),
+                        message: message.clone(),
+                     }
+                  })?;
+               self.load(&name, bytes, choices)
+            });
          match loaded {
             Ok(()) => names.push(name),
             Err(err) => log::error!("{err}, loading the other plugins"),
@@ -982,16 +782,18 @@ impl Host {
       let Some(plugin) = self.plugin(name) else {
          return;
       };
-      if !plugin.enabled.load(Ordering::Acquire) {
-         return;
+      let token = token();
+      let old = {
+         let mut state = lock(&plugin.state);
+         if matches!(*state, Lifecycle::Off) {
+            return;
+         }
+         std::mem::replace(&mut *state, Lifecycle::Starting { token, traps: 0 })
+      };
+      if let Lifecycle::Running { session, .. } = old {
+         session.close();
       }
-      plugin.stop();
-      plugin.traps.store(0, Ordering::Release);
-      let generation = plugin.generation.load(Ordering::Acquire);
-      match self.compile(name, &plugin.bytes) {
-         Ok(component) => self.boot(&plugin, &component, generation),
-         Err(err) => plugin.fail(err.to_string()),
-      }
+      self.restart(&plugin, token);
    }
 
    /// Each wasm plugin the user turned on or off against its default.
@@ -999,10 +801,7 @@ impl Host {
    pub fn toggled(&self) -> (Vec<String>, Vec<String>) {
       let (mut enabled, mut disabled) = (Vec::new(), Vec::new());
       for (name, plugin) in lock(&self.plugins).iter() {
-         match (
-            plugin.header.default_off,
-            plugin.enabled.load(Ordering::Acquire),
-         ) {
+         match (plugin.header.default_off, plugin.enabled()) {
             (true, true) => enabled.push(name.clone()),
             (false, false) => disabled.push(name.clone()),
             _ => {},
@@ -1014,7 +813,7 @@ impl Host {
    pub fn unload(&self, name: &str) {
       let plugin = lock(&self.plugins).remove(name);
       if let Some(plugin) = plugin {
-         plugin.stop();
+         plugin.stop(Lifecycle::Off);
       }
    }
 
@@ -1024,7 +823,10 @@ impl Host {
       };
       lock(&plugin.shared.chosen).insert(key.to_owned(), value.clone());
       let key = key.to_owned();
-      plugin.run_current(Box::new(move |accessor, instance| {
+      let Some(session) = plugin.session() else {
+         return;
+      };
+      session.run(Box::new(move |accessor, instance| {
          Box::pin(async move {
             accessor.with(|mut access| access.get().sync_holds());
             match instance.settings.as_ref() {
@@ -1044,7 +846,10 @@ impl Host {
          return;
       };
       let key = key.to_owned();
-      plugin.run_current(Box::new(move |accessor, instance| {
+      let Some(session) = plugin.session() else {
+         return;
+      };
+      session.run(Box::new(move |accessor, instance| {
          Box::pin(async move {
             match instance.settings.as_ref() {
                Some(handler) => handler.call_on_press(accessor, key).await,
@@ -1066,125 +871,125 @@ impl Host {
 }
 
 impl Plugin {
-   /// Locks the store for a blocking call, asking the worker to give it up.
-   fn take_store(&self) -> Option<MutexGuard<'_, Option<Live>>> {
-      if let Ok(live) = self.live.try_lock() {
-         return Some(live);
-      }
-      self.shared.wanted.fetch_add(1, Ordering::AcqRel);
-      if let Some(nudge) = lock(&self.nudge).as_ref() {
-         let _ = nudge.unbounded_send(());
-      }
-      let deadline = Instant::now() + LOCK_WAIT;
-      let live = loop {
-         if let Ok(live) = self.live.try_lock() {
-            break Some(live);
-         }
-         if Instant::now() >= deadline {
-            log::warn!(
-               "[{}] busy past {LOCK_WAIT:?}, hook skipped",
-               self.shared.name
-            );
-            break None;
-         }
-         thread::yield_now();
-      };
-      self.shared.wanted.fetch_sub(1, Ordering::AcqRel);
-      live
-   }
-
-   /// Queues async work for the store that runs now.
-   fn run_current(&self, job: Job) {
-      self.run(self.current.load(Ordering::Acquire), job);
-   }
-
-   /// Queues async work for the worker of store `id`.
-   fn run(&self, id: u64, job: Job) {
-      let sent = match lock(&self.jobs).as_mut() {
-         Some(jobs) => jobs.try_send((id, job)),
-         None => return,
-      };
-      if let Err(err) = sent
-         && err.is_full()
-      {
-         log::warn!(
-            "[{}] {QUEUED} callbacks queued, dropped one",
-            self.shared.name
-         );
+   fn session(&self) -> Option<Arc<Session>> {
+      match &*lock(&self.state) {
+         Lifecycle::Running { session, .. } => Some(Arc::clone(session)),
+         _ => None,
       }
    }
 
-   /// Starts `job` as a task in store `id`, signalling `done` when it ends.
-   fn spawn_job(&self, id: u64, job: Job, done: &async_mpsc::UnboundedSender<()>) -> bool {
-      let mut live = lock(&self.live);
-      let Some(Live { store, instance }) = live.as_mut() else {
-         return false;
-      };
-      if store.data().store != id {
-         return false;
+   fn enabled(&self) -> bool {
+      !matches!(*lock(&self.state), Lifecycle::Off)
+   }
+
+   /// Moves to `next`, dropping the running store.
+   fn stop(&self, next: Lifecycle) {
+      let old = std::mem::replace(&mut *lock(&self.state), next);
+      if let Lifecycle::Running { session, .. } = old {
+         session.close();
       }
-      let instance = Arc::clone(instance);
-      let done = done.clone();
-      let name = self.shared.name.clone();
-      let spawned = store.spawn(
-         async move |accessor: &wasmtime::component::Accessor<Guest>| {
-            let outcome = job(accessor, instance).await;
-            let _ = done.unbounded_send(());
-            if let Err(err) = &outcome {
-               log::error!("[{name}] {err:#}");
-            }
-            outcome
-         },
-      );
-      drop(live);
-      spawned.is_ok()
    }
 
-   /// Drops the store, which drops every resource and so every registration.
-   fn stop(&self) {
-      self.generation.fetch_add(1, Ordering::AcqRel);
-      *lock(&self.jobs) = None;
-      *lock(&self.nudge) = None;
-      *lock(&self.live) = None;
+   /// Marks a start under `token` failed, unless something overtook it.
+   fn fail_start(&self, token: u64, message: String) {
+      let mut state = lock(&self.state);
+      if matches!(*state, Lifecycle::Starting { token: now, .. } if now == token) {
+         log::error!("[{}] {message}", self.shared.name);
+         *state = Lifecycle::Failed(message);
+      }
    }
 
-   /// [`Self::fail`] if store `id` still runs, so a refusal from a store a
-   /// reload replaced never stops its successor.
-   fn fail_store(&self, id: u64, message: String) {
-      let mut live = lock(&self.live);
-      if live.as_ref().is_none_or(|live| live.store.data().store != id) {
+   /// Marks the plugin failed if `session` still runs it.
+   fn failed_by(&self, session: &Arc<Session>, message: String) {
+      let mut state = lock(&self.state);
+      if !matches!(&*state, Lifecycle::Running { session: now, .. } if Arc::ptr_eq(now, session)) {
          return;
       }
       log::error!("[{}] {message}", self.shared.name);
-      *lock(&self.failed) = Some(message);
-      self.generation.fetch_add(1, Ordering::AcqRel);
-      *lock(&self.jobs) = None;
-      *lock(&self.nudge) = None;
-      let stopped = live.take();
-      drop(live);
-      drop(stopped);
+      let old = std::mem::replace(&mut *state, Lifecycle::Failed(message));
+      drop(state);
+      if let Lifecycle::Running { session, .. } = old {
+         session.close();
+      }
    }
 
-   fn fail(&self, message: String) {
-      log::error!("[{}] {message}", self.shared.name);
-      *lock(&self.failed) = Some(message);
-      self.stop();
+   /// Restarts after a backoff when `session`, which trapped, still runs the
+   /// plugin, and turns it off after the last one.
+   fn trapped_in(self: &Arc<Self>, session: &Arc<Session>, err: &wasmtime::Error) {
+      let name = &self.shared.name;
+      let mut state = lock(&self.state);
+      let Lifecycle::Running { session: now, traps } = &*state else {
+         return;
+      };
+      if !Arc::ptr_eq(now, session) {
+         return;
+      }
+      let traps = traps + 1;
+      let Some(wait) = BACKOFF.get(traps as usize - 1).copied() else {
+         log::error!("[{name}] turned off after trapping {traps} times: {err:#}");
+         let old = std::mem::replace(
+            &mut *state,
+            Lifecycle::Failed(format!("trapped {traps} times, last: {err:#}")),
+         );
+         drop(state);
+         if let Lifecycle::Running { session, .. } = old {
+            session.close();
+         }
+         return;
+      };
+      log::error!("[{name}] trapped, restarting in {wait:?}: {err:#}");
+      let token = token();
+      let old = std::mem::replace(&mut *state, Lifecycle::Backoff { token, traps });
+      drop(state);
+      if let Lifecycle::Running { session, .. } = old {
+         session.close();
+      }
+      let (Some(exec), Some(host)) = (session::exec(), host()) else {
+         return;
+      };
+      let plugin = Arc::downgrade(self);
+      exec.after(
+         wait,
+         Box::new(move || {
+            let Some(plugin) = plugin.upgrade() else {
+               return;
+            };
+            {
+               let mut state = lock(&plugin.state);
+               let Lifecycle::Backoff { token: now, traps } = *state else {
+                  return;
+               };
+               if now != token {
+                  return;
+               }
+               *state = Lifecycle::Starting { token, traps };
+            }
+            // Compiling can take a second, which the executor can't spend.
+            let starting = Arc::clone(&plugin);
+            if let Err(err) = std::thread::Builder::new()
+               .name("sunbird-wasm-restart".to_owned())
+               .spawn(move || host.restart(&starting, token))
+            {
+               plugin.fail_start(token, format!("no restart thread: {err}"));
+            }
+         }),
+      );
    }
 
    fn info(&self) -> PluginInfo {
       let specs = lock(&self.shared.specs).clone();
       let chosen = lock(&self.shared.chosen).clone();
-      let failed = lock(&self.failed).clone();
+      let state = match &*lock(&self.state) {
+         Lifecycle::Off => PluginState::Off,
+         Lifecycle::Failed(error) => PluginState::Failed(error.clone()),
+         _ => PluginState::On,
+      };
       PluginInfo {
-         name:        self.shared.name.clone(),
-         state:       match (self.enabled.load(Ordering::Acquire), failed) {
-            (false, _) => PluginState::Off,
-            (true, Some(error)) => PluginState::Failed(error),
-            (true, None) => PluginState::On,
-         },
-         installed:   true,
-         header:      self.header.clone(),
-         settings:    specs
+         name: self.shared.name.clone(),
+         state,
+         installed: true,
+         header: self.header.clone(),
+         settings: specs
             .iter()
             .map(|spec| imports::setting_of(spec, chosen.get(&spec.key)))
             .collect::<Vec<Setting>>(),
@@ -1201,7 +1006,7 @@ pub struct Choices {
    chosen:  BTreeMap<String, Chosen>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 struct SavedChoices {
    #[serde(default)]
    disabled: BTreeSet<String>,
@@ -1211,34 +1016,52 @@ struct SavedChoices {
    settings: BTreeMap<String, BTreeMap<String, Chosen>>,
 }
 
-/// Plugin `name`'s entry in the choices file the JS engine keeps. A file that
-/// exists but can't be read is an error, and one that doesn't parse gets the
-/// defaults, as in the JS engine.
+impl SavedChoices {
+   /// The choices file the JS engine keeps. A file that exists but can't be
+   /// read is an error, and one that doesn't parse gets the defaults, as in
+   /// the JS engine.
+   fn read(path: &Path) -> Result<Self, String> {
+      match std::fs::read(path) {
+         Ok(bytes) => {
+            Ok(serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+               log::warn!(
+                  "wasm: {} does not parse, plugins get their defaults: {err}",
+                  path.display()
+               );
+               Self::default()
+            }))
+         },
+         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+         Err(err) => Err(format!("{}: {err}", path.display())),
+      }
+   }
+
+   /// Takes plugin `name`'s entry.
+   fn take(&mut self, name: &str) -> Choices {
+      let enabled = if self.disabled.contains(name) {
+         Some(false)
+      } else if self.enabled.contains(name) {
+         Some(true)
+      } else {
+         None
+      };
+      Choices {
+         enabled,
+         chosen: self.settings.remove(name).unwrap_or_default(),
+      }
+   }
+}
+
+/// Plugin `name`'s entry in the choices file the JS engine keeps.
 pub fn choices(path: &Path, name: &str) -> Result<Choices, WasmError> {
-   let bytes = match std::fs::read(path) {
-      Ok(bytes) => bytes,
-      Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Choices::default()),
-      Err(err) => {
-         return Err(WasmError::Start {
-            name:    name.to_owned(),
-            message: format!("{}: {err}", path.display()),
-         });
-      },
-   };
-   let Ok(mut saved) = serde_json::from_slice::<SavedChoices>(&bytes) else {
-      return Ok(Choices::default());
-   };
-   let enabled = if saved.disabled.contains(name) {
-      Some(false)
-   } else if saved.enabled.contains(name) {
-      Some(true)
-   } else {
-      None
-   };
-   Ok(Choices {
-      enabled,
-      chosen: saved.settings.remove(name).unwrap_or_default(),
-   })
+   SavedChoices::read(path)
+      .map(|mut saved| saved.take(name))
+      .map_err(|message| {
+         WasmError::Start {
+            name: name.to_owned(),
+            message,
+         }
+      })
 }
 
 /// What a component would be granted as plugin `name`.
@@ -1280,6 +1103,25 @@ pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
 #[must_use]
 pub fn version_of(bytes: &[u8]) -> Option<String> {
    manifest(bytes)?.version
+}
+
+/// The manifest of `bytes`, or why this Sunbird can't run them as plugin
+/// `name`.
+fn vet(name: &str, bytes: &[u8]) -> Result<Manifest, WasmError> {
+   let manifest = manifest(bytes).ok_or_else(|| {
+      WasmError::Manifest {
+         name: name.to_owned(),
+      }
+   })?;
+   if let Some(min) = &manifest.min_sunbird
+      && crate::update::outdated(min)
+   {
+      return Err(WasmError::TooOld {
+         name: name.to_owned(),
+         min:  min.clone(),
+      });
+   }
+   Ok(manifest)
 }
 
 /// Reads the `sunbird:manifest` custom section, which the core module carries

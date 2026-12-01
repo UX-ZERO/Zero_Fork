@@ -403,19 +403,14 @@ pub fn intercept_response(
    } else {
       let (js_done, js_result) = std::sync::mpsc::channel::<(i32, Vec<u8>)>();
       let (method, path) = (method.clone(), path.clone());
-      let chained = std::thread::Builder::new()
-         .name("sunbird-wasm-response".to_owned())
-         .spawn(move || {
-            let Ok((status, body)) = js_result.recv() else {
-               return;
-            };
-            let _ = done.send(wasm::imports::intercept_response(
-               &wasm, &method, &path, status, body,
-            ));
-         });
-      if let Err(err) = chained {
-         log::error!("wasm response hooks skipped: {err}");
-      }
+      wasm::session::detach(move || {
+         let Ok((status, body)) = js_result.recv() else {
+            return;
+         };
+         let _ = done.send(wasm::imports::intercept_response(
+            &wasm, &method, &path, status, body,
+         ));
+      });
       js_done
    };
    if matched.is_empty() {

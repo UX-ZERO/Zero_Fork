@@ -19,6 +19,7 @@ use sunbird::plugin::{
    entities::{
       Body,
       Message,
+      MessageFlags,
    },
    gateway::{
       Filter,
@@ -148,7 +149,6 @@ enum Hook {
    Restore,
 }
 
-const EPHEMERAL: u64 = 64;
 const RED: u32 = 0xFFF23F43;
 const LIMIT: usize = 8192;
 const CHANGES_LIMIT: usize = 50;
@@ -268,7 +268,7 @@ fn ignored_place(author: Option<u64>, channel: Option<u64>, guild: Option<u64>) 
 
 fn ignored(message: &Message) -> bool {
    let options = Options::load();
-   if message.flags() & EPHEMERAL != 0 {
+   if message.flags().contains(MessageFlags::EPHEMERAL) {
       return true;
    }
    if options.ignore_bots && message.author().is_some_and(|author| author.bot()) {

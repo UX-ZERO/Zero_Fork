@@ -3,6 +3,7 @@
 
 use std::sync::{
    Mutex,
+   Weak,
    atomic::{
       AtomicU64,
       Ordering,
@@ -19,7 +20,6 @@ use crate::{
          exports::sunbird::plugin::ui_handler::Event as UiEvent,
          sunbird::plugin::ui,
       },
-      host,
       imports::{
          Mounted,
          Node,
@@ -27,13 +27,14 @@ use crate::{
          refusal,
       },
       lock,
+      session::Session,
    },
 };
 
 struct Registration {
-   tab:   WasmTab,
-   store: u64,
-   tag:   u32,
+   tab:     WasmTab,
+   session: Weak<Session>,
+   tag:     u32,
 }
 
 static TABS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
@@ -68,7 +69,7 @@ impl Guest {
       };
       lock(&TABS).push(Registration {
          tab: tab.clone(),
-         store: self.store,
+         session: self.session.clone(),
          tag,
       });
       if let Err(refused) = platform.tab_added(&tab) {
@@ -106,24 +107,15 @@ impl ui::HostProfileTab for Guest {
 
 /// Sends `opened(user)` to the plugin behind tab `tab`.
 pub fn opened(tab: u64, user: u64) {
-   let Some((name, store, tag)) = lock(&TABS)
+   let Some((session, tag)) = lock(&TABS)
       .iter()
       .find(|registration| registration.tab.id == tab)
-      .map(|registration| {
-         (
-            registration.tab.plugin.clone(),
-            registration.store,
-            registration.tag,
-         )
-      })
+      .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
    else {
       return;
    };
-   let Some(plugin) = host().and_then(|host| host.plugin(&name)) else {
-      return;
-   };
    let place = place_here();
-   plugin.run(store, Box::new(move |accessor, exports| {
+   session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
          match exports.ui.as_ref() {
             Some(handler) => {

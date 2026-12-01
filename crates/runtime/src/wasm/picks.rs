@@ -1,7 +1,10 @@
 //! `messages.hook-emoji-picks` and `hook-sticker-picks`: presses in the
 //! picker under the message box, asked of wasm plugins.
 
-use std::sync::Mutex;
+use std::sync::{
+   Mutex,
+   Weak,
+};
 
 use wasmtime::component::Resource;
 
@@ -13,18 +16,17 @@ use crate::{
          messages,
          types::Place,
       },
-      host,
       imports::next_id,
       lock,
+      session::Session,
    },
 };
 
 struct Pick {
-   id:     u64,
-   picker: Picker,
-   plugin: String,
-   store:  u64,
-   tag:    u32,
+   id:      u64,
+   picker:  Picker,
+   session: Weak<Session>,
+   tag:     u32,
 }
 
 static PICKS: Mutex<Vec<Pick>> = Mutex::new(Vec::new());
@@ -65,8 +67,7 @@ impl Guest {
          picks.push(Pick {
             id,
             picker,
-            plugin: self.plugin.name.clone(),
-            store: self.store,
+            session: self.session.clone(),
             tag,
          });
       }
@@ -81,11 +82,11 @@ impl messages::HostPickHook for Guest {
    }
 }
 
-fn hooks(picker: Picker) -> Vec<(String, u64, u32)> {
+fn hooks(picker: Picker) -> Vec<(Weak<Session>, u32)> {
    lock(&PICKS)
       .iter()
       .filter(|pick| pick.picker == picker)
-      .map(|pick| (pick.plugin.clone(), pick.store, pick.tag))
+      .map(|pick| (pick.session.clone(), pick.tag))
       .collect()
 }
 
@@ -93,15 +94,14 @@ fn hooks(picker: Picker) -> Vec<(String, u64, u32)> {
 /// custom emoji `emoji`.
 #[must_use]
 pub fn emoji(emoji: u64, channel: Option<u64>) -> Option<String> {
-   let host = host()?;
    let place = Place {
       channel,
       guild: None,
    };
-   hooks(Picker::Emoji).into_iter().find_map(|(name, store, tag)| {
-      let plugin = host.plugin(&name)?;
-      host
-         .blocking(&plugin, store, async |accessor, exports| {
+   hooks(Picker::Emoji).into_iter().find_map(|(session, tag)| {
+      session
+         .upgrade()?
+         .blocking(async |accessor, exports| {
             match exports.messages.as_ref() {
                Some(handler) => handler.call_on_emoji_pick(accessor, tag, emoji, place).await,
                None => Ok(None),
@@ -114,17 +114,14 @@ pub fn emoji(emoji: u64, channel: Option<u64>) -> Option<String> {
 /// Whether a plugin took the pick of sticker `sticker`.
 #[must_use]
 pub fn sticker(sticker: u64, channel: Option<u64>) -> bool {
-   let Some(host) = host() else {
-      return false;
-   };
    let place = Place {
       channel,
       guild: None,
    };
-   hooks(Picker::Sticker).into_iter().any(|(name, store, tag)| {
-      host.plugin(&name).is_some_and(|plugin| {
-         host
-            .blocking(&plugin, store, async |accessor, exports| {
+   hooks(Picker::Sticker).into_iter().any(|(session, tag)| {
+      session.upgrade().is_some_and(|session| {
+         session
+            .blocking(async |accessor, exports| {
                match exports.messages.as_ref() {
                   Some(handler) => {
                      handler

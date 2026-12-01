@@ -2,7 +2,9 @@
 //! message long-press menu, and pickers.
 
 use std::sync::{
+   Arc,
    Mutex,
+   Weak,
    atomic::{
       AtomicU64,
       Ordering,
@@ -29,19 +31,19 @@ use crate::{
          Doc,
          Lease,
       },
-      host,
       imports::{
          icon_uri,
          refusal,
       },
       lock,
+      session::Session,
    },
 };
 
 struct Registration {
-   action: WasmAction,
-   store:  u64,
-   tag:    u32,
+   action:  WasmAction,
+   session: Weak<Session>,
+   tag:     u32,
 }
 
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
@@ -109,7 +111,7 @@ impl Guest {
          .map_err(|_| ui::UiError::Failed)?;
       lock(&REGISTRATIONS).push(Registration {
          action: action.clone(),
-         store: self.store,
+         session: self.session.clone(),
          tag,
       });
       platform.action_added(&action);
@@ -159,32 +161,26 @@ impl<T: Send> ui::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
-/// Plugin, store and `tag` of action `id`.
-fn registered(id: u64) -> Option<(String, u64, u32)> {
+/// The session and `tag` of action `id`.
+fn registered(id: u64) -> Option<(Arc<Session>, u32)> {
    lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.action.id == id)
-      .map(|registration| {
-         (
-            registration.action.plugin.clone(),
-            registration.store,
-            registration.tag,
-         )
-      })
+      .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
 }
 
-/// Plugins asking about double taps, as `(mount id, plugin, store, tag)`.
-static TAPS: Mutex<Vec<(u64, String, u64, u32)>> = Mutex::new(Vec::new());
+/// Plugins asking about double taps, as `(mount id, session, tag)`.
+static TAPS: Mutex<Vec<(u64, Weak<Session>, u32)>> = Mutex::new(Vec::new());
 
 /// Holds the list while it turns the platform's double taps on, so a last
 /// removal racing a first addition can't leave them off.
-pub(crate) fn add_tap(id: u64, plugin: &str, store: u64, tag: u32) -> Result<(), ui::UiError> {
+pub(crate) fn add_tap(id: u64, session: Weak<Session>, tag: u32) -> Result<(), ui::UiError> {
    let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
    let mut taps = lock(&TAPS);
    if taps.is_empty() {
       platform.double_taps(true).map_err(refusal)?;
    }
-   taps.push((id, plugin.to_owned(), store, tag));
+   taps.push((id, session, tag));
    drop(taps);
    Ok(())
 }
@@ -201,14 +197,13 @@ pub(crate) fn remove_tap(id: u64) {
 
 #[must_use]
 pub fn double_tapped(message: &str) -> Option<Gesture> {
-   let host = host()?;
    let taps = lock(&TAPS).clone();
    let lease = lease_of(message);
-   let gesture = taps.into_iter().find_map(|(_, name, store, tag)| {
-      let plugin = host.plugin(&name)?;
+   let gesture = taps.into_iter().find_map(|(_, session, tag)| {
+      let session = session.upgrade()?;
       let root = lease.root();
-      host
-         .blocking(&plugin, store, async |accessor, exports| {
+      session
+         .blocking(async |accessor, exports| {
             let Some(handler) = exports.ui.as_ref() else {
                return Ok(None);
             };
@@ -236,18 +231,12 @@ fn lease_of(message: &str) -> Lease {
 
 #[must_use]
 pub fn visible(id: u64, message: &str) -> bool {
-   let Some((name, store, tag)) = registered(id) else {
-      return false;
-   };
-   let Some(host) = host() else {
-      return false;
-   };
-   let Some(plugin) = host.plugin(&name) else {
+   let Some((session, tag)) = registered(id) else {
       return false;
    };
    let lease = lease_of(message);
    let root = lease.root();
-   let shown = host.blocking(&plugin, store, async |accessor, exports| {
+   let shown = session.blocking(async |accessor, exports| {
       let Some(handler) = exports.ui.as_ref() else {
          return Ok(false);
       };
@@ -262,14 +251,11 @@ pub fn visible(id: u64, message: &str) -> bool {
 }
 
 pub fn press(id: u64, child: Option<u32>, message: &str) {
-   let Some((name, store, tag)) = registered(id) else {
-      return;
-   };
-   let Some(plugin) = host().and_then(|host| host.plugin(&name)) else {
+   let Some((session, tag)) = registered(id) else {
       return;
    };
    let lease = lease_of(message);
-   plugin.run(store, Box::new(move |accessor, instance| {
+   session.run(Box::new(move |accessor, instance| {
       Box::pin(async move {
          let Some(handler) = instance.ui.as_ref() else {
             return Ok(());

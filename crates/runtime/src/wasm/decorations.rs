@@ -4,6 +4,7 @@
 
 use std::sync::{
    Mutex,
+   Weak,
    atomic::{
       AtomicU64,
       AtomicUsize,
@@ -22,14 +23,14 @@ use crate::{
    wasm::{
       Guest,
       bindings::sunbird::plugin::ui,
-      host,
       lock,
+      session::Session,
    },
 };
 
 struct Registration {
    decorator: WasmDecorator,
-   store:     u64,
+   session:   Weak<Session>,
    tag:       u32,
 }
 
@@ -104,7 +105,7 @@ impl Guest {
       COUNTS[slot(decorator.decoration)].fetch_add(1, Ordering::AcqRel);
       lock(&REGISTRATIONS).push(Registration {
          decorator: decorator.clone(),
-         store: self.store,
+         session: self.session.clone(),
          tag,
       });
       if let Some(platform) = crate::platform() {
@@ -159,20 +160,17 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
 /// decorators, so the lock goes before calling them.
 #[must_use]
 pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
-   let (name, store, tag, priority) = lock(&REGISTRATIONS)
+   let (session, tag, priority) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
          (
-            registration.decorator.plugin.clone(),
-            registration.store,
+            registration.session.clone(),
             registration.tag,
             registration.decorator.priority,
          )
       })?;
-   let host = host()?;
-   let plugin = host.plugin(&name)?;
-   let rendered = host.blocking(&plugin, store, async |accessor, exports| {
+   let rendered = session.upgrade()?.blocking(async |accessor, exports| {
       match exports.ui.as_ref() {
          Some(handler) => handler.call_render(accessor, tag, id).await,
          None => Ok(None),

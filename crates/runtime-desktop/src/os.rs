@@ -223,7 +223,6 @@ mod linux {
       image::Image,
       x86,
    };
-   use phoenix_sigs::desktop;
 
    use super::DesktopOs;
 
@@ -343,12 +342,10 @@ mod linux {
 
    /// Builds clip pipelines without `vapostproc`, whose frames fail on some VA
    /// drivers and freeze the clip.
-   fn skip_va_scaler(image: &Image<'static>) {
-      let skip = if crate::X86_CODE {
-         desktop::va_scaler_lookup(image)
-      } else {
-         phoenix_sigs::macos::va_scaler_lookup(image)
-      };
+   fn skip_va_scaler(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let skip = crate::located::get("locate::video::va_scaler", || {
+         phoenix_sigs::locate::video::va_scaler(ix)
+      });
       let skip = match skip {
          Ok(skip) => skip,
          Err(err) => {
@@ -358,8 +355,8 @@ mod linux {
       };
       // SAFETY: rewrites one branch to its unconditional form, from `prepare`
       // before Discord's threads run.
-      match unsafe { image.write_code(skip.at, &skip.patch[..skip.len]) } {
-         Ok(()) => log::info!("desktop video: skipping vapostproc @ {:#x}", skip.at),
+      match unsafe { image.write_code(skip.site, &skip.patched[..skip.len]) } {
+         Ok(()) => log::info!("desktop video: skipping vapostproc @ {:#x}", skip.site),
          Err(err) => log::warn!("desktop video: {err}"),
       }
    }
@@ -570,9 +567,7 @@ mod linux {
    }
 
    fn install_primary_display(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let found = crate::located::get("locate::linux_primary_display", || {
-         phoenix_sigs::locate::linux_primary_display(ix)
-      });
+      let found = crate::located::PRIMARY_DISPLAY.get(ix);
       let found = match found {
          Ok(found) => found,
          Err(err) => {
@@ -620,13 +615,11 @@ mod linux {
 
    impl DesktopOs for Linux {
       fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-         skip_va_scaler(image);
+         skip_va_scaler(image, ix);
          allow_avdec_h264(image, ix);
          offer_system_frames();
          install_primary_display(image, ix);
-         let found = crate::located::get("locate::wayland_frame", || {
-            phoenix_sigs::locate::wayland_frame(ix)
-         });
+         let found = crate::located::WAYLAND_FRAME.get(ix);
          let found = match found {
             Ok(found) => found,
             Err(err) => {
@@ -728,7 +721,9 @@ mod macos {
       fn install(image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {
          const SCRIPT: &[u8] = br#"while kill -0 $0 2>&-;do sleep .2;done;/usr/bin/open -n "${SUNBIRD:-$1}";rm -rf "$2""#;
 
-         let at = match phoenix_sigs::macos::relaunch_script(image) {
+         let at = match crate::located::get("macos::relaunch_script", || {
+            phoenix_sigs::macos::relaunch_script(image)
+         }) {
             Ok(at) => at,
             Err(err) => {
                log::warn!("relaunch: {err}, an update restarts without Sunbird");

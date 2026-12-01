@@ -354,6 +354,13 @@ impl Platform for Mobile {
    fn notify(&self, notice: Notice<'_>) {
       match notice {
          Notice::UpdateAvailable(update) => {
+            // The IPA is signed, so iOS takes a new loader only from a
+            // reinstall, and applying one in-app can only say so.
+            let action = if cfg!(target_os = "ios") && update.loader.is_some() {
+               BannerAction::OpenSite
+            } else {
+               BannerAction::ApplyUpdate
+            };
             let body = update.loader.as_ref().map_or_else(
                || {
                   format!(
@@ -375,7 +382,7 @@ impl Platform for Mobile {
                Some("res://ic_mana_puzzle_piece_retry".to_owned()),
                Some(ACCENT),
                8000,
-               BannerAction::ApplyUpdate,
+               action,
             );
          },
          Notice::PluginsUpdated(names) => {

@@ -13,6 +13,7 @@ members  = [
   "font-changer",
   "global-badges",
   "hide-composer-buttons",
+  "keyword-notify",
   "member-count",
   "message-latency",
   "message-logger",
@@ -22,6 +23,7 @@ members  = [
   "no-profile-themes",
   "no-reply-mention",
   "permissions-viewer",
+  "quick-delete",
   "platform-indicators",
   "read-all",
   "relationship-notifier",
@@ -37,8 +39,10 @@ members  = [
   "text-replace",
   "translate",
   "typing-indicator",
+  "unsuppress-embeds",
   "view-icons",
   "view-raw",
+  "voice-download",
 ]
 resolver = "3"
 

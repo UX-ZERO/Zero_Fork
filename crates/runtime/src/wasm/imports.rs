@@ -7,10 +7,14 @@
 
 use std::{
    collections::BTreeMap,
+   path::{
+      Path,
+      PathBuf,
+   },
    sync::{
       Arc,
+      Condvar,
       Mutex,
-      OnceLock,
       PoisonError,
       Weak,
       atomic::{
@@ -21,15 +25,16 @@ use std::{
    },
    time::{
       Duration,
-      Instant,
       SystemTime,
       UNIX_EPOCH,
    },
 };
 
-use futures::channel::oneshot;
 use phoenix_sigs::registry::EventId;
-use serde_json::Value as Json;
+use serde_json::{
+   Value as Json,
+   value::RawValue,
+};
 use wasmtime::component::{
    Accessor,
    HasSelf,
@@ -62,7 +67,7 @@ use crate::{
    wasm::{
       Guest,
       OWNED,
-      Plugin,
+      Shared,
       actions,
       bindings::{
          exports::sunbird::plugin::{
@@ -100,12 +105,17 @@ use crate::{
          Entity,
          Lease,
       },
-      host as wasm_host,
       pages::{
          self,
          NodeData,
       },
       picks::PickHook,
+      session::{
+         Session,
+         detach,
+         exec,
+         off_thread,
+      },
       tabs::ProfileTab,
    },
 };
@@ -158,10 +168,10 @@ impl host::Host for Guest {
    }
 
    fn defer(&mut self, tag: u32, id: u64) {
-      let Some(plugin) = wasm_host().and_then(|host| host.plugin(&self.plugin.name)) else {
+      let Some(session) = self.session.upgrade() else {
          return;
       };
-      plugin.run(self.store, Box::new(move |accessor, exports| {
+      session.run(Box::new(move |accessor, exports| {
          Box::pin(async move { exports.lifecycle.call_deferred(accessor, tag, id).await })
       }));
    }
@@ -171,54 +181,14 @@ impl host::Host for Guest {
 /// the host's stack.
 const TREE_DEPTH: usize = 64;
 
-/// Every plugin's pending sleeps, by deadline, which one thread ends.
-static SLEEPS: Mutex<BTreeMap<(Instant, u64), oneshot::Sender<()>>> = Mutex::new(BTreeMap::new());
-
-fn sleeper() -> Option<&'static std::thread::Thread> {
-   static SLEEPER: OnceLock<std::thread::Thread> = OnceLock::new();
-   static STARTING: Mutex<()> = Mutex::new(());
-   if let Some(sleeper) = SLEEPER.get() {
-      return Some(sleeper);
-   }
-   let _starting = lock(&STARTING);
-   if let Some(sleeper) = SLEEPER.get() {
-      return Some(sleeper);
-   }
-   let spawned = std::thread::Builder::new()
-      .name("sunbird-wasm-sleep".to_owned())
-      .spawn(|| {
-         loop {
-            let now = Instant::now();
-            let next = {
-               let mut sleeps = lock(&SLEEPS);
-               let waiting = sleeps.split_off(&(now, u64::MAX));
-               for (_, done) in std::mem::replace(&mut *sleeps, waiting) {
-                  let _ = done.send(());
-               }
-               sleeps.retain(|_, done| !done.is_canceled());
-               sleeps.keys().next().map(|(at, _)| *at)
-            };
-            match next {
-               Some(at) => std::thread::park_timeout(at.saturating_duration_since(now)),
-               None => std::thread::park(),
-            }
-         }
-      })
-      .inspect_err(|err| log::error!("wasm: no sleep thread: {err}"))
-      .ok()?;
-   Some(SLEEPER.get_or_init(|| spawned.thread().clone()))
-}
-
 impl<T: Send> host::HostWithStore<T> for HasSelf<Guest> {
    async fn sleep(_accessor: &Accessor<T, Self>, ms: u32) {
-      let Some(sleeper) = sleeper() else {
+      let Some(exec) = exec() else {
          return;
       };
-      let at = Instant::now() + Duration::from_millis(ms.min(3_600_000).into());
-      let (tx, rx) = oneshot::channel::<()>();
-      lock(&SLEEPS).insert((at, next_id()), tx);
-      sleeper.unpark();
-      let _ = rx.await;
+      let _ = exec
+         .sleep(Duration::from_millis(ms.min(3_600_000).into()))
+         .await;
    }
 }
 
@@ -234,15 +204,117 @@ impl guest_log::Host for Guest {
    }
 }
 
+/// A plugin's storage file, parsed once and written behind on the I/O pool.
+/// Every copy of a plugin shares it through [`stored`], so a replaced plugin
+/// reads writes still queued and two writers never race on one file.
+#[derive(Default)]
+pub(crate) struct Stored {
+   values:  Option<BTreeMap<String, Box<RawValue>>>,
+   /// `values` changed since the writer last took them.
+   dirty:   bool,
+   writing: bool,
+   /// A write failed since the plugin last stored something.
+   failed:  bool,
+}
+
+static STORED: Mutex<BTreeMap<PathBuf, Weak<Mutex<Stored>>>> = Mutex::new(BTreeMap::new());
+
+/// The storage state for the file at `path`, shared while any copy holds it.
+pub(crate) fn stored(path: &Path) -> Arc<Mutex<Stored>> {
+   let mut every = lock(&STORED);
+   every.retain(|_, stored| stored.strong_count() > 0);
+   if let Some(stored) = every.get(path).and_then(Weak::upgrade) {
+      return stored;
+   }
+   let stored = Arc::default();
+   every.insert(path.to_owned(), Arc::downgrade(&stored));
+   stored
+}
+
+/// Storage writers running or queued, which [`flush`] waits out.
+static WRITERS: Mutex<usize> = Mutex::new(0);
+static WRITTEN: Condvar = Condvar::new();
+
+/// Waits up to `wait` for queued storage writes to reach the disk.
+pub(crate) fn flush(wait: Duration) {
+   let writers = lock(&WRITERS);
+   drop(
+      WRITTEN
+         .wait_timeout_while(writers, wait, |writers| *writers > 0)
+         .unwrap_or_else(PoisonError::into_inner),
+   );
+}
+
+/// Writes a plugin's storage until it stops changing. Dropped unrun or
+/// unwound, it lets the next change start another.
+struct Writer(Option<Arc<Shared>>);
+
+impl Writer {
+   fn start(plugin: Arc<Shared>) -> Self {
+      *lock(&WRITERS) += 1;
+      Self(Some(plugin))
+   }
+
+   fn run(mut self) {
+      let Some(plugin) = self.0.as_ref() else {
+         return;
+      };
+      loop {
+         let bytes = {
+            let mut stored = lock(&plugin.stored);
+            if !std::mem::take(&mut stored.dirty) {
+               stored.writing = false;
+               break;
+            }
+            stored
+               .values
+               .as_ref()
+               .map(serde_json::to_vec)
+               .transpose()
+         };
+         let written = match bytes {
+            Ok(Some(bytes)) => crate::atomic_file::replace(&plugin.storage, &bytes),
+            Ok(None) => Ok(()),
+            Err(err) => Err(err.into()),
+         };
+         if let Err(err) = written {
+            log::error!("[{}] storage: {err}", plugin.name);
+            lock(&plugin.stored).failed = true;
+         }
+      }
+      self.0 = None;
+   }
+}
+
+impl Drop for Writer {
+   fn drop(&mut self) {
+      if let Some(plugin) = self.0.take() {
+         lock(&plugin.stored).writing = false;
+      }
+      *lock(&WRITERS) -= 1;
+      WRITTEN.notify_all();
+   }
+}
+
 impl Guest {
-   /// A file that can't be read or parsed is an error, so a write never
-   /// replaces it.
-   fn stored(&self) -> Result<serde_json::Map<String, Json>, storage::StorageError> {
+   /// Runs `use_values` on the parsed file. A file that can't be read or
+   /// parsed is an error, so a write never replaces it.
+   fn with_stored<R>(
+      &self,
+      use_values: impl FnOnce(&mut BTreeMap<String, Box<RawValue>>) -> R,
+   ) -> Result<R, storage::StorageError> {
+      let mut stored = lock(&self.plugin.stored);
+      let values = match stored.values.take() {
+         Some(values) => values,
+         None => self.read_stored()?,
+      };
+      Ok(use_values(stored.values.insert(values)))
+   }
+
+   fn read_stored(&self) -> Result<BTreeMap<String, Box<RawValue>>, storage::StorageError> {
       let bytes = match std::fs::read(&self.plugin.storage) {
          Ok(bytes) => bytes,
-         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(serde_json::Map::new());
-         },
+         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
          Err(err) => {
             log::error!("[{}] storage: {err}", self.plugin.name);
             return Err(storage::StorageError::Disk);
@@ -253,27 +325,47 @@ impl Guest {
          storage::StorageError::BadJson
       })
    }
+
+   /// Marks the file changed for the writer, so the store never waits on
+   /// serializing or the disk. Reports a write that failed since the last
+   /// change.
+   fn write_behind(&self) -> Result<(), storage::StorageError> {
+      let (start, failed) = {
+         let mut stored = lock(&self.plugin.stored);
+         stored.dirty = true;
+         (
+            !std::mem::replace(&mut stored.writing, true),
+            std::mem::take(&mut stored.failed),
+         )
+      };
+      if start {
+         let writer = Writer::start(Arc::clone(&self.plugin));
+         detach(move || writer.run());
+      }
+      if failed {
+         return Err(storage::StorageError::Disk);
+      }
+      Ok(())
+   }
 }
 
 impl storage::Host for Guest {
    fn get(&mut self, key: String) -> Option<String> {
-      self.stored().ok()?.get(&key).map(Json::to_string)
+      self
+         .with_stored(|values| values.get(&key).map(|value| value.get().to_owned()))
+         .ok()
+         .flatten()
    }
 
    fn set(&mut self, key: String, json: String) -> Result<(), storage::StorageError> {
-      let value =
-         serde_json::from_str::<Json>(&json).map_err(|_| storage::StorageError::BadJson)?;
-      let mut stored = self.stored()?;
-      stored.insert(key, value);
-      self.save(&stored)
+      let value = RawValue::from_string(json).map_err(|_| storage::StorageError::BadJson)?;
+      self.with_stored(|values| values.insert(key, value))?;
+      self.write_behind()
    }
 
    fn delete(&mut self, key: String) {
-      let Ok(mut stored) = self.stored() else {
-         return;
-      };
-      if stored.remove(&key).is_some()
-         && let Err(err) = self.save(&stored)
+      if self.with_stored(|values| values.remove(&key).is_some()) == Ok(true)
+         && let Err(err) = self.write_behind()
       {
          log::error!("[{}] storage: {err:?}", self.plugin.name);
       }
@@ -281,19 +373,8 @@ impl storage::Host for Guest {
 
    fn keys(&mut self) -> Vec<String> {
       self
-         .stored()
-         .map_or_default(|stored| stored.keys().cloned().collect())
-   }
-}
-
-impl Guest {
-   fn save(&self, stored: &serde_json::Map<String, Json>) -> Result<(), storage::StorageError> {
-      let path = &self.plugin.storage;
-      let bytes = serde_json::to_vec(stored).map_err(|_| storage::StorageError::BadJson)?;
-      if let Some(dir) = path.parent() {
-         std::fs::create_dir_all(dir).map_err(|_| storage::StorageError::Disk)?;
-      }
-      crate::atomic_file::replace(path, &bytes).map_err(|_| storage::StorageError::Disk)
+         .with_stored(|values| values.keys().cloned().collect())
+         .unwrap_or_default()
    }
 }
 
@@ -385,8 +466,7 @@ impl settings::Host for Guest {
 /// A gateway registration, either side of Discord's handler.
 struct Hook {
    id:      u64,
-   plugin:  String,
-   store:   u64,
+   session: Weak<Session>,
    tag:     u32,
    event:   EventId,
    filter:  gateway::Filter,
@@ -422,8 +502,7 @@ impl Guest {
       let id = next_id();
       lock(&HOOKS).push(Hook {
          id,
-         plugin: self.plugin.name.clone(),
-         store: self.store,
+         session: self.session.clone(),
          tag,
          event,
          filter,
@@ -613,19 +692,26 @@ fn matches(filter: &gateway::Filter, json: &Json) -> bool {
       )
 }
 
+/// Whether any plugin hooks `event` on that side, checked before parsing it.
+fn hooked(event: EventId, rewrite: bool) -> bool {
+   lock(&HOOKS)
+      .iter()
+      .any(|hook| hook.event == event && hook.rewrite == rewrite)
+}
+
 /// The registrations for `event` on one side of the handler, by plugin.
-fn hooks_for(event: EventId, rewrite: bool, json: &Json) -> Vec<(String, u64, u32)> {
+fn hooks_for(event: EventId, rewrite: bool, json: &Json) -> Vec<(Weak<Session>, u32)> {
    lock(&HOOKS)
       .iter()
       .filter(|hook| hook.event == event && hook.rewrite == rewrite && matches(&hook.filter, json))
-      .map(|hook| (hook.plugin.clone(), hook.store, hook.tag))
+      .map(|hook| (hook.session.clone(), hook.tag))
       .collect()
 }
 
 pub fn before(event: EventId, name: &str, json: &mut String) -> bool {
-   let Some(host) = wasm_host() else {
+   if !hooked(event, true) {
       return false;
-   };
+   }
    let Ok(parsed) = serde_json::from_str::<Json>(json) else {
       return false;
    };
@@ -634,13 +720,13 @@ pub fn before(event: EventId, name: &str, json: &mut String) -> bool {
       return false;
    }
    let current = Doc::shared(parsed);
-   for (plugin_name, store, tag) in hooks {
-      let Some(plugin) = host.plugin(&plugin_name) else {
+   for (session, tag) in hooks {
+      let Some(session) = session.upgrade() else {
          continue;
       };
       let before = lock(&current).parsed.clone();
       let lease = Lease::new(&current, true);
-      let verdict = host.blocking(&plugin, store, async |accessor, exports| {
+      let verdict = session.blocking(async |accessor, exports| {
          let Some(handler) = exports.rewrite.as_ref() else {
             return Ok(Verdict::Keep);
          };
@@ -665,7 +751,7 @@ pub fn before(event: EventId, name: &str, json: &mut String) -> bool {
          },
       }
       let mut shared = lock(&current);
-      if shared.changed && refused(&plugin, &before, &shared.parsed) {
+      if shared.changed && refused(&session.shared, &before, &shared.parsed) {
          shared.parsed = before;
       }
    }
@@ -677,22 +763,22 @@ pub fn before(event: EventId, name: &str, json: &mut String) -> bool {
 }
 
 /// Whether `after` points Discord at a host the plugin has no grant for.
-fn refused(plugin: &Plugin, before: &Json, after: &Json) -> bool {
+fn refused(plugin: &Shared, before: &Json, after: &Json) -> bool {
    let (before, after) = (
       Links::scan(&before.to_string()),
       Links::scan(&after.to_string()),
    );
-   let Some(host) = plugin.shared.permissions.added(&before, &after, |_| false) else {
+   let Some(host) = plugin.permissions.added(&before, &after, |_| false) else {
       return false;
    };
-   log::warn!("[{}] dropped a rewrite adding {host:?}", plugin.shared.name);
+   log::warn!("[{}] dropped a rewrite adding {host:?}", plugin.name);
    true
 }
 
 pub fn after(event: EventId, name: &str, json: &str) {
-   let Some(host) = wasm_host() else {
+   if !hooked(event, false) {
       return;
-   };
+   }
    let Ok(parsed) = serde_json::from_str::<Json>(json) else {
       return;
    };
@@ -701,13 +787,13 @@ pub fn after(event: EventId, name: &str, json: &str) {
       return;
    }
    let current = Doc::shared(parsed);
-   for (plugin_name, store, tag) in hooks {
-      let Some(plugin) = host.plugin(&plugin_name) else {
+   for (session, tag) in hooks {
+      let Some(session) = session.upgrade() else {
          continue;
       };
       let lease = Lease::new(&current, false);
       let name = name.to_owned();
-      plugin.run(store, Box::new(move |accessor, exports| {
+      session.run(Box::new(move |accessor, exports| {
          Box::pin(async move {
             let Some(handler) = exports.gateway.as_ref() else {
                return Ok(());
@@ -729,10 +815,9 @@ pub fn after(event: EventId, name: &str, json: &str) {
 }
 
 struct Outgoing {
-   id:     u64,
-   plugin: String,
-   store:  u64,
-   tag:    u32,
+   id:      u64,
+   session: Weak<Session>,
+   tag:     u32,
 }
 
 static SENDS: Mutex<Vec<Outgoing>> = Mutex::new(Vec::new());
@@ -752,8 +837,7 @@ impl messages::Host for Guest {
       let id = next_id();
       lock(&SENDS).push(Outgoing {
          id,
-         plugin: self.plugin.name.clone(),
-         store: self.store,
+         session: self.session.clone(),
          tag,
       });
       Ok(self.table.push(SendHook { id })?)
@@ -784,24 +868,21 @@ pub fn intercepts_sends() -> bool {
 /// `text` after every wasm send hook, or `None` when one drops the send.
 #[must_use]
 pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
-   let Some(host) = wasm_host() else {
-      return Some(text);
-   };
    let sends = lock(&SENDS)
       .iter()
-      .map(|send| (send.plugin.clone(), send.store, send.tag))
+      .map(|send| (send.session.clone(), send.tag))
       .collect::<Vec<_>>();
    let place = Place {
       channel: channel.and_then(|channel| channel.parse().ok()),
       guild:   None,
    };
    let mut current = text;
-   for (plugin_name, store, tag) in sends {
-      let Some(plugin) = host.plugin(&plugin_name) else {
+   for (session, tag) in sends {
+      let Some(session) = session.upgrade() else {
          continue;
       };
       let input = current.clone();
-      let verdict = host.blocking(&plugin, store, async |accessor, exports| {
+      let verdict = session.blocking(async |accessor, exports| {
          let Some(handler) = exports.messages.as_ref() else {
             return Ok(SendVerdict::Keep);
          };
@@ -811,8 +892,8 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
          Some(SendVerdict::Drop) => return None,
          Some(SendVerdict::Replace(text)) => {
             let (before, after) = (Links::scan(&current), Links::scan(&text));
-            if let Some(host) = plugin.shared.permissions.added(&before, &after, |_| false) {
-               log::warn!("[{plugin_name}] dropped a send rewrite adding {host:?}");
+            if let Some(host) = session.shared.permissions.added(&before, &after, |_| false) {
+               log::warn!("[{}] dropped a send rewrite adding {host:?}", session.shared.name);
                continue;
             }
             current = text;
@@ -832,8 +913,7 @@ fn private(path: &str) -> bool {
 
 struct Watch {
    id:       u64,
-   plugin:   String,
-   store:    u64,
+   session:  Weak<Session>,
    tag:      u32,
    writes:   bool,
    endpoint: discord::Endpoint,
@@ -912,8 +992,7 @@ impl Guest {
       }
       lock(&WATCHES).push(Watch {
          id,
-         plugin: self.plugin.name.clone(),
-         store: self.store,
+         session: self.session.clone(),
          tag,
          writes,
          endpoint: route.endpoint,
@@ -957,23 +1036,13 @@ impl discord_write::Host for Guest {
    }
 }
 
-/// Runs `work` on a fresh thread and waits for it without blocking the
-/// guest's store.
-pub(crate) async fn off_thread<R: Send + 'static>(
-   name: &str,
-   work: impl FnOnce() -> R + Send + 'static,
-) -> Option<R> {
-   let (tx, rx) = oneshot::channel();
-   std::thread::Builder::new()
-      .name(name.to_owned())
-      .spawn(move || {
-         let _ = tx.send(work());
-      })
-      .ok()?;
-   rx.await.ok()
+/// The plugin whose store `accessor` reaches.
+pub(crate) fn owner<T>(accessor: &Accessor<T, HasSelf<Guest>>) -> Arc<Shared> {
+   accessor.with(|mut access| Arc::clone(&access.get().plugin))
 }
 
 async fn api(
+   plugin: &Arc<Shared>,
    method: &'static str,
    path: String,
    body: Option<String>,
@@ -981,7 +1050,7 @@ async fn api(
    if !path.starts_with('/') {
       return Err(discord::RequestError::BadPath);
    }
-   let sent = off_thread("sunbird-wasm-discord", move || {
+   let sent = off_thread(plugin, move || {
       let platform = crate::platform().ok_or(discord::RequestError::NoSessionYet)?;
       let headers = body
          .is_some()
@@ -1008,16 +1077,16 @@ async fn api(
 
 impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
    async fn get(
-      _accessor: &Accessor<T, Self>,
+      accessor: &Accessor<T, Self>,
       path: String,
    ) -> Result<discord::Response, discord::RequestError> {
-      api("GET", path, None).await
+      api(&owner(accessor), "GET", path, None).await
    }
 }
 
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    async fn send(
-      _accessor: &Accessor<T, Self>,
+      accessor: &Accessor<T, Self>,
       request: discord_write::Write,
    ) -> Result<discord::Response, discord::RequestError> {
       let method = match request.method {
@@ -1026,15 +1095,15 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
          discord_write::WriteMethod::Patch => "PATCH",
          discord_write::WriteMethod::Delete => "DELETE",
       };
-      api(method, request.path, request.body).await
+      api(&owner(accessor), method, request.path, request.body).await
    }
 
    async fn command(
-      _accessor: &Accessor<T, Self>,
+      accessor: &Accessor<T, Self>,
       name: String,
       args: String,
    ) -> Result<String, String> {
-      off_thread("sunbird-wasm-command", move || {
+      off_thread(&owner(accessor), move || {
          crate::discord::command(&name, &args).map_err(|err| err.to_string())
       })
       .await
@@ -1042,7 +1111,7 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    }
 
    async fn authorize(
-      _accessor: &Accessor<T, Self>,
+      accessor: &Accessor<T, Self>,
       client_id: u64,
       redirect_uri: String,
       scopes: Vec<String>,
@@ -1053,7 +1122,7 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
          scopes,
          response_type: "code".to_owned(),
       };
-      off_thread("sunbird-wasm-authorize", move || {
+      off_thread(&owner(accessor), move || {
          crate::discord::authorize(&request).map_err(|err| err.to_string())
       })
       .await
@@ -1084,16 +1153,12 @@ fn edited(lease: &Lease) -> Option<String> {
 }
 
 /// Whether `after` adds a host `plugin` has no grant for to `before`.
-fn adds_foreign(plugin: &Plugin, before: &[u8], after: &str) -> bool {
+fn adds_foreign(plugin: &Shared, before: &[u8], after: &str) -> bool {
    let (before, after) = (
       Links::scan(&String::from_utf8_lossy(before)),
       Links::scan(after),
    );
-   plugin
-      .shared
-      .permissions
-      .added(&before, &after, |_| false)
-      .is_some()
+   plugin.permissions.added(&before, &after, |_| false).is_some()
 }
 
 /// Runs the wasm request interceptors among `matched` on a request the client
@@ -1101,9 +1166,6 @@ fn adds_foreign(plugin: &Plugin, before: &[u8], after: &str) -> bool {
 #[must_use]
 pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8]) -> RequestAction {
    use crate::wasm::bindings::exports::sunbird::plugin::discord_write_handler::RequestVerdict;
-   let Some(host) = wasm_host() else {
-      return RequestAction::Pass;
-   };
    if private(path) {
       return RequestAction::Pass;
    }
@@ -1115,17 +1177,17 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
       .filter(|watch| {
          matched.contains(&watch.id) && watch.writes && endpoint::is(&watch.endpoint, path)
       })
-      .map(|watch| (watch.plugin.clone(), watch.store, watch.tag))
+      .map(|watch| (watch.session.clone(), watch.tag))
       .collect::<Vec<_>>();
    let mut current = body.to_vec();
    let mut changed = false;
-   for (plugin_name, store, tag) in watches {
-      let Some(plugin) = host.plugin(&plugin_name) else {
+   for (session, tag) in watches {
+      let Some(session) = session.upgrade() else {
          continue;
       };
       let request = endpoint::request(method_enum, path);
       let (lease, body) = body_of(&current, true);
-      let verdict = host.blocking(&plugin, store, async |accessor, exports| {
+      let verdict = session.blocking(async |accessor, exports| {
          let Some(handler) = exports.discord_write.as_ref() else {
             return Ok(RequestVerdict::Keep);
          };
@@ -1149,8 +1211,8 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
          },
          None => continue,
       };
-      if adds_foreign(&plugin, &current, &text) {
-         log::warn!("[{plugin_name}] dropped a request rewrite adding a foreign host");
+      if adds_foreign(&session.shared, &current, &text) {
+         log::warn!("[{}] dropped a request rewrite adding a foreign host", session.shared.name);
          continue;
       }
       current = text.into_bytes();
@@ -1173,9 +1235,6 @@ pub fn intercept_response(
    status: i32,
    body: Vec<u8>,
 ) -> (i32, Vec<u8>) {
-   let Some(host) = wasm_host() else {
-      return (status, body);
-   };
    let Some(method_enum) = method_of(method) else {
       return (status, body);
    };
@@ -1185,11 +1244,11 @@ pub fn intercept_response(
    let watches = lock(&WATCHES)
       .iter()
       .filter(|watch| matched.contains(&watch.id) && endpoint::is(&watch.endpoint, path))
-      .map(|watch| (watch.plugin.clone(), watch.store, watch.tag, watch.writes))
+      .map(|watch| (watch.session.clone(), watch.tag, watch.writes))
       .collect::<Vec<_>>();
    let (mut status, mut body) = (status, body);
-   for (plugin_name, store, tag, writes) in watches {
-      let Some(plugin) = host.plugin(&plugin_name) else {
+   for (session, tag, writes) in watches {
+      let Some(session) = session.upgrade() else {
          continue;
       };
       let request = endpoint::request(method_enum, path);
@@ -1197,7 +1256,7 @@ pub fn intercept_response(
       let (lease, view) = body_of(&body, writes);
       let held = lease.clone();
       let (tx, rx) = mpsc::channel::<Option<discord::Response>>();
-      plugin.run(store, Box::new(move |accessor, exports| {
+      session.run(Box::new(move |accessor, exports| {
          Box::pin(async move {
             let view = accessor.with(|mut access| access.get().table.push(view))?;
             let borrowed = Resource::new_borrow(view.rep());
@@ -1239,8 +1298,8 @@ pub fn intercept_response(
          };
          (status, text)
       };
-      if adds_foreign(&plugin, &body, &text) {
-         log::warn!("[{plugin_name}] dropped a response rewrite adding a foreign host");
+      if adds_foreign(&session.shared, &body, &text) {
+         log::warn!("[{}] dropped a response rewrite adding a foreign host", session.shared.name);
          continue;
       }
       status = code;
@@ -1266,12 +1325,12 @@ impl stores::Host for Guest {}
 
 impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
    async fn sql(
-      _accessor: &Accessor<T, Self>,
+      accessor: &Accessor<T, Self>,
       query: String,
       args: Vec<String>,
    ) -> Result<stores::Rows, String> {
       let files = crate::state().ok_or("the runtime has not started")?.files_dir();
-      off_thread("sunbird-wasm-sql", move || {
+      off_thread(&owner(accessor), move || {
          let found = crate::store::database(&files)
             .and_then(|database| crate::store::query(&database, &query, &args))
             .map_err(|err| err.to_string())?;
@@ -1302,7 +1361,8 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
       accessor: &Accessor<T, Self>,
       request: http::Request,
    ) -> Result<http::Response, http::FetchError> {
-      let permissions = accessor.with(|mut access| Arc::clone(&access.get().plugin.permissions));
+      let plugin = owner(accessor);
+      let permissions = Arc::clone(&plugin.permissions);
       if !permissions.fetch(&request.url) {
          return Err(http::FetchError::BadUrl);
       }
@@ -1321,7 +1381,7 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
          body:    request.body,
          follow_redirects: false,
       };
-      let sent = off_thread("sunbird-wasm-fetch", move || {
+      let sent = off_thread(&plugin, move || {
          crate::fetch::send_within(fetch, |url| permissions.fetch(url))
       })
          .await
@@ -1366,9 +1426,8 @@ impl commands::HostCommand for Guest {
 
 /// Which mounted node a platform id belongs to.
 struct Mount {
-   plugin: String,
-   store:  u64,
-   tag:    u32,
+   session: Weak<Session>,
+   tag:     u32,
 }
 
 static MOUNTS: Mutex<BTreeMap<u64, Mount>> = Mutex::new(BTreeMap::new());
@@ -1699,8 +1758,7 @@ impl ui::Host for Guest {
          .map_err(refusal)?;
       node.mounted = Some(id);
       lock(&MOUNTS).insert(id, Mount {
-         plugin: self.plugin.name.clone(),
-         store:  self.store,
+         session: self.session.clone(),
          tag:    node.tag,
       });
       drop(node);
@@ -1733,8 +1791,7 @@ impl ui::Host for Guest {
          })
          .map_err(refusal)?;
       lock(&MOUNTS).insert(id, Mount {
-         plugin: self.plugin.name.clone(),
-         store: self.store,
+         session: self.session.clone(),
          tag,
       });
       self
@@ -1745,7 +1802,7 @@ impl ui::Host for Guest {
 
    fn add_double_tap(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
       let id = next_id();
-      actions::add_tap(id, &self.plugin.name, self.store, tag)?;
+      actions::add_tap(id, self.session.clone(), tag)?;
       self
          .table
          .push(Mounted::DoubleTap(id))
@@ -1847,20 +1904,14 @@ pub(crate) fn place_here() -> Place {
 
 /// Sends a press to the plugin that mounted the button with platform id `id`.
 pub fn pressed(id: u64) {
-   let Some(host) = wasm_host() else {
-      return;
-   };
-   let Some((plugin_name, store, tag)) = lock(&MOUNTS)
+   let Some((session, tag)) = lock(&MOUNTS)
       .get(&id)
-      .map(|mount| (mount.plugin.clone(), mount.store, mount.tag))
+      .and_then(|mount| Some((mount.session.upgrade()?, mount.tag)))
    else {
       return;
    };
-   let Some(plugin) = host.plugin(&plugin_name) else {
-      return;
-   };
    let place = place_here();
-   plugin.run(store, Box::new(move |accessor, exports| {
+   session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
          match exports.ui.as_ref() {
             Some(handler) => {

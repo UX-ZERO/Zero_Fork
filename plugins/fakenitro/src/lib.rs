@@ -47,6 +47,7 @@ use sunbird::plugin::{
       current_user,
       defer,
       now,
+      sleep,
    },
    json::{
       Kind,
@@ -232,6 +233,7 @@ enum Hook {
 /// and after that while each read finds more servers.
 const SETTLE_MS: u64 = 300_000;
 const RELOAD_GAP_MS: u64 = 15_000;
+const PARSE_CHUNK: usize = 10;
 const TRANSFORMED_LIMIT: usize = 2048;
 
 #[derive(sunbird_sdk::FromJson)]
@@ -1015,26 +1017,31 @@ async fn load() {
                 json_extract(CAST(v AS TEXT), '$.stickers') AS s FROM guilds";
    let guilds = match sql(query.to_owned(), Vec::new()).await {
       Ok(rows) => {
-         STATE.with_borrow_mut(|state| {
-            for row in &rows.rows {
-               let [key, emojis, stickers] = row.as_slice() else {
-                  continue;
-               };
-               let Some(guild) = unpad(key) else {
-                  continue;
-               };
-               if let Some(text) = cell_text(emojis)
-                  && let Some(list) = Vec::<RawEmoji>::parse(text)
-               {
-                  state.add_emojis(guild, &list);
+         // A reload of 100 servers held the plugin for 50 ms on the Fold,
+         // and its render hooks wait for it, so it yields between chunks.
+         for chunk in rows.rows.chunks(PARSE_CHUNK) {
+            STATE.with_borrow_mut(|state| {
+               for row in chunk {
+                  let [key, emojis, stickers] = row.as_slice() else {
+                     continue;
+                  };
+                  let Some(guild) = unpad(key) else {
+                     continue;
+                  };
+                  if let Some(text) = cell_text(emojis)
+                     && let Some(list) = Vec::<RawEmoji>::parse(text)
+                  {
+                     state.add_emojis(guild, &list);
+                  }
+                  if let Some(text) = cell_text(stickers)
+                     && let Some(list) = Vec::<RawSticker>::parse(text)
+                  {
+                     state.add_stickers(guild, &list);
+                  }
                }
-               if let Some(text) = cell_text(stickers)
-                  && let Some(list) = Vec::<RawSticker>::parse(text)
-               {
-                  state.add_stickers(guild, &list);
-               }
-            }
-         });
+            });
+            sleep(0).await;
+         }
          rows.rows.len()
       },
       // Older Android SQLite builds lack json_extract.
@@ -1044,17 +1051,20 @@ async fn load() {
             .await
             .map(|rows| rows.rows)
             .unwrap_or_default();
-         STATE.with_borrow_mut(|state| {
-            for row in &rows {
-               if let [key, value] = row.as_slice()
-                  && let Some(guild) = unpad(key)
-                  && let Some(text) = cell_text(value)
-                  && let Some(blob) = Guild::parse(text)
-               {
-                  state.add_guild(guild, &blob);
+         for chunk in rows.chunks(PARSE_CHUNK) {
+            STATE.with_borrow_mut(|state| {
+               for row in chunk {
+                  if let [key, value] = row.as_slice()
+                     && let Some(guild) = unpad(key)
+                     && let Some(text) = cell_text(value)
+                     && let Some(blob) = Guild::parse(text)
+                  {
+                     state.add_guild(guild, &blob);
+                  }
                }
-            }
-         });
+            });
+            sleep(0).await;
+         }
          rows.len()
       },
    };
@@ -1584,7 +1594,7 @@ struct Fakenitro;
    grants: [rewrite, discord_write, messages],
    description: "Unlocks Nitro stream quality, themes and app icons, sends custom emojis and \
                  stickers as links, and renders fake emojis, stickers, and GIFs as real ones",
-   version: "0.7.2",
+   version: "0.7.3",
    author: "mantikafasi",
 )]
 impl Plugin for Fakenitro {
