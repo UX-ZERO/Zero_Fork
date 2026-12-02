@@ -249,12 +249,7 @@
     const desired = new Map<string, DesiredAction>();
 
     if (isEnabled("hideGiftButton")) {
-      addHide(
-        desired,
-        "composer-gift",
-        "Nitro Gift button",
-        "composer.gift"
-      );
+      addHide(desired, "composer-gift", "Nitro Gift button", "composer.gift");
     }
 
     // Phoenix's current Desktop implementation of "dm.call" hides both
