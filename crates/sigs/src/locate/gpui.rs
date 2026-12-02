@@ -64,10 +64,12 @@ pub struct Gpui {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct HoverStyle {
    pub slot:    usize,
-   pub default: usize,
+   /// `StyleRefinement::default(out)`, which Linux builds inline into
+   /// `Interactivity::default` instead.
+   pub default: Option<usize>,
 }
 
-/// Finds the native hover refinement for Win64.
+/// Finds the native hover refinement on x86-64.
 ///
 /// `Interactivity::paint` registers a mouse-move listener if the hover box
 /// is present or the base style has a cursor. `Div::style_mut` identifies the
@@ -77,8 +79,8 @@ pub fn hover_style(
    gpui: &Gpui,
    layout: &crate::locate::gpui_layout::GpuiLayout,
 ) -> Found<HoverStyle> {
-   if ix.isa != (Isa::X86_64 { win64: true }) {
-      return Err("hover style needs Win64 code".to_owned());
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return Err("hover style needs x86-64 code".to_owned());
    }
    let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
    let div = isize::try_from(layout.div.interactivity).map_err(|err| err.to_string())?;
@@ -112,7 +114,11 @@ pub fn hover_style(
       return Err(format!("hover style boxes: {slots:x?}"));
    };
    let init = boxed_init(ix, gpui.div_new, layout.div.interactivity_size)?;
-   let default = boxed_init(ix, init, layout.style.bytes)?;
+   let default = match boxed_init(ix, init, layout.style.bytes) {
+      Ok(default) => Some(default),
+      Err(_) if ix.isa == (Isa::X86_64 { win64: false }) => None,
+      Err(err) => return Err(err),
+   };
    Ok(HoverStyle { slot: *slot, default })
 }
 
@@ -172,7 +178,11 @@ fn boxed_init(ix: &Index<'_>, ctor: usize, bytes: usize) -> Found<usize> {
             return None;
          }
          let source = Op::Offset { reg: align?, base, offset };
-         let copy = next[init + 1..].iter().position(|step| matches!(step.op, Op::Call(_)))?;
+         // ELF builds call `memcpy` through an import slot the image leaves
+         // unresolved.
+         let copy = next[init + 1..].iter().position(|step| {
+            matches!(step.op, Op::Call(_)) || matches!(step.native, Native::X86(iced_x86::Mnemonic::Call))
+         })?;
          let setup = &next[init + 1..init + 1 + copy];
          (setup.iter().any(|step| step.op == source)
             && setup.iter().any(|step| step.op == args(copy_len, bytes as u64)))

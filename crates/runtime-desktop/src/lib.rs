@@ -22,6 +22,8 @@ mod discord_version;
 mod edge_scroll;
 mod double_click;
 mod emoji;
+#[cfg(x86_desktop)]
+mod favorite_media;
 mod fetch;
 mod forward;
 mod gateway_send;
@@ -340,6 +342,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("favorite_media", || favorite_media::install(&image, &ix));
    feature("icons", || icons::install(&image, &ix));
    feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
@@ -786,6 +790,7 @@ impl Platform for Desktop {
          Tweak::KeepDmCalls => Hold::CallIdleOff(Timer::DmCall),
          Tweak::NoAfkMove => Hold::CallIdleOff(Timer::GuildAfk),
          Tweak::SaveAvatars => Hold::AvatarViewer,
+         Tweak::FavoriteMedia => Hold::FavoriteMedia,
          Tweak::CollapseChannels => Hold::CollapsedChannels,
          Tweak::StayAfterForward => Hold::StayAfterForward,
          Tweak::SpotifyKeepPlayingInVoice => Hold::Spotify(spotify::Tweak::NoAutoPause),
