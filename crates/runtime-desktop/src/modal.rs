@@ -2719,7 +2719,7 @@ fn div_with_id(msym: &ModalSymbols, mut div: RawDiv, id: &str) -> RawDiv {
 }
 
 /// Assigns a stable GPUI element ID so it can keep interaction state across frames.
-#[cfg(windows)]
+#[cfg(x86_desktop)]
 pub fn set_div_id(div: &mut RawDiv, id: &str) -> bool {
    let Some(symbols) = MODAL_SYM.get() else {
       return false;
