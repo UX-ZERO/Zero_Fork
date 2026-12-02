@@ -21,6 +21,10 @@ def main [web: path, --only: string] {
       {android: armeabi-v7a, rust: armv7-linux-androideabi, name: armv7}
    ]
    for abi in ($abis | where {|abi| $only == null or $only == $abi.name }) {
+      # sunhook-sys's build script copies libshadowhook_nothing.so next to the loader, but CI's
+      # cache restores neither that copy nor its build output, and a cached build script never
+      # runs again, so make it run.
+      ^cargo clean --release --target $abi.rust -p sunhook-sys
       with-env {$"BINDGEN_EXTRA_CLANG_ARGS_($abi.rust)": $"--target=($abi.rust)($API) --sysroot=($sysroot)"} {
          ^cargo ndk -t $abi.android -P $API --link-builtins build --release -p phoenix-loader
       }
