@@ -51,7 +51,9 @@ pub struct FavoriteMedia {
    pub image_kind:          u8,
    pub gif:                 GifLayout,
    pub video:               VideoStar,
-   pub poster:              PosterStar,
+   /// `None` where the poster's video builder takes a shape the locator does
+   /// not know, as on build 2383, leaving the other stars on.
+   pub poster:              Option<PosterStar>,
 }
 
 /// `GifFavorite { url: String, src: String, width: u32, height: u32, video:
@@ -140,7 +142,7 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
    let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
    let video = video_star(ix, abi, accessory, animated)?;
    let render = attachment_renderer(ix, abi, animation)?;
-   let poster = poster_star(ix, abi, render, &video)?;
+   let poster = poster_star(ix, abi, render, &video).ok();
    let clickable = clickable_wrapper(ix, abi, render)?;
    let item_size = item_stride(ix, abi, build)?;
    let image_kind = media_kind(ix, b"image")?;
@@ -681,12 +683,11 @@ fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Fo
       .filter(|c| c.int(1) == Some(Val::Frame(out)))
       .and_then(|c| c.target)
       .ok_or("video component is not pushed into a node")?;
-   let builder = flow.calls[at]
-      .target
-      .and_then(|at| Body::at(ix, abi, at))
-      .ok_or("video builder is unreadable")?;
+   let builder_at = flow.calls[at].target.ok_or("video builder is unreadable")?;
+   let builder = Body::at(ix, abi, builder_at).ok_or("video builder is unreadable")?;
    let builder_flow = builder.flow(ix);
-   let (context_clone, context_size) = context_clone(&builder_flow)?;
+   let (context_clone, context_size) =
+      context_clone(&builder_flow).map_err(|err| format!("{err} ({builder_at:#x})"))?;
    if context_size > POSTER_CONTEXT_CAP {
       return Err(format!("accessory context is {context_size:#x} bytes"));
    }

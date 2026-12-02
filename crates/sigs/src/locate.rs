@@ -1872,6 +1872,38 @@ pub fn entry_moved(image: &Image<'_>, func: usize) -> Found<usize> {
       .map_err(|err| format!("{func:#x}: {err}"))
 }
 
+/// How many integer arguments `func` takes, from the highest incoming stack
+/// slot it reads.
+///
+/// `None` when it reads none and every argument it has fits in registers.
+/// Detours forward this many, as builds add arguments silently.
+#[must_use]
+pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   const MOST: isize = 32;
+   let regs = (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count();
+   // Win64 callers reserve 32 bytes of home space under the stack arguments.
+   let first: isize = match ix.isa {
+      #[cfg(desktop_locators)]
+      crate::index::Isa::X86_64 { win64: true } => 0x28,
+      #[cfg(desktop_locators)]
+      crate::index::Isa::X86_64 { win64: false } => 8,
+      crate::index::Isa::Aarch64 | crate::index::Isa::Thumb2 => 0,
+   };
+   let width = isize::try_from(ix.image.pointer_width).ok()?;
+   let mut highest = None::<isize>;
+   crate::index::flow::walk(ix.isa, &func.steps(), |_, step, vals| {
+      if let Op::Load { base, offset, .. } = step.op
+         && let crate::index::flow::Val::Stack(at) = vals[usize::from(base)]
+      {
+         let slot = at + offset - first;
+         if slot >= 0 && slot % width == 0 && slot < MOST * width {
+            highest = highest.max(Some(slot / width));
+         }
+      }
+   });
+   Some(regs + 1 + usize::try_from(highest?).ok()?)
+}
+
 /// Whether sunhook can hook `func`'s entry. On arm64 it jumps back from the
 /// moved opening through `x17`, or `x16` when the opening sets `x17`, so an
 /// opening that sets both has no register left for the jump.

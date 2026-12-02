@@ -194,7 +194,14 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
       .find_map(|step| {
          match step.op {
             Op::Move { dst, src } if copies.contains(&src) => copies.push(dst),
+            // Build 2383 compares the byte in place.
             Op::Load {
+               base,
+               offset,
+               size: 1,
+               ..
+            }
+            | Op::CmpMem {
                base,
                offset,
                size: 1,

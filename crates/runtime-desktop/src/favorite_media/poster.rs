@@ -15,6 +15,7 @@ use phoenix_sigs::locate::favorite_media::{
    FavoriteMedia,
    POSTER_CONTEXT_CAP,
    POSTER_ELEMENT_CAP,
+   PosterStar,
 };
 
 use super::{
@@ -88,10 +89,10 @@ struct Star {
 
 impl Drop for Star {
    fn drop(&mut self) {
-      if let Some(found) = FOUND.get() {
+      if let Some(poster) = FOUND.get().and_then(|found| found.poster.as_ref()) {
          // SAFETY: Discord's clone filled the context in `new`.
          unsafe {
-            std::mem::transmute::<usize, unsafe extern "C" fn(*mut u8)>(found.poster.context_drop)(
+            std::mem::transmute::<usize, unsafe extern "C" fn(*mut u8)>(poster.context_drop)(
                self.context.0.as_mut_ptr(),
             );
          }
@@ -100,7 +101,10 @@ impl Drop for Star {
 }
 
 pub(super) fn install(image: &Image<'static>, found: &FavoriteMedia) {
-   let poster = &found.poster;
+   let Some(poster) = &found.poster else {
+      log::warn!("favorite poster: not located on this build, posters get no star");
+      return;
+   };
    // SAFETY: the locator checked this call returns the cover it takes first,
    // with at most two more integer arguments, which the detour passes on.
    // Installation runs before Discord's threads start.
@@ -135,9 +139,9 @@ extern "C" fn cover(node: usize, a: usize, b: usize) -> usize {
 
 #[expect(clippy::cast_ptr_alignment, reason = "the allocation is usize-aligned")]
 unsafe fn add_star(node: usize, media: Media, found: &FavoriteMedia) -> Option<usize> {
-   let poster = &found.poster;
+   let poster = found.poster.as_ref()?;
    // SAFETY: forwarded from the caller.
-   let star = unsafe { Star::new(media, found) }?;
+   let star = unsafe { Star::new(media, found, poster) }?;
    let key = format!("sunbird-star-{:x}", super::render::key(&star.favorite.src));
    let rc = gpui::host_alloc(3 * size_of::<usize>(), align_of::<usize>())?.cast::<usize>();
    // SAFETY: a fresh `RcBox { strong, weak, value }`, which Discord frees.
@@ -171,7 +175,7 @@ impl Star {
    /// # Safety
    ///
    /// `media` holds the running renderer's live item and accessory context.
-   unsafe fn new(media: Media, found: &FavoriteMedia) -> Option<Box<Self>> {
+   unsafe fn new(media: Media, found: &FavoriteMedia, poster: &PosterStar) -> Option<Box<Self>> {
       let item = media.item;
       if item.is_null() || media.context.is_null() {
          return None;
@@ -207,7 +211,7 @@ impl Star {
       });
       // SAFETY: the clone writes `context_size` bytes, within the buffer.
       unsafe {
-         std::mem::transmute::<usize, CloneFn>(found.poster.context_clone)(
+         std::mem::transmute::<usize, CloneFn>(poster.context_clone)(
             star.context.0.as_mut_ptr(),
             media.context,
          );

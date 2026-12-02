@@ -293,6 +293,7 @@ fn check(
                   .response
                   .clone()
                   .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
+                  .map_err(|err| format!("{} {err}", at(http.poll_fn)))
             }),
          );
          report(
@@ -476,6 +477,7 @@ fn check(
                   .response
                   .clone()
                   .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
+                  .map_err(|err| format!("{} {err}", at(http.poll_fn)))
             }),
          );
          report(
