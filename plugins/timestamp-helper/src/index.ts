@@ -53,10 +53,7 @@ let unloading = false;
 let removeCommand: (() => void) | null = null;
 
 function log(level: LogLevel, message: string): void {
-  const logger = phoenix.log?.[level];
-  if (typeof logger === "function") {
-    logger.call(phoenix.log, `[Timestamp] ${message}`);
-  }
+  phoenix.log[level](`[Timestamp] ${message}`);
 }
 
 const settings = phoenix.settings.define({
@@ -114,35 +111,22 @@ function openFailurePopup(reason: string): void {
   if (unloading) return;
 
   const text = buildFailureTutorial(reason);
-  const ui = phoenix.ui as
-    | {
-        notify?: (opts: { title: string; body: string; durationMs?: number }) => unknown;
-      }
-    | undefined;
 
   try {
     // notify() creates Phoenix's dismissible notification banner.
     // durationMs: 0 disables auto-dismiss, so it remains visible until
     // the user dismisses it manually (the desktop banner has an X button).
-    if (ui && typeof ui.notify === "function") {
-      ui.notify({
-        title: "Timestamp Command Failed",
-        body: text,
-        durationMs: 0,
-      });
-      return;
-    }
-
-    log(
-      "warn",
-      "phoenix.ui.notify() is unavailable; a persistent failure notification cannot be displayed."
-    );
-  } catch (error) {
-    log("warn", `Could not open persistent failure notification: ${error}`);
+    phoenix.ui.notify({
+      title: "Timestamp Command Failed",
+      body: text,
+      durationMs: 0,
+    });
+    return;
+  } catch {
+    log("warn", "Could not open persistent failure notification.");
   }
 
-  // Keep the full explanation available in the Sunbird plugin log if the current Phoenix build does not provide the notification API.
-  log("info", text);
+  log("info", "Timestamp command failed and notification could not be shown.");
 }
 
 function formatOffsetLabel(offsetMinutes: number): string {
@@ -203,6 +187,30 @@ function isValidCalendarDate(year: number, month: number, day: number): boolean 
   );
 }
 
+function getRelativeCalendarDate(offsetDays: number, tzSpec: TimezoneSpec | null): {
+  year: number;
+  month: number;
+  day: number;
+} {
+  if (tzSpec && tzSpec.kind === "offset") {
+    const shifted = new Date(Date.now() + tzSpec.minutes * 60 * 1000);
+    shifted.setUTCDate(shifted.getUTCDate() + offsetDays);
+    return {
+      year: shifted.getUTCFullYear(),
+      month: shifted.getUTCMonth() + 1,
+      day: shifted.getUTCDate(),
+    };
+  }
+
+  const base = new Date();
+  base.setDate(base.getDate() + offsetDays);
+  return {
+    year: base.getFullYear(),
+    month: base.getMonth() + 1,
+    day: base.getDate(),
+  };
+}
+
 function toEpochMs(
   year: number,
   month: number,
@@ -212,6 +220,10 @@ function toEpochMs(
   s: number,
   tzSpec: TimezoneSpec | null
 ): ParseResult {
+  if (h > 23 || m > 59 || s > 59) {
+    return { error: "Invalid time of day." };
+  }
+
   if (!isValidCalendarDate(year, month, day)) {
     return {
       error: `"${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}" is not a valid calendar date.`,
@@ -234,10 +246,23 @@ function extractArgsAndZone(rawArgs: unknown): {
   text: string;
   style: string;
   tzSpec: TimezoneSpec | null;
+  error?: string;
 } {
   let text = String(rawArgs || "").trim();
   const style = VALID_STYLES.includes(settings.defaultStyle) ? settings.defaultStyle : "F";
-  let tzSpec = parseTimezoneToken(settings.defaultZone);
+
+  const rawDefaultZone = String(settings.defaultZone || "").trim();
+  let tzSpec: TimezoneSpec | null = null;
+  let defaultZoneError: string | undefined;
+
+  if (rawDefaultZone) {
+    const parsedDefault = parseTimezoneToken(rawDefaultZone);
+    if (parsedDefault) {
+      tzSpec = parsedDefault;
+    } else {
+      defaultZoneError = `Invalid default timezone "${rawDefaultZone}".`;
+    }
+  }
 
   const parts = text.split(/\s+/).filter(Boolean);
   if (parts.length >= 2) {
@@ -245,9 +270,14 @@ function extractArgsAndZone(rawArgs: unknown): {
     const maybeTz = parseTimezoneToken(lastToken);
     if (maybeTz) {
       tzSpec = maybeTz;
+      defaultZoneError = undefined;
       parts.pop();
       text = parts.join(" ");
     }
+  }
+
+  if (defaultZoneError) {
+    return { text, style, tzSpec: null, error: defaultZoneError };
   }
 
   return { text, style, tzSpec };
@@ -282,12 +312,11 @@ function parseWhen(input: string, tzSpec: TimezoneSpec | null): ParseResult {
       return { error: `Invalid time "${relMatch[2].trim()}". Use 24-hour HH:mm (e.g. 19:00).` };
     }
 
-    const base = new Date();
-    base.setDate(base.getDate() + offsetDays);
+    const calDate = getRelativeCalendarDate(offsetDays, tzSpec);
     return toEpochMs(
-      base.getFullYear(),
-      base.getMonth() + 1,
-      base.getDate(),
+      calDate.year,
+      calDate.month,
+      calDate.day,
       clock.h,
       clock.m,
       clock.s,
@@ -343,6 +372,11 @@ function executeTimestamp(args: unknown): string | undefined {
     }
 
     const opts = extractArgsAndZone(trimmed);
+    if (opts.error) {
+      openFailurePopup(opts.error);
+      return undefined;
+    }
+
     const parsed = parseWhen(opts.text, opts.tzSpec);
 
     if (parsed.error || parsed.ms === undefined) {
@@ -369,20 +403,16 @@ function executeTimestamp(args: unknown): string | undefined {
   }
 }
 
-if (phoenix.commands && typeof phoenix.commands.register === "function") {
-  removeCommand = phoenix.commands.register({
-    name: "timestamp",
-    description: "Create an announcement timestamp for an event",
+removeCommand = phoenix.commands.register({
+  name: "timestamp",
+  description: "Create an announcement timestamp for an event",
 
-    execute(args: unknown) {
-      return executeTimestamp(args);
-    },
-  });
-} else {
-  log("warn", "phoenix.commands.register() is unavailable in this Phoenix build.");
-}
+  execute(args: unknown) {
+    return executeTimestamp(args);
+  },
+});
 
-phoenix.onUnload?.(() => {
+phoenix.onUnload(() => {
   unloading = true;
 
   if (typeof removeCommand === "function") {
