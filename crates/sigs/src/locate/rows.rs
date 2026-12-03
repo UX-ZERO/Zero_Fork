@@ -32,7 +32,7 @@ use crate::{
    },
    locate::{
       Frame,
-      header::regs_at,
+      regs_of,
    },
 };
 
@@ -104,8 +104,8 @@ struct Code {
 }
 
 impl Code {
-   fn new(isa: Isa, steps: Vec<Step>) -> Self {
-      let regs = regs_at(isa, &steps);
+   fn new(ix: &Index<'_>, steps: Vec<Step>) -> Self {
+      let regs = regs_of(ix, &steps);
       Self { steps, regs }
    }
 
@@ -128,7 +128,7 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
    };
    let anchors = ix.text(MEMBER_ID);
    let func = one_loader(ix, &anchors, "member row")?;
-   let code = Code::new(isa, func.flat_steps());
+   let code = Code::new(ix, func.flat_steps());
    let template = code
       .steps
       .iter()
@@ -192,7 +192,7 @@ fn name_calls(ix: &Index<'_>, closure: usize, win64: bool) -> Found<MemberName> 
    let isa = ix.isa;
    let env_arg = isa.slot_arg(1).ok_or("no argument registers")?;
    let (frame_reg, frame) = x86_frame(win64);
-   let code = Code::new(isa, ix.func(closure)?.steps());
+   let code = Code::new(ix, ix.func(closure)?.steps());
    let (saved, held, frame, closure_slot) = code
       .steps
       .iter()
@@ -306,7 +306,7 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
    if !loads_status(&row) {
       return Err("DM row does not load dm-status".to_owned());
    }
-   let code = Code::new(isa, row.flat_steps());
+   let code = Code::new(ix, row.flat_steps());
    let box_steps = name_box.flat_steps();
    let anchor = code
       .steps
@@ -455,7 +455,8 @@ fn dm_props(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
 }
 
 /// Whether `reg` is tested as an `Option` tag within 4 steps of `from`, or
-/// of its reload after a spill to the stack.
+/// of its reload after a spill to the stack while it lives (macOS keeps it in a
+/// callee-saved register and spills it long after).
 fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
    let within = |from: usize, reg: Reg| {
       for step in steps.iter().skip(from).take(4) {
@@ -469,7 +470,11 @@ fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
       }
       false
    };
-   let spill = steps.iter().skip(from).take(8).find_map(|step| {
+   let live = |step: &&Step| {
+      step.writes & 1 << reg == 0
+         && !(flow::calls(step) && Isa::Aarch64.caller_saved() & 1 << reg != 0)
+   };
+   let spill = steps.iter().skip(from).take_while(live).find_map(|step| {
       match (store(step), step.op) {
          (Some((value, 31, offset)), _) if value == reg => Some(offset),
          (
@@ -636,7 +641,7 @@ fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
 }
 
 /// Whether `Image::hook_call` can redirect the x86 call `step`.
-fn hookable(ix: &Index<'_>, step: &Step) -> bool {
+pub(crate) fn hookable(ix: &Index<'_>, step: &Step) -> bool {
    match ix.image.read(step.at, 2) {
       Some([0xE8, _]) => step.len == 5,
       Some([0xFF, 0x15]) => step.len == 6,

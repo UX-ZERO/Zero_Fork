@@ -25,6 +25,7 @@ mod emoji;
 #[cfg(x86_desktop)]
 mod favorite_media;
 mod fetch;
+mod folder_icons;
 mod forward;
 mod gateway_send;
 mod gpui;
@@ -49,6 +50,7 @@ mod ready;
 mod recovery;
 #[cfg(windows)]
 mod restart;
+mod roles;
 mod rows;
 mod selectable;
 mod server_list;
@@ -95,6 +97,7 @@ use phoenix_runtime::{
    Notice,
    PageEvent,
    PageSpec,
+   PanelSpec,
    Picker,
    Platform,
    Plugin,
@@ -205,6 +208,24 @@ struct HealthReply {
 /// what they locate stays off.
 pub(crate) const X86_CODE: bool = cfg!(all(target_arch = "x86_64", not(target_os = "macos")));
 
+/// The hooked function `hooked` returned as `F`, or `None` after logging the
+/// error after `what`.
+///
+/// # Safety
+///
+/// `hooked` runs the hooked code with `F`'s ABI.
+unsafe fn typed<F: Copy>(hooked: Result<usize, phoenix_hook::Error>, what: &str) -> Option<F> {
+   const { assert!(size_of::<F>() == size_of::<usize>()) };
+   match hooked {
+      // SAFETY: forwarded from the caller.
+      Ok(orig) => Some(unsafe { std::mem::transmute_copy::<usize, F>(&orig) }),
+      Err(err) => {
+         log::warn!("{what}: {err}");
+         None
+      },
+   }
+}
+
 /// Hooks `target` with `detour` and returns the trampoline as `F`, or logs the
 /// error after `what`.
 ///
@@ -218,17 +239,26 @@ pub(crate) unsafe fn hook<F: Copy>(
    detour: usize,
    what: &str,
 ) -> Option<F> {
-   const { assert!(size_of::<F>() == size_of::<usize>()) };
+   // SAFETY: forwarded from the caller, and the trampoline runs `target`'s
+   // displaced instructions.
+   unsafe { typed(image.hook_entry(target, detour), what) }
+}
+
+/// Points the one call at `site` to `detour` and returns the call's original
+/// target as `F`, or logs the error after `what`.
+///
+/// # Safety
+///
+/// Runs before Discord's threads reach `site`, `detour` takes the target's
+/// arguments, and `F` is the target's function pointer type.
+pub(crate) unsafe fn hook_call<F: Copy>(
+   image: &Image<'static>,
+   site: usize,
+   detour: usize,
+   what: &str,
+) -> Option<F> {
    // SAFETY: forwarded from the caller.
-   match unsafe { image.hook_entry(target, detour) } {
-      // SAFETY: the trampoline runs `target`'s displaced instructions, so it
-      // has `F`'s ABI.
-      Ok(trampoline) => Some(unsafe { std::mem::transmute_copy::<usize, F>(&trampoline) }),
-      Err(err) => {
-         log::warn!("{what}: {err}");
-         None
-      },
-   }
+   unsafe { typed(image.hook_call(site, &[], detour), what) }
 }
 
 /// Hooks an sret function `target` with `detour` (written in the x86-64
@@ -245,22 +275,25 @@ pub(crate) unsafe fn hook_sret<F: Copy>(
    detour: usize,
    what: &str,
 ) -> Option<F> {
-   const { assert!(size_of::<F>() == size_of::<usize>()) };
    // SAFETY: forwarded from the caller.
    #[cfg(arm64_desktop)]
    let hooked = unsafe { image.hook_sret_entry(target, detour, None) };
    // SAFETY: forwarded from the caller.
    #[cfg(not(arm64_desktop))]
    let hooked = unsafe { image.hook_entry(target, detour) };
-   let orig = match hooked {
-      Ok(orig) => orig,
-      Err(err) => {
-         log::warn!("{what}: {err}");
-         return None;
-      },
-   };
-   // SAFETY: `orig` runs `target`'s displaced instructions with `F`'s ABI.
-   Some(unsafe { std::mem::transmute_copy::<usize, F>(&orig) })
+   // SAFETY: the trampoline runs `target`'s displaced instructions with `F`'s
+   // ABI.
+   unsafe { typed(hooked, what) }
+}
+
+/// `addr` callable the x86 way with its return slot first, through an
+/// `sret_caller` thunk on arm64, where the slot goes in `x8`.
+pub(crate) fn sret_wrap(addr: usize) -> Result<usize, &'static str> {
+   if X86_CODE {
+      Ok(addr)
+   } else {
+      phoenix_hook::image::sret_caller(addr).ok_or("no memory for sret caller thunk")
+   }
 }
 
 /// The target and its swapped gateway registry, once [`prepare`] hooked them.
@@ -329,6 +362,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("client_commands", || client_commands::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
+   feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
    feature("channels", || channels::install(&image, &ix));
    if let Some(header) = header {
@@ -340,6 +374,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    }
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
+   feature("folder_icons", || folder_icons::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -671,6 +706,7 @@ impl Platform for Desktop {
    ) -> Result<(), UiRefusal> {
       let drawn = match slot {
          MountSlot::ComposerActions => buttons::hooked(),
+         MountSlot::AccountActions => buttons::account_hooked(),
          MountSlot::HeaderActions => toolbar::ready(),
          MountSlot::ServerList => server_list::ready(),
       };
@@ -695,9 +731,14 @@ impl Platform for Desktop {
          .copied();
       let label = button.label.clone();
       match slot {
-         Some(MountSlot::ComposerActions) => {
+         Some(slot @ (MountSlot::ComposerActions | MountSlot::AccountActions)) => {
+            let place = if slot == MountSlot::AccountActions {
+               buttons::Place::Account
+            } else {
+               buttons::Place::Composer
+            };
             let icon = button.icon.as_ref().and_then(icons::path);
-            buttons::set(buttons::Button {
+            buttons::set(place, buttons::Button {
                id,
                label,
                tint: button.active.then_some(ACCENT),
@@ -727,10 +768,18 @@ impl Platform for Desktop {
          .unwrap_or_else(PoisonError::into_inner)
          .remove(&id);
       match slot {
-         Some(MountSlot::ComposerActions) => buttons::remove(&[id]),
+         Some(MountSlot::ComposerActions | MountSlot::AccountActions) => buttons::remove(&[id]),
          Some(MountSlot::HeaderActions) => toolbar::remove(id),
          Some(MountSlot::ServerList) => server_list::remove(&[id]),
-         None => {},
+         None => folder_icons::remove(id),
+      }
+   }
+
+   fn set_folder_icon(&self, id: u64, folder: u64, url: &str) -> Result<(), UiRefusal> {
+      if folder_icons::set(id, folder, url) {
+         Ok(())
+      } else {
+         Err(UiRefusal::NotFoundInThisBuild)
       }
    }
 
@@ -746,6 +795,50 @@ impl Platform for Desktop {
 
    fn remove_shortcut(&self, id: u64) {
       shortcuts::release_wasm(id);
+   }
+
+   fn user_panels(&self) -> Result<(), UiRefusal> {
+      if user_panel::hooked() {
+         Ok(())
+      } else {
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
+   }
+
+   fn show_user_panel(&self, id: u64, panel: Option<&PanelSpec>) {
+      let Some(panel) = panel else {
+         user_panel::remove(&[id]);
+         return;
+      };
+      user_panel::set(user_panel::Panel {
+         id,
+         image: panel.image.clone(),
+         title: panel.title.clone(),
+         subtitle: panel.subtitle.clone(),
+         progress: panel.progress.as_ref().map(|progress| {
+            user_panel::Progress {
+               value: progress.value,
+               start: progress.start.clone(),
+               end:   progress.end.clone(),
+            }
+         }),
+         buttons: panel
+            .buttons
+            .iter()
+            .map(|button| {
+               user_panel::Button {
+                  id:     button.id,
+                  label:  button.label.clone(),
+                  icon:   button.icon.as_ref().and_then(icons::path),
+                  active: button.active,
+               }
+            })
+            .collect(),
+      });
+   }
+
+   fn remove_user_panel(&self, id: u64) {
+      user_panel::remove(&[id]);
    }
 
    fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
@@ -792,6 +885,7 @@ impl Platform for Desktop {
          Tweak::SaveAvatars => Hold::AvatarViewer,
          Tweak::FavoriteMedia => Hold::FavoriteMedia,
          Tweak::CollapseChannels => Hold::CollapsedChannels,
+         Tweak::ExpandProfileRoles => Hold::ExpandRoles,
          Tweak::StayAfterForward => Hold::StayAfterForward,
          Tweak::SpotifyKeepPlayingInVoice => Hold::Spotify(spotify::Tweak::NoAutoPause),
          Tweak::SpotifyKeepActivityWhenIdle => Hold::Spotify(spotify::Tweak::IdleActivity),
@@ -1023,7 +1117,14 @@ impl Platform for Desktop {
       phoenix_ui_desktop::toast(message);
    }
 
-   fn banner(&self, plugin: &str, title: &str, body: Option<&str>, sticky: bool) {
+   fn banner(
+      &self,
+      plugin: &str,
+      title: &str,
+      body: Option<&str>,
+      sticky: bool,
+      picture: Option<phoenix_runtime::BannerPicture<'_>>,
+   ) {
       let shown = notices::show(notices::Notice {
          source:    plugin.to_owned(),
          title:     title.to_owned(),
@@ -1031,6 +1132,12 @@ impl Platform for Desktop {
          accent:    None,
          duration:  (!sticky).then_some(notices::DURATION),
          pressable: false,
+         picture:   picture.map(|picture| {
+            notices::Picture {
+               url:   picture.url.to_owned(),
+               round: picture.round,
+            }
+         }),
       });
       if shown.is_none() {
          phoenix_ui_desktop::notify(title, body);

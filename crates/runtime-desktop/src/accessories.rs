@@ -165,6 +165,19 @@ static ROW_RC: AtomicUsize = AtomicUsize::new(0);
 static ROW_VALUE: AtomicUsize = AtomicUsize::new(0);
 static BODY_MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// Whether the hooked render returns an `AnyElement` that rows may be wrapped
+/// in. Wrapping any other element corrupts it ([`MessageRow::any_element`]).
+static WRAPS_ROWS: AtomicBool = AtomicBool::new(false);
+
+fn wraps_rows(row: &phoenix_sigs::locate::message::MessageRow) -> bool {
+   if !row.any_element {
+      log::warn!(
+         "desktop accessories: this build's row render returns no AnyElement, so rows get no \
+          accessories or double clicks"
+      );
+   }
+   row.any_element
+}
 /// JS plugins' `addMessageAccessory` registrations.
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -411,10 +424,10 @@ pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Op
 /// workers.
 const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
-/// Fast read-only tint lookup for `build_body_detour` (called inside
+/// Fast read-only tint lookup for the body and header detours (called inside
 /// `MessageRow::render`). Cache misses are queued right afterward by
 /// `render_row_detour`, which triggers a repaint.
-fn lookup_cached_tint(message_id: u64) -> Option<u32> {
+pub fn cached_tint(message_id: u64) -> Option<u32> {
    match CACHE.read().ok()?.get(message_id)? {
       CacheEntry::Ready(items) | CacheEntry::Partial(items) => {
          items.iter().rev().find_map(|item| item.tint)
@@ -461,22 +474,20 @@ pub fn invalidate_discord_windows() {
    }
 }
 
-/// The message id currently being rendered on this thread on macOS arm64.
-#[cfg(arm64_desktop)]
+std::thread_local! {
+   /// The message the render on this thread is drawing, read by header hooks.
+   static RENDERING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The message id currently being rendered on this thread.
 pub fn current_rendering_message_id() -> u64 {
-   arm64::current_rendering_message_id()
+   RENDERING.with(std::cell::Cell::get)
 }
 
 /// Locates and hooks Discord's GPUI `MessageRow::render` from `DllMain`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if !gpui::supports_accessories() {
       log::warn!("desktop accessories: GPUI text/push primitives unavailable, skipping");
-      return;
-   }
-
-   if !crate::X86_CODE {
-      #[cfg(arm64_desktop)]
-      arm64::install(image, ix);
       return;
    }
 
@@ -487,6 +498,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   WRAPS_ROWS.store(wraps_rows(&row), Ordering::Release);
+   if !crate::X86_CODE {
+      #[cfg(arm64_desktop)]
+      if arm64::install(image, row) {
+         install_body_tint(image, ix, row.func);
+      }
+      return;
+   }
+
    let render_row = row.func;
    MSG_ID_OFFSET.store(row.id, Ordering::Release);
    ROW_RC.store(row.rc, Ordering::Release);
@@ -593,7 +613,7 @@ unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl F
    // decoded from `build_message_body`'s own `message_id` read.
    let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
    let Some(argb) = (message_id != 0)
-      .then(|| lookup_cached_tint(message_id))
+      .then(|| cached_tint(message_id))
       .flatten()
    else {
       return build();
@@ -636,10 +656,15 @@ unsafe extern "C" fn render_row_detour(
    let Some(orig) = ORIG_RENDER_ROW.get().copied() else {
       return sret;
    };
-   if !row.is_null() {
+   let message_id = if row.is_null() {
+      0
+   } else {
       let offset = MSG_ID_OFFSET.load(Ordering::Relaxed);
-      // SAFETY: `row` is Discord's live `&MessageRow`, see below.
-      let message_id = unsafe { row.cast::<u8>().add(offset).cast::<u64>().read_unaligned() };
+      // SAFETY: `row` is Discord's live `&MessageRow` and `offset` was decoded
+      // from its `message-content-{id}` formatting read.
+      unsafe { row.cast::<u8>().add(offset).cast::<u64>().read_unaligned() }
+   };
+   if !row.is_null() {
       double_click::pane::note(message_id, &[a2]);
       // SAFETY: the row holds its message's `Arc` at the decoded `ROW_RC`, the
       // message `ROW_VALUE` into it, alive while the row renders.
@@ -655,26 +680,22 @@ unsafe extern "C" fn render_row_detour(
          }
       }
    }
+   let prev = RENDERING.with(|slot| slot.replace(message_id));
    // SAFETY: forwards all arguments verbatim to the original
    // `MessageRow::render`.
    let out = unsafe { orig(sret, row, a2, a3, s0, s1, s2, s3, s4, s5, s6) };
+   RENDERING.with(|slot| slot.set(prev));
 
-   if row.is_null() || sret.is_null() {
-      return out;
+   if !sret.is_null() {
+      decorate(sret, message_id);
    }
-
-   let offset = MSG_ID_OFFSET.load(Ordering::Relaxed);
-   // SAFETY: `row` is Discord's live `&MessageRow` and `offset` was decoded
-   // from its `message-content-{id}` formatting read.
-   let message_id = unsafe { row.cast::<u8>().add(offset).cast::<u64>().read_unaligned() };
-   decorate(sret, message_id);
    out
 }
 
 /// Wraps the row `sret` rendered for `message_id` with the accessories
 /// plugins returned for it.
 fn decorate(sret: *mut RawAnyElement, message_id: u64) {
-   if message_id == 0 {
+   if message_id == 0 || !WRAPS_ROWS.load(Ordering::Acquire) {
       return;
    }
    double_click::wrap_row(sret, message_id);
@@ -826,8 +847,8 @@ mod arm64 {
    use phoenix_sigs::locate::message::MessageRow;
 
    use super::{
+      RENDERING,
       RawAnyElement,
-      active,
       decorate,
    };
 
@@ -853,23 +874,8 @@ mod arm64 {
    static ORIG: OnceLock<RenderFn> = OnceLock::new();
    static ROW: OnceLock<MessageRow> = OnceLock::new();
 
-   std::thread_local! {
-      /// The message the render on this thread is drawing, read by header hooks.
-      static RENDERING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-   }
-
-   pub fn current_rendering_message_id() -> u64 {
-      RENDERING.with(std::cell::Cell::get)
-   }
-
-   pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let row = match crate::located::MESSAGE_ROW.get(ix) {
-         Ok(row) => row,
-         Err(err) => {
-            log::warn!("desktop accessories: {err}, skipping");
-            return;
-         },
-      };
+   /// Hooks the row render, returning whether it did.
+   pub fn install(image: &Image<'static>, row: MessageRow) -> bool {
       // SAFETY: runs from `prepare` before Discord's threads; `detour` has the
       // render's arm64 signature.
       let Some(orig) = (unsafe {
@@ -880,12 +886,12 @@ mod arm64 {
             "desktop accessories: MessageRow hook failed",
          )
       }) else {
-         return;
+         return false;
       };
       let _ = ORIG.set(orig);
       let _ = ROW.set(row);
       log::info!("desktop accessories: hooked MessageRow render {row:x?}");
-      super::install_body_tint(image, ix, row.func);
+      true
    }
 
    type BodyFn =
@@ -990,10 +996,7 @@ mod arm64 {
       crate::headers::arm64::clear_last_name_node();
       RENDERING.with(|slot| slot.set(prev));
       if valid {
-         if active() {
-            decorate(&raw mut out, id);
-         }
-         crate::double_click::wrap_row(&raw mut out, id);
+         decorate(&raw mut out, id);
       }
       out
    }

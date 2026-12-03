@@ -74,6 +74,7 @@ names! {
       RelationshipUpdate = "RELATIONSHIP_UPDATE",
       RelationshipRemove = "RELATIONSHIP_REMOVE",
       TypingStart = "TYPING_START",
+      VoiceStateUpdate = "VOICE_STATE_UPDATE",
    }
 }
 
@@ -94,6 +95,8 @@ names! {
       /// Android.
       FavoriteMedia = "favorite-media",
       CollapseChannels = "collapse-channels",
+      /// Profile popouts draw every role in their list, not just the ones that fit.
+      ExpandProfileRoles = "expand-profile-roles",
       /// Forwarding to one destination keeps the current channel open.
       StayAfterForward = "stay-after-forward",
       NoHaptics = "no-haptics",
@@ -140,6 +143,8 @@ names! {
    /// Places `ui.mount` puts a node, by name.
    Slot {
       ComposerActions = "composer-actions",
+      /// The account row at the foot of the channel list, ahead of Mute, on Desktop.
+      AccountActions = "account-actions",
       HeaderActions = "header-actions",
       ServerList = "server-list",
       SettingsPage = "settings-page",

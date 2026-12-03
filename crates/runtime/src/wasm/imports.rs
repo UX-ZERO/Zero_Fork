@@ -51,6 +51,9 @@ use crate::{
    Holding,
    IconSpec,
    MountSlot,
+   PanelButtonSpec,
+   PanelSpec,
+   ProgressSpec,
    Setting,
    ShortcutSpec,
    Tweak,
@@ -63,6 +66,8 @@ use crate::{
    permissions::{
       Links,
       Permission,
+      url_host,
+      web_url,
    },
    wasm::{
       Guest,
@@ -1436,13 +1441,14 @@ static MOUNTS: Mutex<BTreeMap<u64, Mount>> = Mutex::new(BTreeMap::new());
 
 pub struct Node(pub(crate) Arc<Mutex<NodeData>>);
 
-/// A mounted button, a held shortcut or an open page, which comes down when
-/// dropped.
+/// A mounted button, a held shortcut, an open page or a folder picture, which
+/// comes down when dropped.
 pub enum Mounted {
    Button(u64),
    Shortcut(u64),
    DoubleTap(u64),
    Page(u64),
+   FolderIcon(u64),
 }
 
 impl Mounted {
@@ -1468,6 +1474,11 @@ impl Drop for Mounted {
          },
          Self::DoubleTap(id) => actions::remove_tap(id),
          Self::Page(id) => pages::close(id),
+         Self::FolderIcon(id) => {
+            if let Some(platform) = crate::platform() {
+               platform.unmount(id);
+            }
+         },
       }
    }
 }
@@ -1602,6 +1613,142 @@ impl Guest {
          Some(uri) if !self.plugin.permissions.image(uri) => Err(ui::UiError::Refused),
          _ => Ok(()),
       }
+   }
+}
+
+/// A wasm user panel, and the platform ids its buttons hold until it is drawn
+/// anew.
+pub struct UserPanel {
+   id:      u64,
+   buttons: Vec<PanelButtonId>,
+}
+
+/// A user panel button's tag and the platform id its presses come back as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PanelButtonId {
+   tag: u32,
+   id:  u64,
+}
+
+impl Drop for UserPanel {
+   fn drop(&mut self) {
+      let mut mounts = lock(&MOUNTS);
+      for button in &self.buttons {
+         mounts.remove(&button.id);
+      }
+      drop(mounts);
+      if let Some(platform) = crate::platform() {
+         platform.remove_user_panel(self.id);
+      }
+   }
+}
+
+/// The platform id for each button tag in `tags`. A button keeps the id a
+/// button with its tag held in `held`, so a press on the frame still on
+/// screen means the same thing after a redraw; a tag new to the panel gets
+/// `fresh()`.
+fn button_ids(
+   tags: &[u32],
+   held: &[PanelButtonId],
+   mut fresh: impl FnMut() -> u64,
+) -> Vec<PanelButtonId> {
+   let mut spare = held.to_vec();
+   tags
+      .iter()
+      .map(|&tag| {
+         let kept = spare
+            .iter()
+            .position(|button| button.tag == tag)
+            .map(|at| spare.remove(at).id);
+         PanelButtonId {
+            tag,
+            id: kept.unwrap_or_else(&mut fresh),
+         }
+      })
+      .collect()
+}
+
+impl Guest {
+   /// `panel` as the platform draws it, its buttons with the ids in `ids`.
+   /// An image the plugin has no grant for is left out, and so is such an
+   /// icon, so its button shows its label.
+   fn panel_spec(&self, panel: ui::Panel, ids: &[PanelButtonId]) -> PanelSpec {
+      let buttons = panel
+         .buttons
+         .into_iter()
+         .zip(ids)
+         .map(|(button, &PanelButtonId { id, .. })| {
+            let icon = button
+               .icon
+               .filter(|icon| icon_uri(icon).is_none_or(|uri| self.plugin.permissions.image(uri)));
+            PanelButtonSpec {
+               id,
+               label: button.label,
+               icon: icon.map(IconSpec::from),
+               active: button.active,
+            }
+         })
+         .collect();
+      PanelSpec {
+         image: panel
+            .image
+            .filter(|uri| self.plugin.permissions.image(uri)),
+         title: panel.title,
+         subtitle: panel.subtitle,
+         progress: panel.progress.map(|progress| {
+            ProgressSpec {
+               value: progress.value.clamp(0.0, 1.0),
+               start: progress.start,
+               end:   progress.end,
+            }
+         }),
+         buttons,
+      }
+   }
+
+   /// Draws user panel `held` as `panel`, or hides it with `None`. Buttons
+   /// keep their ids across redraws by tag, and only ids no button holds any
+   /// more are let go.
+   fn show_user_panel(&mut self, held: &Resource<UserPanel>, panel: Option<ui::Panel>) {
+      let Ok(user_panel) = self.table.get(held) else {
+         return;
+      };
+      let (id, before) = (user_panel.id, user_panel.buttons.clone());
+      let tags = panel
+         .as_ref()
+         .map_or_default(|panel| panel.buttons.iter().map(|button| button.tag).collect::<Vec<_>>());
+      let ids = button_ids(&tags, &before, next_id);
+      let mut mounts = lock(&MOUNTS);
+      for &PanelButtonId { tag, id: button } in &ids {
+         mounts.insert(button, Mount {
+            session: self.session.clone(),
+            tag,
+         });
+      }
+      for button in &before {
+         if !ids.iter().any(|kept| kept.id == button.id) {
+            mounts.remove(&button.id);
+         }
+      }
+      drop(mounts);
+      let spec = panel.map(|panel| self.panel_spec(panel, &ids));
+      if let Ok(user_panel) = self.table.get_mut(held) {
+         user_panel.buttons = ids;
+      }
+      if let Some(platform) = crate::platform() {
+         platform.show_user_panel(id, spec.as_ref());
+      }
+   }
+}
+
+impl ui::HostUserPanel for Guest {
+   fn update(&mut self, held: Resource<UserPanel>, panel: Option<ui::Panel>) {
+      self.show_user_panel(&held, panel);
+   }
+
+   fn drop(&mut self, held: Resource<UserPanel>) -> wasmtime::Result<()> {
+      self.table.delete(held)?;
+      Ok(())
    }
 }
 
@@ -1745,6 +1892,7 @@ impl ui::Host for Guest {
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let slot = match slot.as_str() {
          "composer-actions" => MountSlot::ComposerActions,
+         "account-actions" => MountSlot::AccountActions,
          "header-actions" => MountSlot::HeaderActions,
          "server-list" => MountSlot::ServerList,
          "settings-page" => return Err(ui::UiError::NotOnThisPlatform),
@@ -1768,6 +1916,25 @@ impl ui::Host for Guest {
          .table
          .push(Mounted::Button(id))
          .map_err(|_| ui::UiError::NotOnThisPlatform)
+   }
+
+   fn add_user_panel(
+      &mut self,
+      panel: Option<ui::Panel>,
+   ) -> Result<Resource<UserPanel>, ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .user_panels()
+         .map_err(refusal)?;
+      let held = self
+         .table
+         .push(UserPanel {
+            id:      next_id(),
+            buttons: Vec::new(),
+         })
+         .map_err(|_| ui::UiError::Failed)?;
+      self.show_user_panel(&held, panel);
+      Ok(held)
    }
 
    fn add_shortcut(
@@ -1816,6 +1983,28 @@ impl ui::Host for Guest {
       self
          .table
          .push(Mounted::DoubleTap(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn set_folder_icon(
+      &mut self,
+      folder: u64,
+      url: String,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      if !web_url(&url) {
+         return Err(ui::UiError::Invalid);
+      }
+      if !self.plugin.permissions.image(&url) {
+         return Err(ui::UiError::Refused);
+      }
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let id = next_id();
+      platform
+         .set_folder_icon(id, folder, &url)
+         .map_err(refusal)?;
+      self
+         .table
+         .push(Mounted::FolderIcon(id))
          .map_err(|_| ui::UiError::Failed)
    }
 
@@ -1881,7 +2070,33 @@ impl ui::Host for Guest {
 
    fn notify(&mut self, title: String, body: Option<String>, sticky: bool) {
       if let Some(platform) = crate::platform() {
-         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky);
+         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky, None);
+      }
+   }
+
+   fn notify_picture(
+      &mut self,
+      title: String,
+      body: Option<String>,
+      sticky: bool,
+      url: String,
+      shape: ui::PictureShape,
+   ) {
+      let picture = if url.starts_with("https://") && self.plugin.permissions.image(&url) {
+         Some(crate::platform::BannerPicture {
+            url:   &url,
+            round: matches!(shape, ui::PictureShape::Circle),
+         })
+      } else {
+         log::warn!(
+            "[{}] notify: no picture from {}",
+            self.plugin.name,
+            url_host(&url).as_deref().unwrap_or("that URL")
+         );
+         None
+      };
+      if let Some(platform) = crate::platform() {
+         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky, picture);
       }
    }
 
@@ -1933,4 +2148,39 @@ pub fn pressed(id: u64) {
          }
       })
    }));
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      PanelButtonId,
+      button_ids,
+   };
+
+   fn ids(pairs: &[(u32, u64)]) -> Vec<PanelButtonId> {
+      pairs.iter().map(|&(tag, id)| PanelButtonId { tag, id }).collect()
+   }
+
+   #[test]
+   fn buttons_keep_their_ids_across_redraws() {
+      let mut next = 100;
+      let mut fresh = || {
+         next += 1;
+         next
+      };
+      let held = button_ids(&[0, 1, 2, 3], &[], &mut fresh);
+      assert_eq!(held, ids(&[(0, 101), (1, 102), (2, 103), (3, 104)]));
+      // Redrawn the same, every button keeps its id.
+      assert_eq!(button_ids(&[0, 1, 2, 3], &held, &mut fresh), held);
+      // A button gone doesn't hand its id to the one after it.
+      assert_eq!(
+         button_ids(&[1, 2, 3], &held, &mut fresh),
+         ids(&[(1, 102), (2, 103), (3, 104)])
+      );
+      // A new tag gets a new id, and repeated tags each keep one.
+      assert_eq!(
+         button_ids(&[5, 0, 0], &ids(&[(0, 101), (0, 107)]), &mut fresh),
+         ids(&[(5, 105), (0, 101), (0, 107)])
+      );
+   }
 }

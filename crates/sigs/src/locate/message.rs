@@ -43,6 +43,10 @@ pub struct MessageRow {
    pub value:      usize,
    /// `message + message_id` holds the id.
    pub message_id: usize,
+   /// Whether `func` hands back an `AnyElement`, which the runtime may wrap.
+   /// The row's helper, which `func` falls back to when no render is found,
+   /// builds the row's own 0x260-byte element in place instead.
+   pub any_element: bool,
 }
 
 /// The one caller of every helper formatting `message-content-{id}`. One
@@ -81,15 +85,23 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
       }
    }
    let (id, (rc, value)) = row.ok_or("no message-content helper takes the row")?;
-   let func = match common.one("MessageRow::render") {
-      Ok(func) => func.start,
-      // Build 2383 inlines the row's helper into the render, which only its
-      // dispatch table reaches.
+   let render = common
+      .one("MessageRow::render")
+      // Build 2383 calls the row's helper through a function pointer, so the
+      // render calls no helper directly. It alone loads the visit id template.
+      .or_else(|err| {
+         ix.literal(b"chat-visit-")
+            .one("MessageRow::render")
+            .map_err(|_| err)
+      });
+   let (func, any_element) = match render {
+      Ok(func) => (func.start, true),
+      // Then only a table of renderers reaches the row's helper.
       Err(err) => {
-         inlined
+         let helper = inlined
             .filter(|helper| helper.callers().is_empty() && takes_row(ix, helper, rc))
-            .ok_or(err)?
-            .start
+            .ok_or(err)?;
+         (helper.start, false)
       },
    };
    Ok(MessageRow {
@@ -98,20 +110,20 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
       rc,
       value,
       message_id: message.ok_or("no message-content helper takes the message")?,
+      any_element,
    })
 }
 
-/// Whether `render` reads `row.rc` straight off its second argument, the
-/// row after the hidden return pointer, as `MessageRow::render` does.
+/// Whether `render` reads `row.rc` straight off the row, its first argument
+/// besides the hidden return pointer, as `MessageRow::render` does.
 fn takes_row(ix: &Index<'_>, render: &Func<'_>, rc: usize) -> bool {
    const HEAD: usize = 64;
-   let (Some(row), Ok(rc)) = (ix.isa.arg(1), isize::try_from(rc)) else {
+   let (Some(row), Ok(rc)) = (ix.isa.slot_arg(0), isize::try_from(rc)) else {
       return false;
    };
-   !matches!(ix.isa, crate::index::Isa::Aarch64)
-      && render.steps().iter().take(HEAD).any(|step| {
-         matches!(step.op, Op::Load { base, offset, size: 8, .. } if base == row && offset == rc)
-      })
+   render.flat_steps().iter().take(HEAD).any(|step| {
+      matches!(step.op, Op::Load { base, offset, size: 8, .. } if base == row && offset == rc)
+   })
 }
 
 /// The stack pointer and the frame pointers the prologue sets from it, like
@@ -244,27 +256,26 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
          .filter(|func| func.callers().is_empty())
          .one("message body builder")?
    };
-   let steps = func.steps();
-   let head = &steps[..steps.len().min(HEAD)];
-
-   let message_id = head
-      .iter()
-      .find_map(|step| {
-         match step.op {
-            Op::Load {
-               base,
-               offset,
-               size: 8,
-               ..
-            } if base == message && (0x100..0x800).contains(&offset) => {
-               usize::try_from(offset).ok()
-            },
-            _ => None,
-         }
-      })
-      .ok_or("message body id load not found")?;
-
    let flat = func.flat_steps();
+   let head = &flat[..flat.len().min(HEAD)];
+
+   let mut message_id = None;
+   flow::follow(ix.isa, head, message, |step, holds| {
+      if let Op::Load {
+         base,
+         offset,
+         size: 8,
+         ..
+      } = step.op
+         && message_id.is_none()
+         && holds(base)
+         && (0x100..0x800).contains(&offset)
+      {
+         message_id = usize::try_from(offset).ok();
+      }
+   });
+   let message_id = message_id.ok_or("message body id load not found")?;
+
    let mut row_colors = None;
    flow::follow(
       ix.isa,
@@ -433,22 +444,31 @@ fn serializer(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
    Some((func.start, moved.checked_add(field)?))
 }
 
-/// `__rust_dealloc`, the call `String` drops end in, `mov w2, #1; b dealloc`.
+/// `__rust_dealloc`, the call `String` drops end in, `mov w2, #1; b dealloc`,
+/// some through a `b dealloc` thunk.
 fn dealloc(ix: &Index<'_>) -> Found<usize> {
    let insn = |at: usize| ix.image.read_u32(at).map(|word| arm64::decode(word, at));
-   let mut ranked = Vec::<(usize, usize)>::new();
-   for (site, target) in ix.all_calls() {
-      let frees = matches!(insn(site), Some(Insn::B { .. }))
-         && matches!(
-            site.checked_sub(4).and_then(insn),
-            Some(Insn::MovZ { rd: 2, imm: 1, .. })
-         );
-      match ranked.last_mut() {
-         _ if !frees => {},
-         Some((last, count)) if *last == target => *count += 1,
-         _ => ranked.push((target, 1)),
-      }
-   }
+   let mut targets = ix
+      .all_calls()
+      .filter(|&(site, _)| {
+         matches!(insn(site), Some(Insn::B { .. }))
+            && matches!(
+               site.checked_sub(4).and_then(insn),
+               Some(Insn::MovZ { rd: 2, imm: 1, .. })
+            )
+      })
+      .map(|(_, target)| {
+         match insn(target) {
+            Some(Insn::B { target: tail }) => tail,
+            _ => target,
+         }
+      })
+      .collect::<Vec<_>>();
+   targets.sort_unstable();
+   let mut ranked = targets
+      .chunk_by(|left, right| left == right)
+      .map(|run| (run[0], run.len()))
+      .collect::<Vec<_>>();
    ranked.sort_unstable_by_key(|&(_, count)| Reverse(count));
    // 613 against 60 for the runner-up on 2233.
    match ranked[..] {

@@ -8,7 +8,6 @@ use crate::{
    index::{
       Func,
       Index,
-      Isa,
       Native,
       Op,
       Reg,
@@ -20,6 +19,7 @@ use crate::{
       },
    },
    one,
+   only,
 };
 
 /// Page 24's sidebar name `Phoenix` and its id, both relabeled in place.
@@ -60,9 +60,7 @@ pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
          }
       }
    }
-   found.sort_unstable();
-   found.dedup();
-   let (name, id, suffix, func) = one("settings label loader", &found)?;
+   let (name, id, suffix, func) = only(found, "settings label loader")?;
    Ok(SettingsLabel {
       name,
       id,
@@ -180,15 +178,10 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
    let func = ix.literal(b"account-loading").one("account-loading load")?;
    // The hidden return pointer takes the first argument register on x86-64
    // and x8 on arm64, so `self` arrives second or first.
-   let this = match ix.isa {
-      #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => ix.isa.arg(1),
-      Isa::Aarch64 | Isa::Thumb2 => ix.isa.arg(0),
-   }
-   .ok_or("no self register")?;
+   let this = ix.isa.slot_arg(0).ok_or("no self register")?;
    let mut copies = vec![this];
    let page_offset = func
-      .steps()
+      .flat_steps()
       .iter()
       .take(HEAD)
       .find_map(|step| {
@@ -264,15 +257,20 @@ pub struct SidebarGroup {
 
 pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<SidebarGroup> {
    let sidebar = ix.func(rows.sidebar)?;
-   let steps = sidebar.steps();
-   let (at, last, _) = category_descriptor(&steps, ix, b"USER_SETTINGS_UTILITY_SECTION")?;
-   let (_, first, _) = category_descriptor(&steps, ix, b"USER_SETTINGS_USER_SECTION")?;
+   // arm64 pushes the separator through an outlined stub that sets up the
+   // push's arguments.
+   let steps = sidebar.flat_steps();
+   let (at, last) = category_descriptor(&steps, ix, b"USER_SETTINGS_UTILITY_SECTION")?;
+   let (_, first) = category_descriptor(&steps, ix, b"USER_SETTINGS_USER_SECTION")?;
    if last.checked_sub(first).is_none_or(|span| span > 4096) {
       return Err("sidebar category table bounds not found".into());
    }
-   let (after, kind) = (first..last).step_by(8).find_map(|addr| {
-      category_kind(ix, addr, b"USER_SETTINGS_EXPERIENCE_SECTION").map(|kind| (addr, kind))
-   }).ok_or("sidebar Experience category not found")?;
+   let (after, kind) = (first..last)
+      .step_by(8)
+      .find_map(|addr| {
+         category_kind(ix, addr, b"USER_SETTINGS_EXPERIENCE_SECTION").map(|kind| (addr, kind))
+      })
+      .ok_or("sidebar Experience category not found")?;
    let heading = steps[at + 1..]
       .iter()
       .take(8)
@@ -296,16 +294,7 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
             size: 4,
          } => {
             if let Val::Stack(base) = regs[usize::from(base)] {
-               let value = match value {
-                  Value::Imm(value) => Some(value),
-                  Value::Reg(reg) => {
-                     match regs[usize::from(reg)] {
-                        Val::Imm(value) => Some(value),
-                        _ => None,
-                     }
-                  },
-               };
-               stores.insert(base + offset, value);
+               stores.insert(base + offset, flow::imm_of(value, regs));
             }
          },
          Op::Call(target) if sidebar.through_outlined(target) == Some(rows.push) => {
@@ -331,11 +320,22 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
    })
 }
 
-fn category_descriptor(steps: &[Step], ix: &Index<'_>, key: &[u8]) -> Found<(usize, usize, usize)> {
-   steps.iter().enumerate().find_map(|(at, step)| {
-      let Op::Addr { target, .. } = step.op else { return None };
-      category_kind(ix, target, key).map(|kind| (at, target, kind))
-   }).ok_or_else(|| format!("sidebar category {} not found", String::from_utf8_lossy(key)))
+fn category_descriptor(steps: &[Step], ix: &Index<'_>, key: &[u8]) -> Found<(usize, usize)> {
+   steps
+      .iter()
+      .enumerate()
+      .find_map(|(at, step)| {
+         let Op::Addr { target, .. } = step.op else {
+            return None;
+         };
+         category_kind(ix, target, key).map(|_| (at, target))
+      })
+      .ok_or_else(|| {
+         format!(
+            "sidebar category {} not found",
+            String::from_utf8_lossy(key)
+         )
+      })
 }
 
 fn category_kind(ix: &Index<'_>, addr: usize, key: &[u8]) -> Option<usize> {
@@ -517,7 +517,7 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
       .into_iter()
       .flat_map(|slot| ix.loads_of(slot..slot + 1))
       .map(|(site, _)| site);
-   let mut headers = ix
+   let headers = ix
       .call_sites(name.start)
       .into_iter()
       .chain(through)
@@ -531,9 +531,7 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
       })
       .map(|func| func.start)
       .collect::<Vec<_>>();
-   headers.sort_unstable();
-   headers.dedup();
-   let header = ix.func(one("settings header", &headers)?)?;
+   let header = ix.func(only(headers, "settings header")?)?;
    let call = header
       .steps()
       .iter()
@@ -567,6 +565,17 @@ fn mana_icon(ix: &Index<'_>, name: &str) -> Found<u16> {
          .is_some_and(|at| image.read(at, 1).is_some())
    };
    let text = |at: Option<usize>, len: Option<usize>| image.read(at?, len?);
+   let run = |slot: usize, step: usize, holds: &dyn Fn(usize) -> bool| {
+      let mut start = slot;
+      while start.checked_sub(step).is_some_and(holds) {
+         start -= step;
+      }
+      let mut end = slot;
+      while holds(end) {
+         end += step;
+      }
+      (start, end)
+   };
    // Record tables are `(ptr, len)` pairs the index already holds; only
    // Windows' split tables need the whole-image scans.
    let records = ix
@@ -579,14 +588,7 @@ fn mana_icon(ix: &Index<'_>, name: &str) -> Found<u16> {
       .flat_map(|at| image.pointers_to(at));
    for slot in records.chain(anywhere) {
       // Windows: a run of pointers right after a run of as many lengths.
-      let mut start = slot;
-      while start.checked_sub(width).is_some_and(points) {
-         start -= width;
-      }
-      let mut end = slot;
-      while points(end) {
-         end += width;
-      }
+      let (start, end) = run(slot, width, &points);
       let count = (end - start) / width;
       if let Some(lengths) = start.checked_sub(count * width) {
          let name_of = |index: usize| {
@@ -610,14 +612,7 @@ fn mana_icon(ix: &Index<'_>, name: &str) -> Found<u16> {
          if !record(slot + stride) || !slot.checked_sub(stride).is_some_and(record) {
             continue;
          }
-         let mut start = slot;
-         while start.checked_sub(stride).is_some_and(record) {
-            start -= stride;
-         }
-         let mut end = slot;
-         while record(end) {
-            end += stride;
-         }
+         let (start, end) = run(slot, stride, &record);
          let name_of = |index: usize| {
             let at = start + index * stride;
             text(image.read_usize(at), image.read_usize(at + width))
@@ -755,7 +750,11 @@ fn delete_ids(ix: &Index<'_>, func: &Func<'_>) -> DeleteIds {
          _ => false,
       };
    });
-   if uses { DeleteIds::Args } else { DeleteIds::Array }
+   if uses {
+      DeleteIds::Args
+   } else {
+      DeleteIds::Array
+   }
 }
 
 /// `Store::delete_message` and its sibling, from the `MESSAGE_DELETE` handler.

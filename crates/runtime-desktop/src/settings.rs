@@ -25,7 +25,10 @@
 
 use std::{
    cell::Cell,
-   ffi::c_void,
+   ffi::{
+      CStr,
+      c_void,
+   },
    ptr,
    sync::{
       OnceLock,
@@ -49,6 +52,7 @@ use crate::gpui::{
    self,
    RawAnyElement,
    RcFnVtbl,
+   Scratch,
    SharedString,
    Tab,
 };
@@ -60,6 +64,10 @@ const PHOENIX_PAGE: u8 = 24;
 /// The largest sidebar entry and click closure Sunbird's row is built in.
 const MAX_ENTRY: usize = 0x200;
 const MAX_CLOSURE: usize = 0x40;
+
+/// The Sunbird category's key and label in the sidebar.
+const SECTION_KEY: &CStr = c"SUNBIRD_SETTINGS_SECTION";
+const SECTION_TEXT: &CStr = c"Sunbird Settings";
 
 /// `host::section` and the sidebar render share this shape.
 type RenderFn = unsafe extern "C" fn(
@@ -364,47 +372,35 @@ fn sidebar_group(
    size: usize,
    align: usize,
 ) -> Option<Group> {
-   found(crate::located::get(
+   let group = found(crate::located::get(
       "locate::settings_sidebar_group",
       || locate::settings_sidebar_group(ix, rows),
-   ))
-   .and_then(|group| {
-      found(ix.hookable(group.heading))?;
-      // SAFETY: preparation precedes Discord's threads; the detour matches the
-      // category constructor's return-slot ABI.
-      let heading = unsafe {
-         crate::hook_sret::<HeadingFn>(
-            image,
-            group.heading,
-            heading_detour as *const () as usize,
-            "desktop settings: category hook failed",
-         )
-      }?;
-      let _ = ORIG_HEADING.set(heading);
-      let callbacks = [
-         general_clicked as *const c_void,
-         plugins_clicked as *const c_void,
-         catalog_clicked as *const c_void,
-         updater_clicked as *const c_void,
-      ];
-      Some(Group {
-         heading,
-         after: group.after,
-         kind:      group.kind,
-         separator: group.separator,
-         icons:     group.icons,
-         clicks:    callbacks.map(|callback| {
-            RcFnVtbl {
-               drop_in_place: ptr::null(),
-               size,
-               align,
-               call_once: callback,
-               call_mut: callback,
-               call: callback,
-               extra: ptr::null(),
-            }
-         }),
-      })
+   ))?;
+   found(ix.hookable(group.heading))?;
+   // SAFETY: preparation precedes Discord's threads; the detour matches the
+   // category constructor's return-slot ABI.
+   let heading = unsafe {
+      crate::hook_sret::<HeadingFn>(
+         image,
+         group.heading,
+         heading_detour as *const () as usize,
+         "desktop settings: category hook failed",
+      )
+   }?;
+   let _ = ORIG_HEADING.set(heading);
+   let callbacks = [
+      page_clicked::<0> as *const c_void,
+      page_clicked::<1> as *const c_void,
+      page_clicked::<2> as *const c_void,
+      page_clicked::<3> as *const c_void,
+   ];
+   Some(Group {
+      heading,
+      after: group.after,
+      kind: group.kind,
+      separator: group.separator,
+      icons: group.icons,
+      clicks: callbacks.map(|callback| RcFnVtbl::sized(callback, size, align)),
    })
 }
 
@@ -447,7 +443,7 @@ fn install_entry(
    let (Some(_), Some(_), Some(row)) = (
       found(ix.hookable(rows.push)),
       found(ix.hookable(changed)),
-      found(crate::modal::sret_wrap(rows.row).map_err(str::to_owned)),
+      found(crate::sret_wrap(rows.row).map_err(str::to_owned)),
    ) else {
       return false;
    };
@@ -459,15 +455,7 @@ fn install_entry(
       click_vtable: rows.click_vtable,
       click_offset: rows.click_offset,
       icon: rows.gear,
-      click: RcFnVtbl {
-         drop_in_place: ptr::null(),
-         size,
-         align,
-         call_once: entry_clicked as *const c_void,
-         call_mut: entry_clicked as *const c_void,
-         call: entry_clicked as *const c_void,
-         extra: ptr::null(),
-      },
+      click: RcFnVtbl::sized(entry_clicked as *const c_void, size, align),
       group,
    });
    // SAFETY: runs from `prepare` before Discord's threads; the detour has the
@@ -520,8 +508,7 @@ fn hook_title(
    })) else {
       return false;
    };
-   let Some(translate) = found(crate::modal::sret_wrap(title.translate).map_err(str::to_owned))
-   else {
+   let Some(translate) = found(crate::sret_wrap(title.translate).map_err(str::to_owned)) else {
       return false;
    };
    // SAFETY: the translate the locator decoded, called with its return slot
@@ -529,12 +516,15 @@ fn hook_title(
    let translate = unsafe { std::mem::transmute::<usize, TranslateFn>(translate) };
    let name = if let Isa::X86_64 { .. } = Isa::HOST {
       // SAFETY: runs from `prepare` before Discord's threads; the detour has
-      // the page-name function's ABI.
-      unsafe { image.hook_call(title.call, &[], title_call_detour as *const () as usize) }
-         .map_err(|err| log::warn!("desktop settings: title call hook failed: {err}"))
-         .ok()
-         // SAFETY: the call's target is the page-name function.
-         .map(|name| unsafe { std::mem::transmute::<usize, NameFn>(name) })
+      // the page-name function's ABI, and the call's target is that function.
+      unsafe {
+         crate::hook_call::<NameFn>(
+            image,
+            title.call,
+            title_call_detour as *const () as usize,
+            "desktop settings: title call hook failed",
+         )
+      }
    } else {
       hook_header(image, ix, &title)
    };
@@ -575,7 +565,8 @@ fn hook_header(
 
 /// Sunbird's name, as Discord's own page names are built.
 fn sunbird_title(sret: *mut c_void, title: &Title) -> *mut c_void {
-   // No translation has these keys, so the title falls back to its English name.
+   // No translation has these keys, so the title falls back to its English
+   // name.
    const HASH: u64 = 0x5355_4E42_4952_4400;
    let tab = gpui::selected_tab();
    let key = tab.id();
@@ -784,7 +775,9 @@ unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) ->
 }
 
 unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *mut u8 {
-   let Some(orig) = ORIG_HEADING.get() else { return out };
+   let Some(orig) = ORIG_HEADING.get() else {
+      return out;
+   };
    // SAFETY: forwards the host's live descriptor and return slot unchanged.
    let result = unsafe { orig(out, heading) };
    if let Some(group) = ROWS.get().and_then(|rows| rows.group.as_ref()) {
@@ -800,21 +793,24 @@ unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *m
 /// Inserts Sunbird after Experience. Without category support,
 /// the single-row fallback remains before Log Out.
 unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
-   let Some(orig) = ORIG_PUSH.get().copied() else { return };
+   let Some(orig) = ORIG_PUSH.get().copied() else {
+      return;
+   };
    if let Some(rows) = ROWS.get() {
       let insert = if rows.group.is_some() {
-         NEXT_CATEGORY.with(|pending| {
-            if pending.get() == entry {
-               pending.set(ptr::null_mut());
-               true
-            } else {
-               false
-            }
-         })
+         let next = NEXT_CATEGORY.get() == entry;
+         if next {
+            NEXT_CATEGORY.set(ptr::null_mut());
+         }
+         next
       } else {
          // SAFETY: every entry is the push's size, which holds the click slot.
-         (unsafe { entry.add(rows.click_offset).cast::<usize>().read_unaligned() })
-            == rows.click_vtable
+         (unsafe {
+            entry
+               .add(rows.click_offset)
+               .cast::<usize>()
+               .read_unaligned()
+         }) == rows.click_vtable
       };
       if insert {
          let _ = std::panic::catch_unwind(|| push_sunbird(orig, list, rows));
@@ -828,51 +824,38 @@ unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
 /// styling.
 fn push_sunbird(push: PushFn, list: *mut c_void, rows: &Rows) {
    if let Some(group) = &rows.group {
-      let mut entry = [0u64; MAX_ENTRY / 8];
+      let mut entry = Scratch::<MAX_ENTRY>::zeroed();
       let heading = Heading {
          kind:     group.kind,
-         key:      c"SUNBIRD_SETTINGS_SECTION".as_ptr().cast(),
-         key_len:  "SUNBIRD_SETTINGS_SECTION".len(),
-         text:     c"Sunbird Settings".as_ptr().cast(),
-         text_len: "Sunbird Settings".len(),
+         key:      SECTION_KEY.as_ptr().cast(),
+         key_len:  SECTION_KEY.count_bytes(),
+         text:     SECTION_TEXT.as_ptr().cast(),
+         text_len: SECTION_TEXT.count_bytes(),
          hash:     0x5355_4E42_4752_4F55,
       };
-      // SAFETY: the native constructor fills an entry-sized slot from static label
-      // data.
+      // SAFETY: the native constructor fills an entry-sized slot from static
+      // label data.
       unsafe {
-         (group.heading)(entry.as_mut_ptr().cast(), &raw const heading);
-         push(list, entry.as_mut_ptr().cast());
+         (group.heading)(entry.as_mut_ptr(), &raw const heading);
+         push(list, entry.as_mut_ptr());
       }
-      for (index, tab) in Tab::ALL.into_iter().enumerate() {
-         push_page(
-            push,
-            list,
-            rows,
-            tab,
-            group.icons[index],
-            &group.clicks[index],
-         );
+      for ((tab, icon), click) in Tab::ALL.into_iter().zip(group.icons).zip(&group.clicks) {
+         push_page(push, list, rows, tab, icon, click);
       }
-      push_separator(push, list, group);
+      // The decoded separator variant has only its tag.
+      let mut separator = Scratch::<MAX_ENTRY>::zeroed();
+      separator.put(0, group.separator);
+      // SAFETY: push moves the entry.
+      unsafe { push(list, separator.as_mut_ptr()) };
    } else {
       push_page(push, list, rows, Tab::General, rows.icon, &rows.click);
    }
 }
 
-fn push_separator(push: PushFn, list: *mut c_void, group: &Group) {
-   let mut entry = [0u64; MAX_ENTRY / 8];
-   // SAFETY: the decoded separator variant has only its tag, and push moves the
-   // entry.
-   unsafe {
-      entry.as_mut_ptr().cast::<u32>().write(group.separator);
-      push(list, entry.as_mut_ptr().cast());
-   }
-}
-
 fn push_page(push: PushFn, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, click: &RcFnVtbl) {
    let id = tab.id();
-   let mut entry = [0u64; MAX_ENTRY / 8];
-   let closure = [0u64; MAX_CLOSURE / 8];
+   let mut entry = Scratch::<MAX_ENTRY>::zeroed();
+   let closure = Scratch::<MAX_CLOSURE>::zeroed();
    let label = SharedString::from_static(tab.title());
    let open = OPEN.load(Ordering::Acquire) && (rows.group.is_none() || gpui::selected_tab() == tab);
    // SAFETY: the constructor fills the entry (at most `MAX_ENTRY` bytes) and
@@ -880,48 +863,31 @@ fn push_page(push: PushFn, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, 
    // Log Out's layout. Sunbird's vtable keeps that layout and drops nothing,
    // so Discord frees the box as usual, and the push moves the entry in.
    unsafe {
-      let entry = entry.as_mut_ptr().cast::<u8>();
       (rows.row)(
-         entry,
+         entry.as_mut_ptr(),
          id.as_ptr(),
          id.len(),
          &raw const label,
          icon,
          open,
          false,
-         closure.as_ptr().cast(),
+         closure.as_ptr(),
       );
-      entry
-         .add(rows.click_offset)
-         .cast::<*const RcFnVtbl>()
-         .write_unaligned(click);
-      push(list, entry);
+      entry.put(rows.click_offset, ptr::from_ref(click));
+      push(list, entry.as_mut_ptr());
    }
 }
 
-fn open_page(tab: Tab) {
-   gpui::select_tab(tab);
+unsafe extern "C" fn page_clicked<const PAGE: usize>(
+   _self: *const u64,
+   _event: *const c_void,
+   _window: *mut c_void,
+   _app: *mut c_void,
+) {
+   gpui::select_tab(Tab::ALL[PAGE]);
    OPEN.store(true, Ordering::Release);
    crate::modal::force_redraw();
 }
-
-macro_rules! page_click {
-   ($name:ident, $tab:ident) => {
-      unsafe extern "C" fn $name(
-         _self: *const u64,
-         _event: *const c_void,
-         _window: *mut c_void,
-         _app: *mut c_void,
-      ) {
-         open_page(Tab::$tab);
-      }
-   };
-}
-
-page_click!(general_clicked, General);
-page_click!(plugins_clicked, Plugins);
-page_click!(catalog_clicked, Catalog);
-page_click!(updater_clicked, Updater);
 
 /// The Sunbird row's click, in the shape of [`gpui`]'s button callbacks.
 unsafe extern "C" fn entry_clicked(

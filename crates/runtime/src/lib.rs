@@ -58,12 +58,12 @@ pub mod update;
 pub mod wasm;
 
 pub use platform::{
+   BannerPicture,
    ButtonSpec,
    ChoiceSpec,
    Decoration,
    Face,
    Gesture,
-   TapModifiers,
    Glyph,
    Here,
    Holding,
@@ -78,7 +78,10 @@ pub use platform::{
    PageKind,
    PageNode,
    PageSpec,
+   PanelButtonSpec,
+   PanelSpec,
    Picker,
+   ProgressSpec,
    Piece,
    Space,
    TextStyle,
@@ -86,6 +89,7 @@ pub use platform::{
    Platform,
    Rendered,
    ShortcutSpec,
+   TapModifiers,
    Tweak,
    UiRefusal,
    WasmAction,
@@ -173,6 +177,23 @@ static STAFF: AtomicBool = AtomicBool::new(false);
 #[must_use]
 pub fn state() -> Option<&'static State> {
    STATE.get()
+}
+
+/// Whether the notice `name` has not been shown for `value` yet.
+///
+/// Records that it now is, so a notice shows once per value (once per
+/// supported Discord build, say). False when nothing can be recorded, so a
+/// notice never repeats on every start.
+#[must_use]
+pub fn first_time(name: &str, value: &str) -> bool {
+   let Some(state) = state() else {
+      return false;
+   };
+   let path = state.home.join(format!("{name}.shown"));
+   if std::fs::read_to_string(&path).is_ok_and(|shown| shown == value) {
+      return false;
+   }
+   atomic_file::replace(&path, value.as_bytes()).is_ok()
 }
 
 /// The platform [`start`] runs on.
@@ -547,7 +568,8 @@ pub fn wasm_sticker_pick(sticker: u64, channel: Option<u64>) -> bool {
 }
 
 /// What the wasm plugins asking about double taps start on `message`, the
-/// message's JSON. `None` modifiers means a touch gesture. Blocks on each plugin in turn.
+/// message's JSON. `None` modifiers means a touch gesture. Blocks on each
+/// plugin in turn.
 #[must_use]
 pub fn wasm_double_tap(message: &str, modifiers: Option<TapModifiers>) -> Option<Gesture> {
    wasm::actions::double_tapped(message, modifiers)

@@ -114,16 +114,6 @@ impl Abi {
       self.regs
    }
 
-   /// Argument `n`'s number in [`Val::Arg`], with `floats` float parameters
-   /// before it: its position on Win64, its integer index on System V.
-   pub const fn arg(self, n: usize, floats: usize) -> Option<usize> {
-      if self.positional {
-         Some(n)
-      } else {
-         n.checked_sub(floats)
-      }
-   }
-
    /// Where [`Val::Arg`] `n` arrives on the stack, from the entry stack
    /// pointer, if past the registers.
    pub fn stack(self, n: usize) -> Option<i64> {
@@ -251,6 +241,15 @@ pub fn callee(ix: &Index<'_>, insn: &Instruction) -> Option<usize> {
    ix.image.is_code(target).then_some(target)
 }
 
+pub fn decode(ix: &Index<'_>, func: Func<'_>) -> Option<Vec<Instruction>> {
+   let bytes = ix.image.read(func.start, func.size())?;
+   Some(
+      Decoder::with_ip(64, bytes, func.start as u64, DecoderOptions::NONE)
+         .into_iter()
+         .collect(),
+   )
+}
+
 pub fn is_call(insn: &Instruction) -> bool {
    matches!(
       insn.flow_control(),
@@ -260,10 +259,7 @@ pub fn is_call(insn: &Instruction) -> bool {
 
 impl Body {
    pub fn new(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<Self> {
-      let bytes = ix.image.read(func.start, func.size())?;
-      let code = Decoder::with_ip(64, bytes, func.start as u64, DecoderOptions::NONE)
-         .into_iter()
-         .collect::<Vec<_>>();
+      let code = decode(ix, func)?;
       let (depth, rbp) = depths(&code);
       Some(Self {
          code,

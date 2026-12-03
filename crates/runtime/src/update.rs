@@ -39,6 +39,8 @@ use crate::{
 pub const VERSION: &str = env!("PHOENIX_VERSION");
 pub const SITE: &str = "https://sunbird.tools/";
 pub const ASSETS: &str = "https://assets.sunbird.tools/";
+/// The worker serves `web/discord.json` from main between site releases.
+pub const DISCORD_BUILDS: &str = "https://update.sunbird.tools/discord.json";
 
 /// Where `bundle-plugins.ts` reads the version from the loader the site ships.
 #[used]
@@ -60,17 +62,15 @@ struct Site {
 #[derive(Clone)]
 pub struct Update {
    /// The site's version, when it is newer than [`VERSION`].
-   pub loader:        Option<String>,
+   pub loader:      Option<String>,
    /// Expected CRC-32 for each loader binary listed in `version.json`.
-   pub loader_crcs:   BTreeMap<String, u32>,
-   /// Expected CRC-32 for each desktop launcher listed in `version.json`.
-   pub launcher_crcs: BTreeMap<String, u32>,
+   pub loader_crcs: BTreeMap<String, u32>,
    /// Installed plugins whose code differs from the site's.
-   pub plugins:       Vec<String>,
+   pub plugins:     Vec<String>,
    /// Expected CRC-32 for each plugin in [`Self::plugins`].
-   pub plugin_crcs:   BTreeMap<String, u32>,
+   pub plugin_crcs: BTreeMap<String, u32>,
    /// The plugins in [`Self::plugins`] the site ships as components.
-   pub wasm:          BTreeSet<String>,
+   pub wasm:        BTreeSet<String>,
 }
 
 /// A plugin the site offers, as `plugins/index.json` lists it.
@@ -313,14 +313,10 @@ fn query() -> Result<Option<Update>, String> {
       plugin_crcs.insert(plugin.name.clone(), crc);
       plugins.push(plugin.name);
    }
-   LAUNCHERS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone_from(&site.launcher_crcs);
+   *LAUNCHERS.lock().unwrap_or_else(PoisonError::into_inner) = site.launcher_crcs;
    let update = (loader.is_some() || !plugins.is_empty()).then_some(Update {
       loader,
       loader_crcs: site.loader_crcs,
-      launcher_crcs: site.launcher_crcs,
       plugins,
       plugin_crcs,
       wasm,
@@ -352,16 +348,24 @@ pub fn launcher_crcs() -> BTreeMap<String, u32> {
 /// has CRC-32 `expected_crc`, for files `version.json` lists without a
 /// version marker (the desktop launchers).
 pub fn download_verified(asset: &str, magic: &[u8], expected_crc: u32) -> Result<Vec<u8>, String> {
-   let bytes = crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
-      .map_err(|err| format!("download {asset}: {err}"))?;
+   let bytes = fetch_asset(asset)?;
    verify_asset(asset, magic, expected_crc, &bytes)?;
    Ok(bytes)
+}
+
+fn fetch_asset(asset: &str) -> Result<Vec<u8>, String> {
+   crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
+      .map_err(|err| format!("download {asset}: {err}"))
 }
 
 fn verify_asset(asset: &str, magic: &[u8], expected: u32, bytes: &[u8]) -> Result<(), String> {
    if !bytes.starts_with(magic) {
       return Err(format!("the downloaded {asset} is not what the site lists"));
    }
+   check_crc(asset, expected, bytes)
+}
+
+fn check_crc(asset: &str, expected: u32, bytes: &[u8]) -> Result<(), String> {
    let actual = crc32fast::hash(bytes);
    if actual != expected {
       return Err(format!(
@@ -379,8 +383,7 @@ pub fn download_loader(
    version: &str,
    update: &Update,
 ) -> Result<Vec<u8>, String> {
-   let bytes = crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
-      .map_err(|err| format!("download {asset}: {err}"))?;
+   let bytes = fetch_asset(asset)?;
    if !bytes.starts_with(magic) {
       return Err(format!("the downloaded {asset} is not a loader binary"));
    }
@@ -393,18 +396,32 @@ pub fn check() {
    thread::spawn(check_and_notify);
 }
 
+/// [`query`], logging when it finds nothing.
+fn query_logged() -> Result<Option<Update>, String> {
+   let answer = query();
+   match &answer {
+      Ok(Some(_)) => {},
+      Ok(None) => log::info!("up to date ({VERSION})"),
+      Err(err) => log::info!("update check: {err}"),
+   }
+   answer
+}
+
+fn announce(update: &Update) {
+   log::info!(
+      "update available: loader {:?}, plugins {:?}",
+      update.loader,
+      update.plugins
+   );
+   if let Some(platform) = crate::platform() {
+      platform.notify(Notice::UpdateAvailable(update));
+   }
+}
+
 /// [`check`] on this thread, for callers with more to do once it answers.
 pub fn check_and_notify() {
-   let update = match query() {
-      Ok(Some(update)) => update,
-      Ok(None) => {
-         log::info!("up to date ({VERSION})");
-         return;
-      },
-      Err(err) => {
-         log::info!("update check: {err}");
-         return;
-      },
+   let Ok(Some(update)) = query_logged() else {
+      return;
    };
    let restored = restore_permissions(&update);
    if !restored.is_empty() {
@@ -414,16 +431,8 @@ pub fn check_and_notify() {
          platform.notify(Notice::PluginsUpdated(&restored));
       }
    }
-   let Some(update) = found() else {
-      return;
-   };
-   log::info!(
-      "update available: loader {:?}, plugins {:?}",
-      update.loader,
-      update.plugins
-   );
-   if let Some(platform) = crate::platform() {
-      platform.notify(Notice::UpdateAvailable(&update));
+   if let Some(update) = found() {
+      announce(&update);
    }
 }
 
@@ -436,25 +445,16 @@ pub fn check_now() {
       return;
    };
    thread::spawn(move || {
-      match query() {
+      match query_logged() {
          Ok(Some(update)) => {
-            log::info!(
-               "update available: loader {:?}, plugins {:?}",
-               update.loader,
-               update.plugins
-            );
             drop(slot);
-            if let Some(platform) = crate::platform() {
-               platform.notify(Notice::UpdateAvailable(&update));
-            }
+            announce(&update);
          },
          Ok(None) => {
-            log::info!("up to date ({VERSION})");
             slot.finish(Some(format!("Sunbird {VERSION} is up to date.")));
             crate::toast("Sunbird is up to date");
          },
          Err(err) => {
-            log::info!("update check: {err}");
             let msg = format!("Update check failed: {err}");
             slot.finish(Some(msg.clone()));
             crate::toast(&msg);
@@ -533,19 +533,20 @@ pub fn apply() {
       // A failed plugin used to go unreported whenever the loader update below
       // still had to run, since only `update.loader.is_none()` printed it.
       // The slot is released either way, and the failure keeps its line.
-      if failed.is_empty() && declined.is_empty() {
-         drop(slot);
-      } else if failed.is_empty() {
-         slot.finish(Some(format!(
-            "Kept the current {}, Update asks again",
-            declined.join(", ")
-         )));
-      } else {
+      let mut lines = Vec::new();
+      if !failed.is_empty() {
          let msg = format!("Plugin update failed: {}", failed.join("; "));
          log::error!("{msg}");
-         slot.finish(Some(msg.clone()));
          crate::toast(&msg);
+         lines.push(msg);
       }
+      if !declined.is_empty() {
+         lines.push(format!(
+            "Kept the current {}, Update asks again",
+            declined.join(", ")
+         ));
+      }
+      slot.finish((!lines.is_empty()).then(|| lines.join(". ")));
       if !updated_plugins.is_empty()
          && let Some(platform) = crate::platform()
       {
@@ -639,9 +640,10 @@ fn install_update(
       return Ok(Outcome::Declined(adds));
    }
    match fetched {
-      Fetched::Js(source) => crate::save_source(name, source).map_err(|err| err.to_string())?,
-      Fetched::Wasm(bytes) => save_component(name, bytes)?,
+      Fetched::Js(source) => crate::save_source(name, source),
+      Fetched::Wasm(bytes) => crate::save_wasm(name, bytes),
    }
+   .map_err(|err| err.to_string())?;
    Ok(Outcome::Installed)
 }
 
@@ -656,10 +658,6 @@ fn vet(name: &str, fetched: &Fetched) -> Result<Vec<Permission>, String> {
       Fetched::Wasm(bytes) => crate::component_reach(name, bytes).map_err(|err| err.to_string())?,
    };
    Ok(same_reach(name, &newer))
-}
-
-fn save_component(name: &str, bytes: Vec<u8>) -> Result<(), String> {
-   crate::save_wasm(name, bytes).map_err(|err| err.to_string())
 }
 
 /// What an update declares past the running copy and the bundled one, since
@@ -706,26 +704,15 @@ pub fn verify_loader(
       .get(asset)
       .copied()
       .ok_or_else(|| format!("missing CRC-32 for {asset} in version.json"))?;
-   let actual = crc32fast::hash(bytes);
-   if actual != expected {
-      return Err(format!(
-         "CRC mismatch for {asset} (got {actual:#x}, expected {expected:#x})"
-      ));
-   }
-   Ok(())
+   check_crc(asset, expected, bytes)
 }
 
 /// The site's `plugins/<name>.js`, checked against its CRC-32.
 pub fn download_plugin(name: &str, expected_crc: Option<u32>) -> Result<String, String> {
-   let url = format!("{ASSETS}plugins/{name}.js");
-   let bytes = crate::fetch::get(&url).map_err(|err| format!("fetch: {err}"))?;
+   let asset = format!("{name}.js");
+   let bytes = fetch_asset(&asset)?;
    if let Some(expected) = expected_crc {
-      let actual = crc32fast::hash(&bytes);
-      if actual != expected {
-         return Err(format!(
-            "CRC mismatch (got {actual:#x}, expected {expected:#x})"
-         ));
-      }
+      check_crc(&asset, expected, &bytes)?;
    }
    String::from_utf8(bytes).map_err(|err| format!("invalid UTF-8: {err}"))
 }
@@ -797,13 +784,16 @@ pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
 pub fn discard_staged(home: &Path, name: &str) -> Result<(), crate::Error> {
    for extension in ["js", "wasm"] {
       let path = home.join(STAGED).join(format!("{name}.{extension}"));
-      match fs::remove_file(&path) {
-         Ok(()) => {},
-         Err(err) if err.kind() == ErrorKind::NotFound => {},
-         Err(err) => return Err(crate::io_error(&path)(err)),
-      }
+      remove_if_exists(&path).map_err(crate::io_error(&path))?;
    }
    Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<()> {
+   match fs::remove_file(path) {
+      Err(err) if err.kind() != ErrorKind::NotFound => Err(err),
+      _ => Ok(()),
+   }
 }
 
 /// Moves the plugins staged for this loader, or an older one, into `plugins`.
@@ -862,10 +852,7 @@ pub fn adopt_staged(home: &Path, plugins: &Path) {
          // stay on disk.
          if component {
             let js = plugins.join(path.with_extension("js").file_name().unwrap_or_default());
-            match fs::remove_file(js) {
-               Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
-               _ => {},
-            }
+            remove_if_exists(&js)?;
          }
          Ok(())
       });
@@ -890,15 +877,14 @@ mod tests {
 
    fn update(loader_crcs: &[(&str, u32)]) -> Update {
       Update {
-         loader:        None,
-         loader_crcs:   loader_crcs
+         loader:      None,
+         loader_crcs: loader_crcs
             .iter()
             .map(|&(name, crc)| (name.to_owned(), crc))
             .collect(),
-         launcher_crcs: BTreeMap::new(),
-         plugins:       Vec::new(),
-         plugin_crcs:   BTreeMap::new(),
-         wasm:          BTreeSet::new(),
+         plugins:     Vec::new(),
+         plugin_crcs: BTreeMap::new(),
+         wasm:        BTreeSet::new(),
       }
    }
 
