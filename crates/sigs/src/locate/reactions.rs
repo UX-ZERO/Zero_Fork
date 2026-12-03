@@ -16,7 +16,7 @@ use crate::{
 /// How many quick reactions Phoenix ships.
 pub const SHIPPED: u8 = 3;
 /// The steps the iterator's stores and the collect's call span.
-const REACH: usize = 8;
+const REACH: usize = 10;
 
 /// The address of the four code bytes that hold the hover bar's quick
 /// reaction count, an `imm32` on x86-64 and a `movz` on arm64.
@@ -126,9 +126,16 @@ fn take_store(isa: Isa, steps: &[Step], at: usize) -> Option<usize> {
          )
       },
       Op::Imm { reg, value } if value == three => {
-         let stored = steps[at + 1..].iter().position(
-            |step| matches!(step.op, Op::Store { value: Value::Reg(from), .. } if from == reg),
-         )?;
+         let stored = steps[at + 1..].iter().position(|step| {
+            match step.op {
+               Op::Store {
+                  value: Value::Reg(from),
+                  ..
+               } => from == reg,
+               Op::StorePair { values, .. } => values[1] == reg,
+               _ => false,
+            }
+         })?;
          if steps[at + 1..at + 1 + stored]
             .iter()
             .any(|step| step.writes & (1 << reg) != 0)
@@ -139,14 +146,22 @@ fn take_store(isa: Isa, steps: &[Step], at: usize) -> Option<usize> {
       },
       _ => return None,
    };
-   let Op::Store {
-      base,
-      offset: field,
-      size: 8,
-      ..
-   } = steps[store].op
-   else {
-      return None;
+   // PE arm64 pairs the count with the iterator field before it, `stp x8,
+   // x11`.
+   let (base, field) = match steps[store].op {
+      Op::Store {
+         base,
+         offset,
+         size: 8,
+         ..
+      } => (base, offset),
+      Op::StorePair {
+         base,
+         offset,
+         size: 8,
+         ..
+      } => (base, offset + 8),
+      _ => return None,
    };
    let call = store
       + steps[store..]
@@ -180,7 +195,12 @@ fn take_store(isa: Isa, steps: &[Step], at: usize) -> Option<usize> {
    if field <= start {
       return None;
    }
-   let mut laid_out = false;
+   // PE arm64 lays the iterator out between loading the count and storing
+   // it, next to unrelated drop flags.
+   let mut laid_out = steps[at..store].iter().any(|step| {
+      matches!(step.op, Op::Store { base: to, offset, .. } | Op::StorePair { base: to, offset, .. }
+         if to == base && offset == start)
+   });
    for step in steps[..at].iter().rev() {
       let offset = match step.op {
          Op::Store {

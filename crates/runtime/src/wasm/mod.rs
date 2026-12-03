@@ -314,8 +314,12 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
       .wasm_component_model_async(true)
       .concurrency_support(true)
       .epoch_interruption(true)
-      .max_wasm_stack(256 << 10)
-      .memory_reservation(128 << 20);
+      .max_wasm_stack(256 << 10);
+   // At 128 MiB per plugin, armv7's 4 GiB address space failed the mmap
+   // after 12 plugins, so 32-bit keeps wasmtime's 10 MiB default.
+   if cfg!(target_pointer_width = "64") {
+      config.memory_reservation(128 << 20);
+   }
    // iOS forbids writable executable pages, so it runs Pulley bytecode
    // there, without the signal handlers native code traps through.
    let pulley = if cfg!(target_pointer_width = "32") {

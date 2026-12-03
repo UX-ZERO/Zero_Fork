@@ -168,12 +168,22 @@ fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismis
    const ARENA_PANIC: &[u8] = b"attempted to dereference an ArenaRef after its Arena was cleared";
    const AFTER: usize = 5;
    let first = ix.isa.arg(0).ok_or("no argument registers")?;
-   let reads = |pair: &[Step]| {
-      matches!(pair[0].op, Op::Load { reg, base, offset, size: 8 }
+   // PE arm64 keeps a frame record here, restored between the load and `ret`.
+   let reads = |steps: &[Step]| {
+      matches!(steps[0].op, Op::Load { reg, base, offset, size: 8 }
          if reg == ix.isa.ret()
             && base == first
             && usize::try_from(offset) == Ok(div.interactivity))
-         && pair[1].op == Op::Ret
+         && steps[1..]
+            .iter()
+            .find(|step| {
+               !matches!(step.op, Op::LoadPair {
+                  regs: [29, 30],
+                  base: 31,
+                  ..
+               })
+            })
+            .is_some_and(|step| step.op == Op::Ret)
    };
    let accessors = ix
       .text(ARENA_PANIC)
@@ -181,7 +191,7 @@ fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismis
       .flat_map(|hit| ix.loaders(hit..hit + 1))
       .filter(|func| {
          let steps = func.steps();
-         steps.len() <= 24 && steps.windows(2).any(reads)
+         steps.len() <= 24 && (0..steps.len()).any(|at| reads(&steps[at..]))
       })
       .map(|func| func.start)
       .collect::<BTreeSet<_>>();
@@ -268,10 +278,36 @@ fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize)> {
       .callers()
       .filter(|caller| caller.size() <= THUNK)
       .one("main window overlay render")?;
-   let args = arity(&list)
-      .checked_sub(1)
-      .ok_or("overlay list render takes no arguments")?;
+   let args = stack_arity(ix, &list)
+      .map_or_else(|| shifted_args(ix, &thunk), |arity| arity.checked_sub(1))
+      .ok_or("overlay list render's arguments did not decode")?;
    Ok((thunk, args))
+}
+
+/// How many arguments a register-only thunk takes, counting `sret`, when it
+/// slides its last ones up a register to make room for the scope: one past
+/// the highest argument register it fills from the one below, less the slot
+/// x86-64 spends on `sret` where arm64 passes it in `x8`.
+fn shifted_args(ix: &Index<'_>, thunk: &Func<'_>) -> Option<usize> {
+   let index = |reg| (0..8).find(|&n| ix.isa.arg(n) == Some(reg));
+   let mut shifted = thunk
+      .steps()
+      .iter()
+      .take_while(|step| !matches!(step.op, Op::Call(_) | Op::Jump(_)))
+      .filter_map(|step| {
+         match step.op {
+            Op::Move { dst, src } => {
+               let (to, from) = (index(dst)?, index(src)?);
+               (to == from + 1).then_some(to)
+            },
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   shifted.sort_unstable();
+   let (&low, &high) = (shifted.first()?, shifted.last()?);
+   let sret = usize::from(ix.isa != Isa::Aarch64);
+   (shifted.len() == high - low + 1).then_some(high + 1 - sret)
 }
 
 /// The one loader of `nav-overlay-popout-layer`, which draws an overlay and its

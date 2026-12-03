@@ -255,8 +255,10 @@ fn placement(isa: Isa, func: &Func<'_>) -> Option<(usize, usize, Value)> {
                   _ => None,
                }
             })?;
-      // arm64 stores a constant through a register it set just before.
+      // arm64 stores a constant through a register it set just before, or
+      // the zero register.
       let stored = match stored {
+         _ if isa.is_zero(stored) => Value::Imm(0),
          Value::Reg(held) => {
             steps[at + 1..store]
                .iter()
@@ -323,12 +325,13 @@ fn unset_bytes(isa: Isa, new: &Func<'_>) -> Vec<usize> {
    unset
 }
 
-/// `(offset, bytes)` of the block `new` copies into its return slot.
+/// `(offset, bytes)` of the largest block `new` copies into its return slot.
+/// macOS also copies a smaller one with `rep movsb` before it.
 fn inner_copy(ix: &Index<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
    let (destination, length) = copy_regs(ix.isa)?;
    // arm64 builds make the copy in an outlined stub.
    let steps = new.flat_steps();
-   steps.iter().enumerate().find_map(|(at, step)| {
+   let copies = steps.iter().enumerate().filter_map(|(at, step)| {
       let Op::Offset { reg, offset, .. } = step.op else {
          return None;
       };
@@ -342,5 +345,6 @@ fn inner_copy(ix: &Index<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
          }
       })?;
       Some((usize::try_from(offset).ok()?, size))
-   })
+   });
+   copies.max_by_key(|&(_, size)| size)
 }

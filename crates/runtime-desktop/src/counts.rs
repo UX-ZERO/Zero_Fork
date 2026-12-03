@@ -326,7 +326,7 @@ fn badge_without_friend_requests(store: *const u8, state: u32, count: u32) -> (u
 
 /// The Home badge, `(state, count) f(&Store, _)`, which returns its pair in
 /// the first two return registers.
-#[cfg(not(windows))]
+#[cfg(not(all(windows, target_arch = "x86_64")))]
 mod home_badge {
    use std::sync::OnceLock;
 
@@ -368,7 +368,7 @@ mod home_badge {
 
 /// The Home badge on Win64, which returns `(state, count)` in `eax` and `edx`.
 /// Win64 returns a 16-byte pair through a slot, so a shim takes `edx`.
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod home_badge {
    use std::sync::atomic::{
       AtomicUsize,

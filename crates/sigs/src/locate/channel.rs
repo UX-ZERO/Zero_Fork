@@ -247,8 +247,31 @@ fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
 /// The inlined gate: right after the publish at `publish_at` the render loads
 /// a frame slot and branches on it, and that slot's one store keeps a byte the
 /// render loaded from its state. `None` when the render tests no slot there.
+///
+/// Windows frames over a page address their slots through a register set once
+/// to `sp` past `__chkstk`, which only the epilogue restores.
 fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found<CodePatch>> {
    let sp = ix.isa.sp();
+   let restores = |step: &Step| {
+      matches!(step.op, Op::Load { base, .. } | Op::LoadPair { base, .. } if base == sp)
+   };
+   let frame = steps
+      .iter()
+      .find_map(|step| {
+         match step.op {
+            Op::Move { dst, src } if src == sp => Some(dst),
+            _ => None,
+         }
+      })
+      .filter(|&reg| {
+         steps
+            .iter()
+            .filter(|step| step.writes & 1 << reg != 0 && !restores(step))
+            .count()
+            == 1
+      })
+      .unwrap_or(sp);
+   let in_frame = |base: Reg| base == sp || base == frame;
    let after = steps.iter().position(|step| step.at == publish_at)? + 1;
    // Builds with a `covered` call make it before any branch.
    let window = steps
@@ -258,7 +281,7 @@ fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found
       .collect::<Vec<_>>();
    let (at, offset) = window.iter().enumerate().find_map(|(at, step)| {
       match step.op {
-         Op::Load { base, offset, .. } if base == sp => Some((at, offset)),
+         Op::Load { base, offset, .. } if in_frame(base) => Some((at, offset)),
          _ => None,
       }
    })?;
@@ -272,7 +295,8 @@ fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found
       .iter()
       .enumerate()
       .filter(|(_, step)| {
-         matches!(step.op, Op::Store { base, offset: stored, .. } if base == sp && stored == offset)
+         matches!(step.op, Op::Store { base, offset: stored, .. }
+            if in_frame(base) && stored == offset)
       })
       .collect::<Vec<_>>();
    let [(store_at, store)] = stores[..] else {
@@ -295,7 +319,7 @@ fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found
       .iter()
       .rev()
       .find(|step| {
-         matches!(step.op, Op::Load { reg, size: 1, base, .. } if reg == held && base != sp)
+         matches!(step.op, Op::Load { reg, size: 1, base, .. } if reg == held && !in_frame(base))
       });
    let Some(load) = load else {
       return Some(Err(format!(
