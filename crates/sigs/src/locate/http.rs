@@ -7,8 +7,14 @@
 use std::collections::HashMap;
 
 use phoenix_hook::{
-   arm64::Insn,
-   image::Image,
+   arm64::{
+      Insn,
+      thunk_target,
+   },
+   image::{
+      Format,
+      Image,
+   },
 };
 
 use crate::{
@@ -66,6 +72,9 @@ pub struct RequestLayout {
    pub url:    usize,
    /// The `http::Method`.
    pub method: usize,
+   /// The request's size: the end of the furthest field `send` reads,
+   /// rounded up to its 8-byte alignment.
+   pub size:   usize,
 }
 
 /// How `poll` hands back a response.
@@ -250,6 +259,8 @@ struct RequestWalk {
    vregs: [Option<usize>; 32],
    /// Frame slots a request field's value or pointer was stored to.
    frame: HashMap<isize, Held>,
+   /// The end of the furthest request byte read or written.
+   end:   usize,
 }
 
 impl RequestWalk {
@@ -281,10 +292,18 @@ impl RequestWalk {
       self.vregs = [None; 32];
    }
 
+   /// Notes `len` bytes of the request touched at `at`.
+   fn touch(&mut self, at: Option<Held>, len: usize) {
+      if let Some(Held::Field(at)) = at {
+         self.end = self.end.max(at + len);
+      }
+   }
+
    fn vector(&mut self, moved: VectorMove) {
       let at = self
          .reg(moved.base)
          .and_then(|held| held.offset(moved.offset));
+      self.touch(at, moved.len);
       match (moved.load, moved.len, at) {
          (true, 16, Some(Held::Field(at))) => self.vregs[moved.vreg] = Some(at),
          (true, ..) => self.vregs[moved.vreg] = None,
@@ -307,6 +326,21 @@ impl RequestWalk {
       }
       let of = |reg: Reg| before[usize::from(reg)];
       let at = |base: Reg, offset: isize| of(base)?.offset(offset);
+      match step.op {
+         Op::Load {
+            base, offset, size, ..
+         }
+         | Op::Store {
+            base, offset, size, ..
+         } => self.touch(at(base, offset), usize::from(size)),
+         Op::LoadPair {
+            base, offset, size, ..
+         }
+         | Op::StorePair {
+            base, offset, size, ..
+         } => self.touch(at(base, offset), 2 * usize::from(size)),
+         _ => {},
+      }
       match step.op {
          Op::Imm { reg, value } => self.set(reg, Some(Held::Imm(value))),
          Op::Move { dst, src } => self.set(dst, of(src)),
@@ -517,6 +551,7 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
       regs:  [None; 32],
       vregs: [None; 32],
       frame: HashMap::new(),
+      end:   0,
    };
    walk.set(req, Some(Held::Field(0)));
    walk.set(isa.sp(), Some(Held::Frame(0)));
@@ -581,7 +616,18 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
          "body {body:#x}, url {url:#x} and method {method:#x} overlap"
       ));
    }
-   Ok(RequestLayout { body, url, method })
+   let size = walk.end.next_multiple_of(8);
+   if let Some(&(offset, len)) = fields.last()
+      && offset + len > size
+   {
+      return Err(format!("send reads the request only to {size:#x}"));
+   }
+   Ok(RequestLayout {
+      body,
+      url,
+      method,
+      size,
+   })
 }
 
 /// How `poll` returns its response, from the stores through its result slot:
@@ -715,26 +761,47 @@ pub fn host_allocator(ix: &Index<'_>, alloc_or_oom: usize) -> Found<(usize, usiz
       })
    };
    let alloc = first_call(&ix.func(alloc_or_oom)?).ok_or("alloc_or_oom calls no allocator")?;
+   // `neg x, size` before an add, or on Windows `sub x, x, size` inside the
+   // exclusive loop.
    let frees = |start: usize, end: usize| {
       let negates = op::decode(image, ix.isa, start, end).iter().any(|step| {
-         matches!(step.native, Native::Arm64(Insn::Other(word)) if word & 0xFFE0_FFE0 == 0xCB00_03E0)
+         let Native::Arm64(Insn::Other(word)) = step.native else {
+            return false;
+         };
+         let in_place = word & 0xFFE0_FC00 == 0xCB00_0000 && word & 0x1F == (word >> 5) & 0x1F;
+         word & 0xFFE0_FFE0 == 0xCB00_03E0 || image.format == Format::Pe && in_place
       });
       negates && counts_down(ix, start, end)
    };
    let (_, end) = image
       .function_bounds(alloc)
       .ok_or("__rust_alloc has no bounds")?;
-   if let Some((next, next_end)) = image.function_bounds(end)
-      && next == end
+   // Windows links a range extension thunk between the two.
+   let after = if thunk_target(image, end).is_some() {
+      end + 12
+   } else {
+      end
+   };
+   if let Some((next, next_end)) = image.function_bounds(after)
+      && next == after
       && frees(next, next_end)
    {
       return Ok((alloc, next));
    }
+   // Windows arm64 leaves the gate, a leaf, out of `.pdata`.
+   let first_leaf_call = |func: &Func<'_>| {
+      func.flat_steps().iter().find_map(|step| {
+         match step.op {
+            Op::Call(target) if ix.func(target).is_ok() => Some(target),
+            _ => None,
+         }
+      })
+   };
    let state = ix
       .func(alloc)
       .ok()
       .as_ref()
-      .and_then(first_call)
+      .and_then(first_leaf_call)
       .and_then(|gate| {
          ix.func(gate).ok()?.steps().iter().find_map(|step| {
             match step.op {
@@ -765,7 +832,7 @@ pub fn host_allocator(ix: &Index<'_>, alloc_or_oom: usize) -> Found<(usize, usiz
 
 /// Whether `[start, end)` counts freed bytes down with an atomic: an x86
 /// `lock`ed instruction, or on arm64 one in the function or in the outline
-/// atomics helper Linux builds reach through a stub.
+/// atomics helper Linux builds reach through a stub and up to two more jumps.
 fn counts_down(ix: &Index<'_>, start: usize, end: usize) -> bool {
    let atomic = |step: &Step| {
       matches!(step.op, Op::Atomic { .. })
@@ -780,9 +847,23 @@ fn counts_down(ix: &Index<'_>, start: usize, end: usize) -> bool {
       atomic(step)
          || match step.op {
             Op::Call(target) | Op::Jump(target) if ix.isa == Isa::Aarch64 => {
-               op::decode_head(ix.image, ix.isa, target, target + 12 * 4, 12)
-                  .iter()
-                  .any(atomic)
+               let mut target = target;
+               for _ in 0..3 {
+                  let head = op::decode_head(ix.image, ix.isa, target, target + 12 * 4, 12);
+                  let exit = head
+                     .iter()
+                     .position(|step| matches!(step.op, Op::Ret | Op::Jump(_)))
+                     .map_or(head.len(), |at| at + 1);
+                  let head = &head[..exit];
+                  if head.iter().any(atomic) {
+                     return true;
+                  }
+                  match head.last().map(|step| step.op) {
+                     Some(Op::Jump(next)) => target = next,
+                     _ => return false,
+                  }
+               }
+               false
             },
             _ => false,
          }

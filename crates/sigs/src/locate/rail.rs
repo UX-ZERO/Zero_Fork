@@ -14,6 +14,7 @@ use crate::{
       Value,
       flow,
    },
+   locate::x86_frame,
    one,
 };
 
@@ -55,7 +56,7 @@ pub struct List {
 /// notifications, the servers and the folders.
 ///
 /// It is the one function that loads both Home's and a folder's element ids,
-/// with [`ENTRY_CALLERS`] callers.
+/// with `ENTRY_CALLERS` callers.
 pub fn item(ix: &Index<'_>) -> Found<usize> {
    let home = loader(ix, HOME)?;
    let folder = loader(ix, FOLDER)?;
@@ -84,7 +85,7 @@ pub fn item(ix: &Index<'_>) -> Found<usize> {
 ///
 /// The render calls a few of the list's methods with the field's address.
 /// Each opens with the `RefCell`'s borrow check. Among the functions in
-/// [`LIST_SOURCE`], `remeasure` is the one that borrows the state mutably and
+/// `LIST_SOURCE`, `remeasure` is the one that borrows the state mutably and
 /// fills a table's control bytes with `0xFF`, emptying the heights it keeps.
 pub fn list(ix: &Index<'_>) -> Found<List> {
    let render = loader(ix, LIST)?;
@@ -326,7 +327,17 @@ fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
    let Ok(func) = ix.func(target) else {
       return target;
    };
-   match func.head(1).first().map(|step| step.op) {
+   // macOS thunks open `push rbp; mov rbp, rsp; pop rbp` before the jump.
+   let head = func.head(4);
+   let jump = match x86_frame(ix, &head) {
+      0 => head.first(),
+      frame => {
+         head
+            .get(frame + 1)
+            .filter(|_| ix.image.read(head[frame].at, 1) == Some(&[0x5D][..]))
+      },
+   };
+   match jump.map(|step| step.op) {
       Some(Op::Jump(tail)) if !(func.start..func.end).contains(&tail) => tail,
       _ => target,
    }

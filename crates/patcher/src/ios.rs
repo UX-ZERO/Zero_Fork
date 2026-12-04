@@ -22,8 +22,10 @@ use phoenix_sigs::{
 use crate::{
    Bundled,
    Error,
+   icon_aliases,
    zip::{
       self,
+      Attributes,
       Entry,
       Source,
       Writer,
@@ -41,6 +43,8 @@ const FRAMEWORK: &str = "PhoenixFatClient.framework/PhoenixFatClient";
 const JS_BUNDLE: &str = "Payload/Discord.app/main.jsbundle";
 /// The app's executable, which gets the load command for [`LOADER`].
 const EXECUTABLE: &str = "Payload/Discord.app/Discord";
+/// The app's `Info.plist`, where thinned IPAs list `UISupportedDevices`.
+const INFO_PLIST: &str = "Payload/Discord.app/Info.plist";
 /// Where the loader and, beside it, [`PLUGIN_BUNDLE`] go.
 const FRAMEWORKS: &str = "Payload/Discord.app/Frameworks/";
 const LOADER: &str = "libphoenix.dylib";
@@ -59,16 +63,23 @@ enum Target {
    Framework,
    Bundle,
    Executable,
+   InfoPlist,
+   /// Absent from builds that predate it, so not required.
+   Aliases,
 }
 
 impl Target {
-   const ALL: [Self; 3] = [Self::Framework, Self::Bundle, Self::Executable];
+   const REQUIRED: [Self; 3] = [Self::Framework, Self::Bundle, Self::Executable];
 
    fn of(name: &str) -> Option<Self> {
       match name {
          JS_BUNDLE => Some(Self::Bundle),
          EXECUTABLE => Some(Self::Executable),
+         INFO_PLIST => Some(Self::InfoPlist),
          _ if name.contains("/Frameworks/") && name.ends_with(FRAMEWORK) => Some(Self::Framework),
+         _ if name.contains("/Frameworks/") && name.ends_with(icon_aliases::IOS_PATH) => {
+            Some(Self::Aliases)
+         },
          _ => None,
       }
    }
@@ -78,6 +89,8 @@ impl Target {
          Self::Framework => FRAMEWORK,
          Self::Bundle => JS_BUNDLE,
          Self::Executable => EXECUTABLE,
+         Self::InfoPlist => INFO_PLIST,
+         Self::Aliases => icon_aliases::IOS_PATH,
       }
    }
 }
@@ -96,7 +109,7 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
 ) -> Result<(), Error> {
    let records = zip::read_from(ipa)?;
    let added = [LOADER, PLUGIN_BUNDLE].map(|name| format!("{FRAMEWORKS}{name}"));
-   for target in Target::ALL {
+   for target in Target::REQUIRED {
       if !records
          .iter()
          .any(|record| Target::of(&record.name) == Some(target))
@@ -108,18 +121,29 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
       }
    }
 
-   let mut writer = Writer::default();
+   let shared = records
+      .iter()
+      .find(|record| {
+         record.name.contains("/Frameworks/") && record.name.ends_with(icon_aliases::IOS_SHARED)
+      })
+      .map(|record| record.contents(ipa))
+      .transpose()?
+      .unwrap_or_default();
+   let shared = String::from_utf8_lossy(&shared);
+
+   let mut writer = Writer::unaligned();
    for record in records
       .iter()
       .filter(|record| !added.contains(&record.name))
    {
       let Some(target) = Target::of(&record.name) else {
-         let local = writer.local(
+         let local = writer.local_with_attrs(
             &record.name,
             record.method,
             record.crc,
             record.size,
             record.data.len(),
+            record.attrs,
          )?;
          emit(Part::Bytes(Cow::Owned(local)))?;
          emit(Part::Copy(record.data.clone()))?;
@@ -130,18 +154,34 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
          Target::Framework => patch_framework(&record.name, &mut data)?,
          Target::Bundle => offer_switch(&mut data),
          Target::Executable => load_weak(&record.name, &mut data, LOADER_PATH)?,
+         Target::InfoPlist => strip_supported_devices(&mut data),
+         Target::Aliases => {
+            if let Some(restored) =
+               icon_aliases::restore(&data, icon_aliases::Format::Ios { shared: &shared })
+            {
+               data = restored;
+            }
+         },
       }
       stored(
          &mut writer,
-         Entry::stored(record.name.clone(), data)?,
+         Entry::stored(record.name.clone(), data)?.with_attrs(record.attrs),
          &mut emit,
       )?;
    }
 
    let bundle = crate::bundle(plugins)?;
    let [loader_name, bundle_name] = added;
-   stored(&mut writer, Entry::stored(loader_name, loader)?, &mut emit)?;
-   stored(&mut writer, Entry::stored(bundle_name, bundle)?, &mut emit)?;
+   stored(
+      &mut writer,
+      Entry::stored(loader_name, loader)?.with_attrs(Attributes::unix(0o100_755)),
+      &mut emit,
+   )?;
+   stored(
+      &mut writer,
+      Entry::stored(bundle_name, bundle)?.with_attrs(Attributes::unix(0o100_644)),
+      &mut emit,
+   )?;
 
    for part in writer.finish()? {
       emit(Part::Bytes(Cow::Owned(part)))?;
@@ -154,12 +194,13 @@ fn stored<'a>(
    entry: Entry<'a>,
    emit: &mut impl FnMut(Part<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
-   let local = writer.local(
+   let local = writer.local_with_attrs(
       &entry.name,
       entry.method,
       entry.crc,
       entry.size,
       entry.raw.len(),
+      entry.attrs,
    )?;
    emit(Part::Bytes(Cow::Owned(local)))?;
    emit(Part::Bytes(entry.raw))
@@ -292,4 +333,57 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
          .copy_from_slice(&code);
    }
    Ok(())
+}
+
+/// Removes `UISupportedDevices` from an XML `Info.plist` so thinned iPad IPAs
+/// can be sideloaded onto iPhones (which `UIDeviceFamily` already allows).
+fn strip_supported_devices(data: &mut Vec<u8>) {
+   let Ok(text) = std::str::from_utf8(data) else {
+      return;
+   };
+   let Some(key_at) = text.find("<key>UISupportedDevices</key>") else {
+      return;
+   };
+   let line_start = text[..key_at].rfind('\n').map_or(key_at, |pos| pos + 1);
+   let rest = &text[key_at..];
+   let Some(end_rel) = rest.find("</array>") else {
+      return;
+   };
+   let mut remove_end = key_at + end_rel + "</array>".len();
+   if text[remove_end..].starts_with('\r') {
+      remove_end += 1;
+   }
+   if text[remove_end..].starts_with('\n') {
+      remove_end += 1;
+   }
+   data.drain(line_start..remove_end);
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn strips_ui_supported_devices_from_xml_plist() {
+      let mut plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<dict>
+	<key>CFBundleName</key>
+	<string>Discord</string>
+	<key>UISupportedDevices</key>
+	<array>
+		<string>iPad14,1</string>
+	</array>
+	<key>UIDeviceFamily</key>
+	<array>
+		<integer>1</integer>
+	</array>
+</dict>
+"#
+      .to_vec();
+      strip_supported_devices(&mut plist);
+      let out = String::from_utf8(plist).unwrap();
+      assert!(!out.contains("UISupportedDevices"));
+      assert!(!out.contains("iPad14,1"));
+      assert!(out.contains("UIDeviceFamily"));
+   }
 }

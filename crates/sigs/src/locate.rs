@@ -82,6 +82,8 @@ pub mod user_panel;
 pub mod video;
 #[cfg(desktop_locators)]
 pub mod views;
+#[cfg(desktop_locators)]
+pub mod wheel;
 
 #[cfg(desktop_locators)]
 pub mod gpui;
@@ -89,6 +91,10 @@ pub mod gpui;
 pub mod gpui_layout;
 #[cfg(desktop_locators)]
 pub mod mana_theme;
+#[cfg(desktop_locators)]
+mod metallib;
+#[cfg(desktop_locators)]
+pub mod select;
 
 use phoenix_hook::{
    arm64::Insn,
@@ -106,6 +112,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -419,6 +426,15 @@ pub(crate) fn copies(ix: &Index<'_>, steps: &[Step], regs: &[Regs]) -> Vec<Copie
       .iter()
       .enumerate()
       .filter_map(|(at, step)| {
+         // PE arm64 links `memcpy` in, and its frames keep a -2 in `x2` for
+         // the unwinder's state slot across calls.
+         if ix.image.format == phoenix_hook::image::Format::Pe
+            && matches!(step.native, Native::Arm64(_))
+            && let Op::Call(target) | Op::Jump(target) = step.op
+            && !ix.is_block_copy(target)
+         {
+            return None;
+         }
          let (to, bytes) = match step.native {
             Native::X86(iced_x86::Mnemonic::Movsb) if repeats(step) => (RDI, RCX),
             Native::Arm64(Insn::Br { .. }) => (dest, len),
@@ -550,6 +566,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "dismiss stack",
       families: DESKTOP,
       run:      |ix| dismiss_stack::dismiss_stack(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "mana select",
+      families: DESKTOP,
+      run:      |ix| select::select(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -735,6 +757,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "wheel line height",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.image.format == phoenix_hook::image::Format::Elf {
+            wheel::wheel(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok(wheel::LINUX_ONLY.to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "mouse move",
       families: DESKTOP,
       run:      |ix| {
@@ -857,11 +891,12 @@ pub const LOCATORS: &[Locator] = &[
          let section = settings::settings_section(ix)?;
          let title = settings::settings_title(ix, section.page_offset)?;
          Ok(format!(
-            "name {:#x}, translate {:#x}, header {}, call {:#x}",
+            "name {:#x}, translate {:#x}, header {}, call {:#x}, state arg {}",
             title.name,
             title.translate,
             hookable(ix, title.header)?,
-            title.call
+            title.call,
+            title.state_arg
          ))
       },
    },
@@ -1030,7 +1065,7 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          let found = counts::pending_counts(ix)?;
-         hookable(ix, counts::home_count(ix, found.friend_requests)?)
+         hookable(ix, counts::home_count(ix, found.friend_requests)?.func)
       },
    },
    #[cfg(desktop_locators)]
@@ -1039,7 +1074,7 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          let found = counts::pending_counts(ix)?;
-         hookable(ix, counts::home_badge(ix, found.friend_requests)?)
+         hookable(ix, counts::home_badge(ix, found.friend_requests)?.func)
       },
    },
    #[cfg(desktop_locators)]
@@ -1161,14 +1196,18 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          let found = channel::channel_sidebar(ix)?;
+         let gate = match found.gate {
+            channel::HandleGate::Call { covered, site } => {
+               format!("covered {} (call {site:#x})", hookable(ix, covered)?)
+            },
+            channel::HandleGate::Field(patch) => format!("covered flag load {:#x}", patch.site),
+         };
          Ok(format!(
-            "width {}, column {} (call {:#x}), publish {}, covered {} (call {:#x}), rail {:#x}",
+            "width {}, column {} (call {:#x}), publish {}, {gate}, rail {:#x}",
             hookable(ix, found.width)?,
             hookable(ix, found.column)?,
             found.column_site,
             hookable(ix, found.publish)?,
-            hookable(ix, found.covered)?,
-            found.covered_site,
             found.rail
          ))
       },
@@ -1326,7 +1365,8 @@ pub const RETURN_FALSE: [u8; 8] = [0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD
 /// `push_access` asks it and drops every message alert while it is true. In
 /// a frame it runs `ldr r, [x0]; add x0, r, #state; bl read; ldrb f, [x0,
 /// #flag]; mov o, #1; bic w0, o, f; ret`. Linux outlines the `add` and a `b
-/// read` into a stub reached through a veneer.
+/// read` into a stub reached through a veneer, and macOS 2498 outlines the
+/// `ldr` with them.
 pub fn access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const OPEN: usize = 3;
    const MOST: usize = 0x40;
@@ -1336,16 +1376,40 @@ pub fn access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    {
       return Ok(first);
    }
-   // `ldr r, [x0]` in the frame's first instructions keeps the scan short.
-   let loads_this =
-      |step: &Step| matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if base == this);
-   ix.heads(OPEN, |head| head.iter().any(loads_this))
+   // `ldr r, [x0]`, or the call of the stub holding it, in the frame's first
+   // instructions keeps the scan short.
+   let opens = |step: &Step| {
+      matches!(step.op, Op::Call(_))
+         || matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if base == this)
+   };
+   ix.heads(OPEN, |head| head.iter().any(opens))
       .filter(|func| func.size() <= MOST && enforced_shape(ix, &func.steps(), this))
       .one("client_access::enforced")
 }
 
 /// Whether `steps` answer the inverse of a flag of the state `this` leads to.
 fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
+   const STUB: usize = 3;
+   // A stub ending in `b read` is spelled out to read like the inline frame.
+   // Unlike `Func::flat_steps`, a leaf ending in `ret` stays a call: macOS's
+   // read itself is three instructions.
+   let steps = steps
+      .iter()
+      .flat_map(|step| {
+         let Op::Call(stub) = step.op else {
+            return vec![*step];
+         };
+         let mut inner = ix.outlined(stub, STUB).unwrap_or_default();
+         let Some(last) = inner.last_mut() else {
+            return vec![*step];
+         };
+         let Op::Jump(tail) = last.op else {
+            return vec![*step];
+         };
+         last.op = Op::Call(tail);
+         inner
+      })
+      .collect::<Vec<_>>();
    steps.iter().enumerate().any(|(at, load)| {
       let Op::Load {
          reg: state,
@@ -1356,18 +1420,17 @@ fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
       else {
          return false;
       };
-      let offsets = |step: &Step| {
-         matches!(step.op, Op::Offset { reg, base, .. } if reg == this && base == state)
-      };
-      let outlined = |stub: usize| {
-         matches!(
-            ix.outlined(stub, 2).as_deref(),
-            Some([add, Step { op: Op::Jump(_), .. }]) if offsets(add)
-         )
-      };
       let rest = match &steps[at + 1..] {
-         [add, Step { op: Op::Call(_), .. }, rest @ ..] if offsets(add) => rest,
-         [Step { op: Op::Call(stub), .. }, rest @ ..] if outlined(*stub) => rest,
+         [
+            Step {
+               op: Op::Offset { reg, base, .. },
+               ..
+            },
+            Step {
+               op: Op::Call(_), ..
+            },
+            rest @ ..,
+         ] if *reg == this && *base == state => rest,
          _ => return false,
       };
       // The frame's `ldp` and the `ret` follow the `bic`.
@@ -1408,20 +1471,30 @@ fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
 #[cfg(desktop_locators)]
 pub fn notification_gate(ix: &Index<'_>) -> Found<usize> {
    const ENFORCED: usize = 9;
+   // Linux and Windows open with `push rax`, macOS with `push rbp; mov rbp,
+   // rsp`. The `mov eax, state` after that keeps the scan of every function
+   // to three decodes.
+   fn body<'st>(ix: &Index<'_>, head: &'st [Step]) -> &'st [Step] {
+      match x86_frame(ix, head) {
+         0 => head.get(1..).unwrap_or_default(),
+         frame => &head[frame..],
+      }
+   }
    let crate::index::Isa::X86_64 { win64 } = ix.isa else {
       return Err("the notification gate is x86-64 code".to_owned());
    };
    let this = ix.isa.arg(0).ok_or("no first argument register")?;
-   // The `mov eax, state` second keeps the scan of every function to two
-   // decodes.
    let enforced = ix
-      .heads(2, |head| {
-         matches!(head, [_, Step {
-            op: Op::Imm { reg: 0, .. },
+      .heads(3, |head| {
+         matches!(body(ix, head), [
+            Step {
+               op: Op::Imm { reg: 0, .. },
+               ..
+            },
             ..
-         }])
+         ])
       })
-      .filter(|func| x86_enforced_shape(ix, &func.head(ENFORCED + 1), this))
+      .filter(|func| x86_enforced_shape(ix, body(ix, &func.head(ENFORCED + 2)), this))
       .one("client_access::enforced")?;
    if !win64 {
       return Ok(enforced.start);
@@ -1437,10 +1510,30 @@ pub fn notification_gate(ix: &Index<'_>) -> Found<usize> {
    crate::one("notification gate", &maps)
 }
 
-/// Whether `head` is x86 `enforced`: `mov eax, state; add rax, [this];
-/// mov this, rax; call read; mov al, [rax + flag]; xor al, 1; ret` in a frame.
+/// The length of an x86 `push rbp; mov rbp, rsp` opening `head`, or 0.
+pub(crate) fn x86_frame(ix: &Index<'_>, head: &[Step]) -> usize {
+   match head {
+      [
+         push,
+         Step {
+            op: Op::Move { dst: 5, src: 4 },
+            ..
+         },
+         ..,
+      ] if !matches!(ix.isa, Isa::Aarch64 | Isa::Thumb2)
+         && ix.image.read(push.at, 1) == Some(&[0x55][..]) =>
+      {
+         2
+      },
+      _ => 0,
+   }
+}
+
+/// Whether `body` is x86 `enforced` past its opening push: `mov eax, state;
+/// add rax, [this]; mov this, rax; call read; mov al, [rax + flag]; xor al, 1;
+/// pop; ret`.
 #[cfg(desktop_locators)]
-fn x86_enforced_shape(ix: &Index<'_>, head: &[Step], this: Reg) -> bool {
+fn x86_enforced_shape(ix: &Index<'_>, body: &[Step], this: Reg) -> bool {
    use iced_x86::{
       Decoder,
       DecoderOptions,
@@ -1449,7 +1542,7 @@ fn x86_enforced_shape(ix: &Index<'_>, head: &[Step], this: Reg) -> bool {
       OpKind,
       Register,
    };
-   let [_, state, add, arg, call, flag, xor, _, ret] = head else {
+   let [state, add, arg, call, flag, xor, _, ret] = body else {
       return false;
    };
    let decode = |step: &Step| -> Option<Instruction> {
@@ -1784,6 +1877,7 @@ pub fn wayland_frame(ix: &Index<'_>) -> Found<WaylandFrame> {
          };
          marks_in_flight(&steps, &regs).is_some() && loads_this(0) && loads_this(8)
       })
+      .and(&ix.source("linux/wayland/window.rs"))
       .one("Wayland frame")?;
    let force_render = force_render(ix, &frame.head(HEAD), this)
       .ok_or("Wayland frame force_render did not decode")?;
@@ -1937,21 +2031,32 @@ pub struct EmojiCheck {
 /// branch and a return of 3 within 8 instructions.
 pub fn emoji_check(ix: &Index<'_>) -> Found<EmojiCheck> {
    const HEAD: usize = 8;
+   // macOS x86-64's `push rbp; mov rbp, rsp`.
+   const FRAME: usize = 2;
    let context = ix.isa.arg(1).ok_or("no second argument register")?;
    let opens = |step: &Step| matches!(step.op, Op::Load { base, size: 1, .. } if base == context);
-   // Rejecting on the first instruction keeps the scan of every function to one decode each.
+   // Rejecting on the first instruction past the frame keeps the scan of every
+   // function to three decodes each.
    let checks = ix
-      .heads(1, |head| head.first().is_some_and(opens))
+      .heads(FRAME + 1, |head| {
+         head.get(x86_frame(ix, head)).is_some_and(opens)
+      })
       .filter(|func| {
-         let head = func.head(HEAD);
-         let ops = head.iter().skip(1).map(|step| step.op);
-         ops.clone().any(|op| matches!(op, Op::Cmp { value: 14, .. }))
+         let head = func.head(FRAME + HEAD);
+         let ops = head[x86_frame(ix, &head)..]
+            .iter()
+            .take(HEAD)
+            .skip(1)
+            .map(|step| step.op);
+         ops.clone()
+            .any(|op| matches!(op, Op::Cmp { value: 14, .. }))
             && ops.clone().any(|op| matches!(op, Op::Imm { value: 3, .. }))
             && ops.clone().any(|op| op == Op::Ret)
             && ops.clone().any(|op| matches!(op, Op::Branch(_)))
       });
    let func = checks.one("emoji check")?;
-   let Some(Op::Load { offset, .. }) = func.steps().first().map(|step| step.op) else {
+   let head = func.head(FRAME + 1);
+   let Some(Op::Load { offset, .. }) = head.get(x86_frame(ix, &head)).map(|step| step.op) else {
       return Err(format!("emoji check at {func:?} reads no context byte"));
    };
    Ok(EmojiCheck {
@@ -2008,8 +2113,16 @@ pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
       crate::index::Isa::Aarch64 | crate::index::Isa::Thumb2 => 0,
    };
    let width = isize::try_from(ix.image.pointer_width).ok()?;
+   let mut steps = func.steps();
+   // An arm64 opening can move `sp` with a single pre-indexed `str`, which
+   // `Op` leaves out.
+   for step in &mut steps {
+      if let Native::Arm64(Insn::Writeback { rn, imm, .. }) = step.native {
+         step.writeback = Some((rn, imm));
+      }
+   }
    let mut highest = None::<isize>;
-   crate::index::flow::walk(ix.isa, &func.steps(), |_, step, vals| {
+   crate::index::flow::walk(ix.isa, &steps, |_, step, vals| {
       if let Op::Load { base, offset, .. } = step.op
          && let crate::index::flow::Val::Stack(at) = vals[usize::from(base)]
       {
@@ -2057,6 +2170,29 @@ pub fn opening_hookable(image: &Image<'_>, func: usize, end: usize) -> Found<()>
       ));
    }
    Ok(())
+}
+
+/// The one candidate `decode` accepts, else its refusal of the last one or how
+/// many it accepted.
+#[cfg(desktop_locators)]
+pub(crate) fn one_decoded<C, T>(
+   what: &str,
+   candidates: impl IntoIterator<Item = C>,
+   decode: impl Fn(C) -> Found<T>,
+) -> Found<T> {
+   let mut found = Vec::new();
+   let mut refusal = None;
+   for candidate in candidates {
+      match decode(candidate) {
+         Ok(value) => found.push(value),
+         Err(err) => refusal = Some(err),
+      }
+   }
+   match (found.len(), refusal) {
+      (1, _) => Ok(found.remove(0)),
+      (0, Some(err)) => Err(err),
+      (count, _) => Err(format!("{what} matched {count} times")),
+   }
 }
 
 /// The top `(count, value)` if it beats the runner-up `margin` times over.

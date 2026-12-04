@@ -16,6 +16,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)] mod discord;
 #[cfg(windows)] mod http;
 #[cfg(windows)] mod shortcuts;
 
@@ -72,6 +73,21 @@ mod windows {
       process_id: u32,
       thread_id:  u32,
    }
+
+   const LAUNCHER_ASSET: &str = if cfg!(target_arch = "aarch64") {
+      "sunbird-windows-aarch64.exe"
+   } else {
+      "sunbird-windows-x86_64.exe"
+   };
+   const SITE: &str = "https://assets.sunbird.tools";
+   /// The released launchers. Google Safe Browsing flagged the whole site for
+   /// serving them unsigned, so GitHub serves them until they are signed.
+   const RELEASES: &str = "https://github.com/sunbird-tools/sunbird/releases/latest/download";
+   const LOADER_ASSET: &str = if cfg!(target_arch = "aarch64") {
+      "phoenix-windows-aarch64.dll"
+   } else {
+      "phoenix-windows-x86_64.dll"
+   };
 
    const CREATE_SUSPENDED: u32 = 0x4;
    const MEM_COMMIT_RESERVE: u32 = 0x3000;
@@ -140,8 +156,7 @@ mod windows {
    /// points it at a local server for testing; anything else must be https,
    /// since what it serves is loaded into Discord.
    fn site() -> misstep::Result<String> {
-      let site =
-         env::var("SUNBIRD_SITE").unwrap_or_else(|_| "https://assets.sunbird.tools".to_owned());
+      let site = env::var("SUNBIRD_SITE").unwrap_or_else(|_| SITE.to_owned());
       if !site_allowed(&site) {
          misstep::bail!("SUNBIRD_SITE must be https:// or a localhost server, not {site}");
       }
@@ -389,13 +404,12 @@ mod windows {
          no_runtime = true;
       }
       let app = local.join("DiscordPhoenix").join("app");
-      let exe = app.join("Discord.exe");
-      if !exe.is_file() {
+      let Some(exe) = crate::discord::client(&app) else {
          misstep::bail!(
-            "Discord Phoenix is not installed at {}. Install it first, then open Sunbird again.",
-            exe.display()
+            "Discord Phoenix is not installed in {}. Install it first, then open Sunbird again.",
+            app.display()
          );
-      }
+      };
       let explicit = args.next_if(|arg| {
          Path::new(arg)
             .extension()
@@ -466,6 +480,9 @@ mod windows {
          }
       }
 
+      let _ = crate::discord::apply(&home, &app);
+      // An update may have renamed the executable.
+      let exe = crate::discord::client(&app).unwrap_or(exe);
       set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()), no_runtime);
       launch(&exe, &app, &dll, &args).context(
          "Sunbird couldn't start Discord. If an antivirus blocked it, allow Sunbird and open it \
@@ -625,7 +642,7 @@ mod windows {
          // launcher.
          if auto
             && !self_updated
-            && let Some(expected) = listed_crc(&manifest, "sunbird-windows-x86_64.exe")
+            && let Some(expected) = listed_crc(&manifest, LAUNCHER_ASSET)
             && self_update(&site, &launcher, expected).unwrap_or(false)
          {
             return Ok(false);
@@ -652,7 +669,12 @@ mod windows {
          return Ok(false);
       }
       let fresh = launcher.with_file_name(format!("sunbird.exe.{}.new", std::process::id()));
-      let url = format!("{site}/plugins/sunbird-windows-x86_64.exe");
+      // A local test site serves its own launcher.
+      let url = if site == SITE {
+         format!("{RELEASES}/{LAUNCHER_ASSET}")
+      } else {
+         format!("{site}/plugins/{LAUNCHER_ASSET}")
+      };
       let installed = crate::http::download(&url, &fresh, Duration::from_secs(60)).and_then(|()| {
          if !is_launcher(&fs::read(&fresh)?, expected) {
             misstep::bail!("the downloaded sunbird.exe is not the one version.json lists");
@@ -741,20 +763,19 @@ mod windows {
    /// one recorded beside it. A running Discord keeps the old DLL mapped,
    /// which Windows lets us rename but not overwrite.
    fn update(site: &str, manifest: &str, home: &Path, dll: &Path) -> misstep::Result<()> {
-      const ASSET: &str = "phoenix-windows-x86_64.dll";
       let version = loader_version(manifest).context("version.json has no loader")?;
       let stamp = home.join("version.txt");
       if dll.is_file() && fs::read_to_string(&stamp).is_ok_and(|have| have.trim() == version) {
          return Ok(());
       }
-      let expected =
-         listed_crc(manifest, ASSET).context("version.json lists no CRC-32 for the loader")?;
+      let expected = listed_crc(manifest, LOADER_ASSET)
+         .context("version.json lists no CRC-32 for the loader")?;
       // Per process, so a second launch mid-download writes its own file.
       let fresh = home.join(format!("phoenix.dll.{}.new", std::process::id()));
       // Discord waits on this download. With a DLL to fall back on, a slow one
       // gives up sooner; a first install has nothing else, so it keeps trying.
       let attempts = if dll.is_file() { 1 } else { 3 };
-      let url = format!("{site}/plugins/{ASSET}");
+      let url = format!("{site}/plugins/{LOADER_ASSET}");
       let mut downloaded = crate::http::download(&url, &fresh, Duration::from_secs(60));
       for _ in 1..attempts {
          if downloaded.is_ok() {

@@ -188,9 +188,9 @@ mod abi {
    }
 }
 
-/// Windows `DirectXRenderer::draw` takes `(rcx, rdx, r8d)` and returns a
-/// pointer-sized `Result` in `rax`.
-#[cfg(all(target_arch = "x86_64", windows))]
+/// Windows `DirectXRenderer::draw` takes `(rcx, rdx, r8d)` or `(x0, x1, w2)`
+/// and returns a pointer-sized `Result` in `rax` or `x0`.
+#[cfg(windows)]
 mod abi {
    use std::sync::OnceLock;
 
@@ -216,8 +216,8 @@ mod abi {
 }
 
 /// macOS `MetalRenderer::draw(&mut self, scene: &Scene)` takes `(x0, x1)`
-/// and returns `()`.
-#[cfg(all(arm64_desktop, target_os = "macos"))]
+/// or `(rdi, rsi)` and returns `()`.
+#[cfg(target_os = "macos")]
 mod abi {
    use std::sync::OnceLock;
 
@@ -235,7 +235,7 @@ mod abi {
       let Some(orig) = ORIG_DRAW.get().copied() else {
          return;
       };
-      // SAFETY: `a1` (`x1`) is `&Scene`; `_guard` restores radii on exit.
+      // SAFETY: `a1` is `&Scene`; `_guard` restores radii on exit.
       let _guard = unsafe { super::scale_scene_radii(a1) };
       // SAFETY: forwarding `(renderer, scene)` to `orig`.
       unsafe { orig(a0, a1) };

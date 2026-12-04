@@ -181,7 +181,7 @@ fn stored_result(
 ///
 /// It stores the boxed closure into its copy of `self` with the closure's
 /// vtable in the next word, and copies that copy out to its return slot.
-fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
+pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
    const VTABLE: usize = 6;
    const COPY: usize = 12;
    let steps = ix.func(setter).ok()?.flat_steps();
@@ -248,9 +248,13 @@ fn option_string_field(ix: &Index<'_>, setter: usize) -> Option<usize> {
             ) => (rt, rn, imm),
             _ => return None,
          };
+         // Windows arm64 schedules up to three unrelated loads before the test.
          let none = steps[at + 1..]
             .iter()
-            .take(2)
+            .take(5)
+            .take_while(|next| {
+               next.op == (Op::Cmp { reg, value: 0xFF }) || next.writes & (1 << reg) == 0
+            })
             .any(|next| next.op == (Op::Cmp { reg, value: 0xFF }));
          (none && off_stack(ix, &regs[at], base) && offset > 0)
             .then(|| usize::try_from(offset).ok())?
