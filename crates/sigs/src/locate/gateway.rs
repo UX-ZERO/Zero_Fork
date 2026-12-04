@@ -17,14 +17,22 @@ use crate::{
          Val,
       },
    },
-   locate::regs_of,
+   locate::{
+      entry_hookable,
+      regs_of,
+      stack_arity,
+   },
    one,
 };
 
 const ADOPT_ANCHOR: &[u8] = b"gateway connect adopted the early socket";
 const START_SEND_PANIC: &[u8] = b"assertion failed: this.state.is_none()";
+const DISPATCH_OBSERVER_PANIC: &[u8] = b"dispatch observer panicked";
 const START_SEND_SLOT: usize = 32;
 const POLL_NEXT_SLOT: usize = 24;
+/// `(subs_ptr, subs_len, store, event_ptr, event_len, data_ptr, data_len,
+/// effects_ptr, effects_len)`.
+const DISPATCH_OBSERVERS_ARITY: usize = 9;
 
 /// `WsMessage::Text(String)`'s tag in `libdiscord_gateway::transport`.
 pub const WS_MESSAGE_TEXT_TAG: u64 = 2;
@@ -48,6 +56,47 @@ pub struct GatewayStream {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GatewayRecv {
    pub streams: Vec<GatewayStream>,
+}
+
+/// `libdiscord`'s per-event dispatch observer fan-out, called right after the
+/// gateway registry reducer runs.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct DispatchObservers {
+   pub func:  usize,
+   pub arity: usize,
+}
+
+/// Locates `libdiscord`'s dispatch observer fan-out by its exact panic log
+/// (`"dispatch observer panicked\0"`, distinct from the batch-end and
+/// local-state-event observers) and verifies its 9-argument ABI.
+pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
+   let anchors: Vec<usize> = ix
+      .text(DISPATCH_OBSERVER_PANIC)
+      .into_iter()
+      .filter(|&addr| ix.image.read(addr + DISPATCH_OBSERVER_PANIC.len(), 1) == Some(&[0]))
+      .collect();
+   let anchor = one("dispatch observer panicked anchor", &anchors)?;
+   let mut funcs: Vec<usize> = ix
+      .loads_of(anchor..anchor + 1)
+      .into_iter()
+      .filter_map(|(site, _)| ix.function(site).map(|func| func.start))
+      .collect();
+   funcs.sort_unstable();
+   funcs.dedup();
+   let func = ix.func(one("dispatch observers function", &funcs)?)?;
+   entry_hookable(ix, func.start)?;
+   let arity = stack_arity(ix, &func)
+      .ok_or_else(|| format!("dispatch observers at {:#x} reads no stack arguments", func.start))?;
+   if arity != DISPATCH_OBSERVERS_ARITY {
+      return Err(format!(
+         "dispatch observers at {:#x} has {arity} arguments, expected {DISPATCH_OBSERVERS_ARITY}",
+         func.start
+      ));
+   }
+   Ok(DispatchObservers {
+      func: func.start,
+      arity,
+   })
 }
 
 /// `SocketSink::start_send`, every vtable slot holding it, and its `Ok(())`.

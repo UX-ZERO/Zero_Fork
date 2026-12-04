@@ -2,6 +2,7 @@
 members  = [
   "always-expand-roles",
   "anonymise-file-names",
+  "block-keywords",
   "blur-nsfw",
   "call-timer",
   "clear-urls",

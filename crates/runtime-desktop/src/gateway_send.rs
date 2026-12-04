@@ -75,6 +75,20 @@ type PollNextFn = unsafe extern "C" fn(*mut RawWsMessage, *mut c_void, *mut c_vo
 const POLL_NEXT_DETOURS: [PollNextFn; 2] = [poll_next_detour::<0>, poll_next_detour::<1>];
 static POLL_NEXT: [OnceLock<PollNextFn>; 2] = [OnceLock::new(), OnceLock::new()];
 
+type NotifyObserversFn = unsafe extern "C" fn(
+   *const c_void,
+   usize,
+   *const c_void,
+   *const u8,
+   usize,
+   *const u8,
+   usize,
+   *const c_void,
+   usize,
+);
+
+static NOTIFY_OBSERVERS: OnceLock<NotifyObserversFn> = OnceLock::new();
+
 // a frame queued while no socket is open must not land on the next one's
 // handshake
 const FRAME_TTL: Duration = Duration::from_secs(10);
@@ -347,6 +361,107 @@ unsafe extern "C" fn start_send_detour(
 
    // SAFETY: forwards to original SocketSink::start_send with the original or rewritten message.
    unsafe { (installed.start_send)(sret, this, item) }
+}
+
+/// Hooks `libdiscord`'s per-event dispatch observer fan-out.
+///
+/// Gateway rewrites that drop or replace an event also apply to notifications,
+/// sounds, and other subscribers outside the reducer registry.
+pub fn install_observers(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let found = match crate::located::get("gateway::dispatch_observers", || {
+      gateway::dispatch_observers(ix)
+   }) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("dispatch observers: {err}");
+         return;
+      },
+   };
+   // SAFETY: runs before Discord's threads reach `found.func`; the locator
+   // verified the 9-argument ABI matching `NotifyObserversFn`.
+   if let Some(original) = unsafe {
+      crate::hook::<NotifyObserversFn>(
+         image,
+         found.func,
+         notify_observers_detour as *const () as usize,
+         "dispatch_observers",
+      )
+   } {
+      let _ = NOTIFY_OBSERVERS.set(original);
+      log::info!(
+         "dispatch observers: hooked @ {:#x} ({} args)",
+         found.func,
+         found.arity
+      );
+   }
+}
+
+unsafe extern "C" fn notify_observers_detour(
+   subs_ptr: *const c_void,
+   subs_len: usize,
+   store: *const c_void,
+   event_ptr: *const u8,
+   event_len: usize,
+   data_ptr: *const u8,
+   data_len: usize,
+   effects_ptr: *const c_void,
+   effects_len: usize,
+) {
+   let Some(&original) = NOTIFY_OBSERVERS.get() else {
+      return;
+   };
+   let action = panic::catch_unwind(AssertUnwindSafe(|| {
+      if event_ptr.is_null() {
+         return phoenix_runtime::gateway::ObserverAction::Pass;
+      }
+      // SAFETY: Discord passes a live `&str` slice for the gateway event name.
+      let bytes = unsafe { std::slice::from_raw_parts(event_ptr, event_len) };
+      std::str::from_utf8(bytes).map_or(
+         phoenix_runtime::gateway::ObserverAction::Pass,
+         phoenix_runtime::gateway::take_observer_action,
+      )
+   }))
+   .unwrap_or_else(|_| {
+      log::error!("dispatch observers: detour panicked");
+      phoenix_runtime::gateway::ObserverAction::Pass
+   });
+
+   match action {
+      phoenix_runtime::gateway::ObserverAction::Drop => {},
+      phoenix_runtime::gateway::ObserverAction::Replace(json) => {
+         // SAFETY: `json` stays alive for the duration of the call; all other
+         // borrowed slice arguments are forwarded unchanged.
+         unsafe {
+            original(
+               subs_ptr,
+               subs_len,
+               store,
+               event_ptr,
+               event_len,
+               json.as_ptr(),
+               json.len(),
+               effects_ptr,
+               effects_len,
+            );
+         }
+      },
+      phoenix_runtime::gateway::ObserverAction::Pass => {
+         // SAFETY: forwards Discord's original borrowed arguments unchanged.
+         unsafe {
+            original(
+               subs_ptr,
+               subs_len,
+               store,
+               event_ptr,
+               event_len,
+               data_ptr,
+               data_len,
+               effects_ptr,
+               effects_len,
+            );
+         }
+      },
+   }
 }
 
 unsafe fn free_host_vec(vec: &mut RawVec, installed: &Installed) {

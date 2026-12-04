@@ -322,6 +322,11 @@ fn check(
             }),
          );
          report(
+            "dispatch observers",
+            locate::gateway::dispatch_observers(ix)
+               .map(|obs| format!("{} ({} args)", at(obs.func), obs.arity)),
+         );
+         report(
             "host allocator",
             match http
                .as_ref()
@@ -504,6 +509,11 @@ fn check(
                   .collect::<Vec<_>>()
                   .join(", ")
             }),
+         );
+         report(
+            "dispatch observers",
+            locate::gateway::dispatch_observers(ix)
+               .map(|obs| format!("{} ({} args)", at(obs.func), obs.arity)),
          );
          let gpui = locate::gpui::gpui(ix);
          report(

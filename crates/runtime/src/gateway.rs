@@ -127,6 +127,38 @@ pub enum SendAction {
    Replace(String),
 }
 
+/// How the last gateway reducer rewrite on this thread resolved.
+///
+/// Platforms hooking `libdiscord`'s downstream dispatch observers consume this
+/// to mirror `Drop` and `Replace` to notifications, sounds, and other
+/// subscribers.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub enum ObserverAction {
+   Pass,
+   Drop,
+   Replace(String),
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+thread_local! {
+   static LAST_OBSERVER_ACTION: std::cell::RefCell<Option<(String, ObserverAction)>> =
+      const { std::cell::RefCell::new(None) };
+}
+
+/// Consumes the rewrite outcome recorded by [`run_detour`] on this thread when
+/// it matches `event`.
+#[must_use]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn take_observer_action(event: &str) -> ObserverAction {
+   LAST_OBSERVER_ACTION.with_borrow_mut(|slot| {
+      match slot.take() {
+         Some((recorded, action)) if recorded == event => action,
+         _ => ObserverAction::Pass,
+      }
+   })
+}
+
 struct SendHook {
    id:     u64,
    plugin: String,
@@ -504,6 +536,8 @@ unsafe fn run_detour(
    ctx: *mut c_void,
    fallback: Option<GatewayHandler>,
 ) -> HandlerResult {
+   #[cfg(not(any(target_os = "android", target_os = "ios")))]
+   LAST_OBSERVER_ACTION.with_borrow_mut(|slot| *slot = None);
    let gateway = GATEWAY
       .get()
       .expect("slots point here only after GATEWAY is set");
@@ -554,11 +588,18 @@ unsafe fn run_detour(
    let (before, parsed) = before_all(state, id, name, data);
    let (result, data) = match &before {
       Before::Drop => {
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+         LAST_OBSERVER_ACTION
+            .with_borrow_mut(|slot| *slot = Some((name.to_owned(), ObserverAction::Drop)));
          HANDLING.set(None);
          return HandlerResult::ok(gateway.ok);
       },
       Before::Keep => (call(event), data),
       Before::Replace(json) => {
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+         LAST_OBSERVER_ACTION.with_borrow_mut(|slot| {
+            *slot = Some((name.to_owned(), ObserverAction::Replace(json.clone())));
+         });
          let replaced = GatewayEvent {
             data: RawStr {
                ptr: json.as_ptr(),

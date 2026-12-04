@@ -760,10 +760,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "wheel line height",
       families: DESKTOP,
       run:      |ix| {
-         if ix.image.format == phoenix_hook::image::Format::Elf {
-            wheel::wheel(ix).map(|found| format!("{found:x?}"))
-         } else {
+         if ix.image.format != phoenix_hook::image::Format::Elf {
             Ok(wheel::LINUX_ONLY.to_owned())
+         } else if ix.isa == crate::index::Isa::Aarch64 {
+            Ok(wheel::X86_ONLY.to_owned())
+         } else {
+            wheel::wheel(ix).map(|found| format!("{found:x?}"))
          }
       },
    },
