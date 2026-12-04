@@ -82,7 +82,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -103,11 +103,13 @@ jobs:
   build:
     needs: [ios, desktop, android]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -153,6 +155,16 @@ jobs:
       - run: nix develop --command node web/tools/bundle-plugins.ts
         env:
           ESBUILD: node_modules/.bin/esbuild
+      # Google Safe Browsing flagged the whole site for serving the unsigned
+      # Windows launchers, so until they are signed they ship as release assets
+      # only. version.json above keeps their CRCs.
+      - run: |
+          version=$(nix run nixpkgs#fq -- -r .workspace.package.version Cargo.toml)
+          gh release upload "v$version" --clobber --repo "$GITHUB_REPOSITORY" \
+            web/plugins/sunbird-windows-x86_64.exe web/plugins/sunbird-windows-aarch64.exe
+          rm web/plugins/sunbird-windows-*.exe
+        env:
+          GH_TOKEN: ${{ github.token }}
       - run: |
           mkdir -p dist
           touch dist/.nojekyll
