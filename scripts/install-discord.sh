@@ -88,6 +88,17 @@ if [ -n "$(ls -A "$dir" 2>/dev/null)" ] && [ ! -s "$dir/$stamp" ]; then
 fi
 installed=$(cat "$dir/$stamp" 2>/dev/null || true)
 
+# What Sunbird's Updater tab leaves beside the folder (scripts/sunbird-linux.sh),
+# removed only when it carries the marker: a staged build would otherwise
+# replace a fresh install on the next start.
+clear_staged() {
+   for leftover in "$dir.update" "$dir.old"; do
+      if [ -n "$(find "$leftover" -maxdepth 2 -name "$stamp" -print 2>/dev/null | head -n 1)" ]; then
+         rm -rf "$leftover"
+      fi
+   done
+}
+
 # Runs Sunbird's installer for this OS. Fetched whole first, so a failed
 # download is an error instead of an empty script that does nothing.
 sunbird_sh() {
@@ -99,6 +110,7 @@ sunbird_sh() {
 if [ -n "$uninstall" ]; then
    if [ -n "$installed" ]; then
       rm -rf "$dir"
+      clear_staged
       echo "Removed Discord $installed from $dir"
    else
       echo "Discord isn't installed in $dir"
@@ -240,6 +252,7 @@ fi
 
 echo "Unpacking..."
 rm -rf "$dir"
+clear_staged
 mkdir -p "$dir"
 unbrotli <"$package" | tar -x -C "$dir" --strip-components=1 files
 echo "$version" >"$dir/$stamp"
