@@ -66,6 +66,7 @@ const DEVELOPER: &str = "@toxin.zero - User ID: 328064462412316676";
 const STORAGE_BACKUP: &str = "latestBackup";
 const SERVER_LOOKUP_URL: &str = "https://discorder.tools/discord-server-id-lookup/";
 const STORE_ROW_LIMIT: usize = 10_000;
+const FRECENCY_SETTINGS_TYPE: u64 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -75,7 +76,6 @@ enum Hook {
    CopyJson,
    CopyTxt,
    ServerLookup,
-   Ready,
    SettingsUpdate,
 }
 
@@ -661,7 +661,7 @@ fn retained_status(
 
 fn capture_favorite_gifs(account_id: String, proto: &str) {
    match parse_favorite_gifs_proto(proto) {
-      Ok(gifs) => {
+      Ok(Some(gifs)) => {
          STATE.with_borrow_mut(|state| {
             state.favorite_capture = Some(FavoriteCapture {
                account_id,
@@ -670,6 +670,9 @@ fn capture_favorite_gifs(account_id: String, proto: &str) {
             });
          });
       },
+      // A partial FrecencyUserSettings update can omit favorite_gifs.
+      // Omission means "not changed", not "the user's list is empty".
+      Ok(None) => {},
       Err(error) => {
          write(Level::Warn, &format!("{PLUGIN_NAME}: favorite GIF settings update was not accepted: {error}"));
       },
@@ -1016,14 +1019,24 @@ fn lookup_server_by_id() {
 }
 
 fn define_plugin_settings() {
-   define_settings(&[SettingSpec {
-      key: "serverIdLookup".to_owned(),
-      title: "Rejoining a server with its ID".to_owned(),
-      description: Some(format!(
-         "MissMeNot saves server names and IDs from Sunbird's local cache, not invitations. To look up a server using its ID, try {SERVER_LOOKUP_URL}. A lookup cannot bypass private-server access requirements or bans."
-      )),
-      kind: SettingKind::Button(Some(Icon::Mana("BrowserLink".to_owned()))),
-   }]);
+   define_settings(&[
+      SettingSpec {
+         key: "openBackup".to_owned(),
+         title: "Open MissMeNot".to_owned(),
+         description: Some(
+            "Open the backup page, including scan and export actions. Use this entry if the header button is unavailable on your Sunbird build.".to_owned(),
+         ),
+         kind: SettingKind::Button(Some(Icon::Mana("Collection".to_owned()))),
+      },
+      SettingSpec {
+         key: "serverIdLookup".to_owned(),
+         title: "Rejoining a server with its ID".to_owned(),
+         description: Some(format!(
+            "MissMeNot saves server names and IDs from Sunbird's local cache, not invitations. To look up a server using its ID, try {SERVER_LOOKUP_URL}. A lookup cannot bypass private-server access requirements or bans."
+         )),
+         kind: SettingKind::Button(Some(Icon::Mana("BrowserLink".to_owned()))),
+      },
+   ]);
 }
 
 fn ui_stack(gap: Space, align: Align, wrap: bool) -> Stack {
@@ -1242,43 +1255,29 @@ fn create_header_button() -> Result<(), String> {
    Ok(())
 }
 
-fn capture_event_settings(tag: Hook, payload: &Payload) {
+fn capture_event_settings(payload: &Payload) {
    let json = payload.json();
-   let (event_account, proto) = match tag {
-      Hook::Ready => {
-         let id = json
-            .get("user")
-            .and_then(|user| user.get("id"))
-            .and_then(|id| value_snowflake(&id));
-         let proto = json.get("user_settings_proto").and_then(|value| value.text());
-         (id, proto)
-      },
-      Hook::SettingsUpdate => {
-         let settings = json.get("settings");
-         let is_proto = settings
-            .as_ref()
-            .and_then(|settings| settings.get("type"))
-            .and_then(|kind| value_u64(&kind)) == Some(1);
-         let proto = if is_proto {
-            settings.and_then(|settings| settings.get("proto")).and_then(|value| value.text())
-         } else {
-            None
-         };
-         (current_user().map(|id| id.to_string()), proto)
-      },
-      _ => return,
+   let Some(settings) = json.get("settings") else {
+      return;
    };
 
-   let Some(proto) = proto else {
-      return;
-   };
-   let active_id = current_user().map(|id| id.to_string());
-   let Some(account_id) = event_account.or(active_id.clone()) else {
-      return;
-   };
-   if active_id.as_deref().is_some_and(|active| active != account_id.as_str()) {
+   // Type 1 is PRELOADED_USER_SETTINGS. Favorite GIFs live in type 2, FRECENCY_AND_FAVORITES_SETTINGS.
+   let settings_type = settings
+      .get("type")
+      .and_then(|kind| value_u64(&kind));
+   if settings_type != Some(FRECENCY_SETTINGS_TYPE) {
       return;
    }
+
+   let Some(proto) = settings.get("proto").and_then(|value| value.text()) else {
+      return;
+   };
+   let Some(account_id) = current_user()
+      .and_then(|id| canonical_snowflake(&id.to_string()))
+   else {
+      return;
+   };
+
    capture_favorite_gifs(account_id, &proto);
 }
 
@@ -1308,10 +1307,6 @@ impl Plugin for MissMeNot {
          author: None,
       };
       let mut subscriptions = Vec::new();
-      // READY is exposed through the registry on Desktop, but not on every mobile build.
-      if let Ok(subscription) = subscribe(Hook::Ready.into(), Event::Ready.name(), filter) {
-         subscriptions.push(subscription);
-      }
       if let Ok(subscription) = subscribe(
          Hook::SettingsUpdate.into(),
          Event::UserSettingsProtoUpdate.name(),
@@ -1329,8 +1324,8 @@ impl Plugin for MissMeNot {
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
-      if matches!(tag, Hook::Ready | Hook::SettingsUpdate) {
-         capture_event_settings(tag, payload);
+      if tag == Hook::SettingsUpdate {
+         capture_event_settings(payload);
       }
    }
 
@@ -1353,20 +1348,29 @@ impl Plugin for MissMeNot {
          Hook::CopyJson => copy_json_backup(),
          Hook::CopyTxt => copy_txt_backup(),
          Hook::ServerLookup => lookup_server_by_id(),
-         Hook::PageRoot | Hook::Ready | Hook::SettingsUpdate => {},
+         Hook::PageRoot | Hook::SettingsUpdate => {},
       }
    }
 
    async fn setting_pressed(key: String) {
-      if key == "serverIdLookup" {
-         copy(SERVER_LOOKUP_URL);
-         toast("Discorder.tools server ID lookup URL copied to the clipboard.");
+      match key.as_str() {
+         "openBackup" => {
+            if let Err(error) = render_main_page() {
+               toast(&format!("Could not open MissMeNot: {error}"));
+               write(Level::Warn, &format!("{PLUGIN_NAME}: opening page from settings: {error}"));
+            }
+         },
+         "serverIdLookup" => {
+            copy(SERVER_LOOKUP_URL);
+            toast("Discorder.tools server ID lookup URL copied to the clipboard.");
+         },
+         _ => {},
       }
    }
 }
 
-// Discord serializes the user's favorite GIF map inside user_settings_proto.
-// This parser is only called for payloads already delivered by Sunbird's gateway.
+// Only type-2 FRECENCY_AND_FAVORITES_SETTINGS contains the favorite GIF map.
+// READY.user_settings_proto is type 1 (PRELOADED_USER_SETTINGS) and must not be passed to this parser. A partial type-2 update may omit favorite_gifs.
 enum ProtoValue {
    Varint,
    Bytes(Vec<u8>),
@@ -1502,38 +1506,47 @@ fn parse_favorite_gif_entry(bytes: &[u8]) -> Result<FavoriteGif, String> {
       .ok_or_else(|| "Favorite GIF map entry was missing its URL key".to_owned())
 }
 
-fn parse_favorite_gifs_proto(encoded: &str) -> Result<Vec<FavoriteGif>, String> {
+fn parse_favorite_gifs_proto(encoded: &str) -> Result<Option<Vec<FavoriteGif>>, String> {
    let decoded = decode_base64(encoded)?;
    let root = read_proto_fields(&decoded)?;
-   // FrecencyUserSettings.favorite_gifs is protobuf field 2. A missing
-   // repeated message field represents an empty favorite list in protobuf.
-   let mut favorite_block = None;
-   for field in root {
-      if field.number == 2 {
-         let ProtoValue::Bytes(bytes) = field.value else {
-            return Err("Favorite GIF settings field had an unexpected wire type".to_owned());
-         };
-         favorite_block = Some(bytes);
-         break;
-      }
-   }
-   let Some(favorite_block) = favorite_block else {
-      return Ok(Vec::new());
-   };
-   let favorite_fields = read_proto_fields(&favorite_block)?;
+   // FrecencyUserSettings.favorite_gifs is protobuf field 2. If the field is absent, this update did not touch favorite GIFs. Do not convert omission into an empty snapshot, or a partial settings update can erase good data.
+   let mut found_favorite_gifs = false;
+   let mut found_gif_map_entry = false;
    let mut gifs = Vec::new();
    let mut seen = HashSet::new();
-   for field in favorite_fields {
-      if field.number != 1 {
+
+   for field in root {
+      if field.number != 2 {
          continue;
       }
-      let ProtoValue::Bytes(entry) = field.value else {
-         return Err("Favorite GIF collection contained a malformed map entry".to_owned());
+      found_favorite_gifs = true;
+      let ProtoValue::Bytes(favorite_block) = field.value else {
+         return Err("Favorite GIF settings field had an unexpected wire type".to_owned());
       };
-      let gif = parse_favorite_gif_entry(&entry)?;
-      if seen.insert(gif.url.clone()) {
-         gifs.push(gif);
+
+      // Protobuf permits repeated occurrences of a singular embedded message; their fields merge, so collect every favorite map entry we encounter.
+      let favorite_fields = read_proto_fields(&favorite_block)?;
+      for favorite_field in favorite_fields {
+         if favorite_field.number != 1 {
+            continue;
+         }
+         found_gif_map_entry = true;
+         let ProtoValue::Bytes(entry) = favorite_field.value else {
+            return Err("Favorite GIF collection contained a malformed map entry".to_owned());
+         };
+         let gif = parse_favorite_gif_entry(&entry)?;
+         if seen.insert(gif.url.clone()) {
+            gifs.push(gif);
+         }
       }
    }
-   Ok(gifs)
+
+   // An embedded FavoriteGIFs block can carry only `hide_tooltip` (field 2) while leaving its `gifs` map untouched. Since an empty protobuf map is
+   // indistinguishable from an omitted map in a partial update, only treat a payload containing at least one map entry as a new snapshot. This favors
+   // retaining the last known list over accidentally erasing it.
+   if found_favorite_gifs && found_gif_map_entry {
+      Ok(Some(gifs))
+   } else {
+      Ok(None)
+   }
 }
