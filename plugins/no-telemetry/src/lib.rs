@@ -1,6 +1,12 @@
-use std::cell::RefCell;
+use std::{
+   cell::RefCell,
+   collections::BTreeMap,
+};
 
-use exports::sunbird::plugin::discord_write_handler::RequestVerdict;
+use exports::sunbird::plugin::{
+   discord_write_handler::RequestVerdict,
+   ui_handler::Event,
+};
 use sunbird::plugin::{
    discord::{
       Endpoint,
@@ -12,68 +18,736 @@ use sunbird::plugin::{
    },
    discord_write::intercept_requests,
    entities::Body,
+   host::{
+      defer,
+      now,
+   },
+   settings::{
+      self,
+      Kind,
+      Spec,
+      SwitchSpec,
+      Value as SettingValue,
+   },
+   storage,
+   types::Place,
+   ui::{
+      Align,
+      Button,
+      ButtonStyle,
+      Component,
+      Mounted,
+      Node,
+      Scroll,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
+      copy,
+      open_page,
+      toast,
+   },
 };
 
-#[derive(sunbird_sdk::Settings)]
-struct Options {
-   #[setting(
-      key = "science",
-      title = "Block analytics events",
-      description = "POST /science, Discord's batched usage events",
-      default = true
-   )]
-   science: bool,
-   #[setting(
-      key = "metrics",
-      title = "Block client metrics",
-      description = "POST /metrics/v2, performance and error counters",
-      default = true
-   )]
-   metrics: bool,
-}
+const STATS_KEY: &str = "blocked-history-v1";
+const MAX_HISTORY_ENTRIES: usize = 1_000;
+
+const SETTING_BLOCK_ALL: &str = "blockAllTelemetry";
+const SETTING_BADGE_COMPATIBILITY: &str = "allowBadgeTelemetry";
+const SETTING_NOTIFY: &str = "notifyBlockedRequests";
+const SETTING_KEEP_STATS: &str = "keepStatistics";
+const SETTING_SHOW_REPORT: &str = "showDetailedReport";
+const SETTING_RESET_STATS: &str = "resetStatistics";
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
    Science,
    Metrics,
+   Track,
+   Telemetry,
+   Analytics,
+   GameDetection,
+   ReportPage,
+   ReportCopy,
+   ReportRefresh,
+}
+
+#[derive(Clone, Copy)]
+struct RouteInfo {
+   tag: Hook,
+   key: &'static str,
+   method: Method,
+   path: &'static str,
+   title: &'static str,
+   badge_related: bool,
+}
+
+const ROUTES: [RouteInfo; 6] = [
+   RouteInfo {
+      tag: Hook::Science,
+      key: "science",
+      method: Method::Post,
+      path: "/science",
+      title: "Discord analytics events",
+      badge_related: true,
+   },
+   RouteInfo {
+      tag: Hook::Metrics,
+      key: "metrics",
+      method: Method::Post,
+      path: "/metrics",
+      title: "Client metrics",
+      badge_related: false,
+   },
+   RouteInfo {
+      tag: Hook::Track,
+      key: "track",
+      method: Method::Post,
+      path: "/track",
+      title: "Legacy tracking events",
+      badge_related: false,
+   },
+   RouteInfo {
+      tag: Hook::Telemetry,
+      key: "telemetry",
+      method: Method::Post,
+      path: "/telemetry",
+      title: "Additional telemetry",
+      badge_related: false,
+   },
+   RouteInfo {
+      tag: Hook::Analytics,
+      key: "analytics",
+      method: Method::Post,
+      path: "/analytics",
+      title: "Additional analytics",
+      badge_related: false,
+   },
+   RouteInfo {
+      tag: Hook::GameDetection,
+      key: "gameDetection",
+      method: Method::Get,
+      path: "/applications/detectable",
+      title: "Game-detection catalogue",
+      badge_related: true,
+   },
+];
+
+#[derive(Clone, Copy)]
+struct Options {
+   block_all_telemetry: bool,
+   allow_badge_telemetry: bool,
+   notify_blocked_requests: bool,
+   keep_statistics: bool,
+}
+
+impl Options {
+   fn load() -> Self {
+      Self {
+         block_all_telemetry: read_switch(SETTING_BLOCK_ALL, true),
+         allow_badge_telemetry: read_switch(SETTING_BADGE_COMPATIBILITY, false),
+         notify_blocked_requests: read_switch(SETTING_NOTIFY, false),
+         keep_statistics: read_switch(SETTING_KEEP_STATS, false),
+      }
+   }
+}
+
+fn read_switch(key: &str, default: bool) -> bool {
+   match settings::get(key) {
+      SettingValue::Switch(value) => value,
+      _ => default,
+   }
+}
+
+fn define_settings() {
+   settings::define(&[
+      switch_setting(
+         SETTING_BLOCK_ALL,
+         "Block all Telemetry",
+         "Blocks every telemetry endpoint monitored by this plugin. Enabled by default.",
+         true,
+      ),
+      switch_setting(
+         SETTING_BADGE_COMPATIBILITY,
+         "Allow Telemetry necessary for badge progression",
+         "Allows POST /science and GET /applications/detectable while keeping other monitored telemetry blocked. This may help Game Time / Game Variety progression, but is not guaranteed.",
+         false,
+      ),
+      switch_setting(
+         SETTING_NOTIFY,
+         "Receive a toast when a request gets blocked",
+         "Shows a detailed Phoenix toast for each blocked request, including its endpoint, timestamp and payload size.",
+         false,
+      ),
+      Spec {
+         key: SETTING_SHOW_REPORT.to_owned(),
+         title: "Show Detailed Report".to_owned(),
+         description: Some(
+            "Opens a page with the blocked-request history, timestamps and endpoint statistics. The page includes a copy button."
+               .to_owned(),
+         ),
+         kind: Kind::Button(None),
+      },
+      switch_setting(
+         SETTING_KEEP_STATS,
+         "Keep statistics after restart",
+         "Saves the blocked-request history and counters locally so they are restored when Phoenix starts again. Disabled by default.",
+         false,
+      ),
+      Spec {
+         key: SETTING_RESET_STATS.to_owned(),
+         title: "Reset Statistics".to_owned(),
+         description: Some(
+            "Deletes the blocked-request history and resets every counter to zero. This also clears the saved history when persistence is enabled."
+               .to_owned(),
+         ),
+         kind: Kind::Button(None),
+      },
+   ]);
+}
+
+fn switch_setting(key: &str, title: &str, description: &str, default: bool) -> Spec {
+   Spec {
+      key: key.to_owned(),
+      title: title.to_owned(),
+      description: Some(description.to_owned()),
+      kind: Kind::Switch(SwitchSpec {
+         default,
+         holds: None,
+      }),
+   }
+}
+
+#[derive(Clone, Default, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+struct BlockedRequest {
+   #[json(default)]
+   timestamp_ms: u64,
+   #[json(default)]
+   method: String,
+   #[json(default)]
+   path: String,
+   #[json(default)]
+   route_key: String,
+   #[json(default)]
+   title: String,
+   #[json(default)]
+   body_bytes: u64,
+}
+
+#[derive(Clone, Default, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+struct Statistics {
+   #[json(default)]
+   total_blocked: u64,
+   #[json(default)]
+   started_at_ms: u64,
+   #[json(default)]
+   route_counts: BTreeMap<String, u64>,
+   #[json(default)]
+   history: Vec<BlockedRequest>,
+}
+
+impl Statistics {
+   fn fresh() -> Self {
+      let mut stats = Self {
+         started_at_ms: now(),
+         ..Self::default()
+      };
+      stats.ensure_routes();
+      stats
+   }
+
+   fn ensure_routes(&mut self) {
+      for route in ROUTES {
+         self.route_counts.entry(route.key.to_owned()).or_insert(0);
+      }
+      if self.started_at_ms == 0 {
+         self.started_at_ms = now();
+      }
+   }
+}
+
+struct ReportPage {
+   _root: Node,
+   _actions: Node,
+   _copy_button: Node,
+   _refresh_button: Node,
+   _scroll: Node,
+   report_text: Node,
+   _mounted: Mounted,
 }
 
 thread_local! {
-   static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   static STATISTICS: RefCell<Statistics> = RefCell::new(Statistics::fresh());
+   static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   static REPORT_PAGE: RefCell<Option<ReportPage>> = const { RefCell::new(None) };
+}
+
+fn route_for_tag(tag: Hook) -> Option<RouteInfo> {
+   match tag {
+      Hook::Science => Some(ROUTES[0]),
+      Hook::Metrics => Some(ROUTES[1]),
+      Hook::Track => Some(ROUTES[2]),
+      Hook::Telemetry => Some(ROUTES[3]),
+      Hook::Analytics => Some(ROUTES[4]),
+      Hook::GameDetection => Some(ROUTES[5]),
+      Hook::ReportPage | Hook::ReportCopy | Hook::ReportRefresh => None,
+   }
+}
+
+fn method_name(method: Method) -> &'static str {
+   match method {
+      Method::Get => "GET",
+      Method::Post => "POST",
+      Method::Put => "PUT",
+      Method::Patch => "PATCH",
+      Method::Delete => "DELETE",
+   }
+}
+
+fn bare_path(path: &str) -> &str {
+   path.split(['?', '#']).next().unwrap_or(path)
+}
+
+fn same_method(left: Method, right: Method) -> bool {
+   matches!(
+      (left, right),
+      (Method::Get, Method::Get)
+         | (Method::Post, Method::Post)
+         | (Method::Put, Method::Put)
+         | (Method::Patch, Method::Patch)
+         | (Method::Delete, Method::Delete)
+   )
+}
+
+fn request_matches(route: RouteInfo, request: &Request) -> bool {
+   if !same_method(route.method, request.method) {
+      return false;
+   }
+
+   let path = bare_path(&request.path);
+   path == route.path || path.strip_suffix('/').is_some_and(|trimmed| trimmed == route.path)
+}
+
+fn should_block(options: Options, route: RouteInfo) -> bool {
+   options.block_all_telemetry
+      && !(options.allow_badge_telemetry && route.badge_related)
+}
+
+fn body_size(body: &Body) -> u64 {
+   body.text().map_or(0, |text| text.len() as u64)
+}
+
+fn format_size(bytes: u64) -> String {
+   if bytes < 1024 {
+      format!("{bytes} B")
+   } else if bytes < 1024 * 1024 {
+      format!("{:.1} KB", bytes as f64 / 1024.0)
+   } else if bytes < 1024 * 1024 * 1024 {
+      format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+   } else {
+      format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+   }
+}
+
+/// Formats the host's Unix-millisecond timestamp as an unambiguous UTC time.
+fn format_timestamp(timestamp_ms: u64) -> String {
+   let total_seconds = timestamp_ms / 1_000;
+   let days = (total_seconds / 86_400) as i64;
+   let seconds_in_day = total_seconds % 86_400;
+
+   // Civil date from days since the Unix epoch (Gregorian calendar).
+   let z = days + 719_468;
+   let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+   let day_of_era = z - era * 146_097;
+   let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524
+      - day_of_era / 146_096)
+      / 365;
+   let mut year = year_of_era + era * 400;
+   let day_of_year = day_of_era
+      - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+   let month_prime = (5 * day_of_year + 2) / 153;
+   let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+   let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+   year += i64::from(month <= 2);
+
+   let hour = seconds_in_day / 3_600;
+   let minute = (seconds_in_day % 3_600) / 60;
+   let second = seconds_in_day % 60;
+
+   format!(
+      "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC"
+   )
+}
+
+fn record_block(route: RouteInfo, bytes: u64, options: Options) -> u64 {
+   let timestamp_ms = now();
+   let entry = BlockedRequest {
+      timestamp_ms,
+      method: method_name(route.method).to_owned(),
+      path: route.path.to_owned(),
+      route_key: route.key.to_owned(),
+      title: route.title.to_owned(),
+      body_bytes: bytes,
+   };
+
+   STATISTICS.with_borrow_mut(|stats| {
+      stats.total_blocked = stats.total_blocked.saturating_add(1);
+      let count = stats.route_counts.entry(route.key.to_owned()).or_insert(0);
+      *count = count.saturating_add(1);
+      stats.history.push(entry);
+      if stats.history.len() > MAX_HISTORY_ENTRIES {
+         let excess = stats.history.len() - MAX_HISTORY_ENTRIES;
+         stats.history.drain(0..excess);
+      }
+   });
+
+   if options.keep_statistics {
+      save_statistics();
+   }
+
+   timestamp_ms
+}
+
+fn save_statistics() {
+   if !Options::load().keep_statistics {
+      return;
+   }
+
+   let json = STATISTICS.with_borrow(|stats| stats.to_json());
+   let _ = storage::set(STATS_KEY, &json);
+}
+
+fn load_statistics(options: Options) {
+   let mut loaded = if options.keep_statistics {
+      storage::get(STATS_KEY)
+         .and_then(|json| Statistics::parse(&json))
+         .unwrap_or_else(Statistics::fresh)
+   } else {
+      storage::delete(STATS_KEY);
+      Statistics::fresh()
+   };
+
+   loaded.ensure_routes();
+   STATISTICS.with_borrow_mut(|stats| *stats = loaded);
+}
+
+fn reset_statistics() {
+   STATISTICS.with_borrow_mut(|stats| *stats = Statistics::fresh());
+   if Options::load().keep_statistics {
+      save_statistics();
+   } else {
+      storage::delete(STATS_KEY);
+   }
+}
+
+fn current_route_action(options: Options, route: RouteInfo) -> &'static str {
+   if !options.block_all_telemetry {
+      "Allowed — telemetry protection is disabled"
+   } else if options.allow_badge_telemetry && route.badge_related {
+      "Allowed — badge compatibility exception"
+   } else {
+      "Blocked — telemetry protection is enabled"
+   }
+}
+
+fn build_report() -> String {
+   let stats = STATISTICS.with_borrow(|current| current.clone());
+   let options = Options::load();
+   let oldest_omitted = stats
+      .total_blocked
+      .saturating_sub(stats.history.len() as u64);
+
+   let mut report = format!(
+      "NO TELEMETRY — DETAILED REPORT\n\
+       Generated: {}\n\
+       Statistics started: {}\n\
+       Protection: {}\n\
+       Badge compatibility: {}\n\
+       Notifications: {}\n\
+       Persistence: {}\n\
+       \nSUMMARY\n\
+       Total blocked requests: {}\n\
+       History entries retained: {} / {}\n\
+       Older events no longer in detailed history: {}\n\
+       \nENDPOINT STATISTICS\n",
+      format_timestamp(now()),
+      format_timestamp(stats.started_at_ms),
+      if options.block_all_telemetry { "ON" } else { "OFF" },
+      if options.allow_badge_telemetry { "ON — badge-related routes are allowed" } else { "OFF" },
+      if options.notify_blocked_requests { "ON" } else { "OFF" },
+      if options.keep_statistics { "ON — saved locally" } else { "OFF — session only" },
+      stats.total_blocked,
+      stats.history.len(),
+      MAX_HISTORY_ENTRIES,
+      oldest_omitted,
+   );
+
+   for route in ROUTES {
+      let count = stats.route_counts.get(route.key).copied().unwrap_or(0);
+      report.push_str(&format!(
+         "\n{} {} — {}\nBlocked total: {}\nCurrent rule: {}\n",
+         method_name(route.method),
+         route.path,
+         route.title,
+         count,
+         current_route_action(options, route),
+      ));
+   }
+
+   report.push_str("\nBLOCKED REQUEST HISTORY (newest first)\n");
+   if stats.history.is_empty() {
+      report.push_str("No telemetry requests have been blocked yet.\n");
+   } else {
+      for (index, entry) in stats.history.iter().rev().enumerate() {
+         report.push_str(&format!(
+            "\n#{:04} | {}\n{} {} — {}\nPayload size: {}\nAction: DROPPED before transmission\n",
+            index + 1,
+            format_timestamp(entry.timestamp_ms),
+            entry.method,
+            entry.path,
+            entry.title,
+            format_size(entry.body_bytes),
+         ));
+      }
+   }
+
+   report.push_str(
+      "\nPRIVACY AND COVERAGE\n\
+       The history stores only fixed endpoint names, method, timestamp and readable payload size. It does not store request bodies, query strings, dynamic paths, headers, cookies or tokens. The detailed history keeps the latest 1,000 blocked requests; aggregate counters continue increasing. This is a targeted REST API filter, not a complete network firewall, and does not cover every WebSocket/gateway event, native diagnostic, crash report or other network destination.\n\
+       \nBADGE COMPATIBILITY\n\
+       The compatibility option allows all POST /science events and GET /applications/detectable. Discord does not document a dedicated Game Time / Game Variety reporting endpoint, so this broad exception may also allow unrelated analytics and is not guaranteed to enable badge progression.\n",
+   );
+
+   report
+}
+
+fn open_report_page() -> Result<(), String> {
+   // Replace an earlier report page rather than accumulating multiple pages.
+   REPORT_PAGE.with_borrow_mut(|page| *page = None);
+
+   let root = Node::create(
+      Hook::ReportPage.into(),
+      &Component::Column(Stack {
+         gap: Space::Md,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   )
+   .map_err(|error| error.name().to_owned())?;
+
+   let actions = Node::create(
+      Hook::ReportPage.into(),
+      &Component::Row(Stack {
+         gap: Space::Sm,
+         align: Align::Center,
+         wrap: true,
+      }),
+   )
+   .map_err(|error| error.name().to_owned())?;
+
+   let copy_button = Node::create(
+      Hook::ReportCopy.into(),
+      &Component::Button(Button {
+         label: "Copy history".to_owned(),
+         icon: None,
+         style: ButtonStyle::Primary,
+         active: false,
+         disabled: false,
+      }),
+   )
+   .map_err(|error| error.name().to_owned())?;
+
+   let refresh_button = Node::create(
+      Hook::ReportRefresh.into(),
+      &Component::Button(Button {
+         label: "Refresh report".to_owned(),
+         icon: None,
+         style: ButtonStyle::Secondary,
+         active: false,
+         disabled: false,
+      }),
+   )
+   .map_err(|error| error.name().to_owned())?;
+
+   let scroll = Node::create(
+      Hook::ReportPage.into(),
+      &Component::Scroll(Scroll {
+         max_height: Some(760),
+         columns: 1,
+      }),
+   )
+   .map_err(|error| error.name().to_owned())?;
+
+   let report_text = Node::create(
+      Hook::ReportPage.into(),
+      &Component::Text(Text {
+         value: build_report(),
+         style: TextStyle::Code,
+         color: None,
+      }),
+   )
+   .map_err(|error| error.name().to_owned())?;
+
+   actions.insert(&copy_button, None);
+   actions.insert(&refresh_button, None);
+   scroll.insert(&report_text, None);
+   root.insert(&actions, None);
+   root.insert(&scroll, None);
+
+   let mounted = open_page("No Telemetry — Detailed Report", &root)
+      .map_err(|error| error.name().to_owned())?;
+
+   REPORT_PAGE.with_borrow_mut(|page| {
+      *page = Some(ReportPage {
+         _root: root,
+         _actions: actions,
+         _copy_button: copy_button,
+         _refresh_button: refresh_button,
+         _scroll: scroll,
+         report_text,
+         _mounted: mounted,
+      });
+   });
+
+   Ok(())
+}
+
+fn refresh_report_page() {
+   let component = Component::Text(Text {
+      value: build_report(),
+      style: TextStyle::Code,
+      color: None,
+   });
+
+   REPORT_PAGE.with_borrow(|page| {
+      if let Some(page) = page {
+         let _ = page.report_text.update(&component);
+      }
+   });
+}
+
+fn notify_blocked(route: RouteInfo, payload_bytes: u64) {
+   toast(&format!(
+      "No Telemetry — REQUEST BLOCKED\n{} {}\n{}\nTime: {}\nPayload size: {}\nAction: dropped before transmission",
+      method_name(route.method),
+      route.path,
+      route.title,
+      format_timestamp(now()),
+      format_size(payload_bytes),
+   ));
+}
+
+fn register_route(route: RouteInfo) -> Interceptor {
+   let filter = Route {
+      method: Some(route.method),
+      endpoint: Endpoint::Path(Pattern {
+         prefix: route.path.to_owned(),
+         suffix: None,
+      }),
+   };
+
+   intercept_requests(route.tag.into(), &filter)
+}
+
+fn handle_request(route: RouteInfo, request: Request, body: &Body) -> RequestVerdict {
+   if !request_matches(route, &request) {
+      return RequestVerdict::Keep;
+   }
+
+   let options = Options::load();
+   if !should_block(options, route) {
+      return RequestVerdict::Keep;
+   }
+
+   let bytes = body_size(body);
+   record_block(route, bytes, options);
+
+   if options.notify_blocked_requests {
+      // The deferred callback displays the toast outside the synchronous network hook.
+      defer(route.tag.into(), bytes);
+   }
+
+   RequestVerdict::Drop
 }
 
 struct NoTelemetry;
 
 #[sunbird_sdk::plugin(
    tags: Hook,
-   settings: Options,
    grants: [discord_write],
-   description: "Blocks Discord's analytics events and client metrics",
-   version: "0.1.0",
+   description: "Blocks monitored Discord telemetry by default and records a local request history",
+   version: "1.5.1",
    author: "Toxin.Zero, Fluxenite",
 )]
 impl Plugin for NoTelemetry {
    async fn init() -> Result<(), String> {
-      let hooks = [(Hook::Science, "/science"), (Hook::Metrics, "/metrics/v2")]
-         .map(|(hook, path)| {
-            intercept_requests(hook.into(), &Route {
-               method:   Some(Method::Post),
-               endpoint: Endpoint::Path(Pattern {
-                  prefix: path.to_owned(),
-                  suffix: None,
-               }),
-            })
-         });
-      HOOKS.set(hooks.into());
+      define_settings();
+      let options = Options::load();
+      load_statistics(options);
+
+      let interceptors = ROUTES
+         .iter()
+         .copied()
+         .map(register_route)
+         .collect();
+      INTERCEPTORS.with_borrow_mut(|slot| *slot = interceptors);
+
       Ok(())
    }
 
-   fn discord_request(tag: Hook, _request: Request, _body: &Body) -> RequestVerdict {
-      let options = Options::load();
-      let block = match tag {
-         Hook::Science => options.science,
-         Hook::Metrics => options.metrics,
+   fn discord_request(tag: Hook, request: Request, body: &Body) -> RequestVerdict {
+      let Some(route) = route_for_tag(tag) else {
+         return RequestVerdict::Keep;
       };
-      if block { RequestVerdict::Drop } else { RequestVerdict::Keep }
+      handle_request(route, request, body)
+   }
+
+   async fn deferred(tag: Hook, payload_bytes: u64) {
+      if let Some(route) = route_for_tag(tag) {
+         notify_blocked(route, payload_bytes);
+      }
+   }
+
+   async fn setting_changed(key: String, _value: SettingValue) {
+      if key == SETTING_KEEP_STATS {
+         if Options::load().keep_statistics {
+            save_statistics();
+         } else {
+            storage::delete(STATS_KEY);
+         }
+      }
+   }
+
+   async fn setting_pressed(key: String) {
+      match key.as_str() {
+         SETTING_SHOW_REPORT => {
+            match open_report_page() {
+               Ok(()) => toast("No Telemetry: detailed report opened"),
+               Err(error) => toast(&format!("No Telemetry: could not open report ({error})")),
+            }
+         },
+         SETTING_RESET_STATS => {
+            reset_statistics();
+            toast("No Telemetry: history deleted and all statistics reset to zero");
+         },
+         _ => {},
+      }
+   }
+
+   async fn ui_event(tag: Hook, event: Event, _place: Place) {
+      match (tag, event) {
+         (Hook::ReportCopy, Event::Press) => {
+            copy(&build_report());
+            toast("No Telemetry: detailed history copied to clipboard");
+         },
+         (Hook::ReportRefresh, Event::Press) => {
+            refresh_report_page();
+            toast("No Telemetry: report refreshed");
+         },
+         (Hook::ReportPage, Event::Dismissed) => {
+            REPORT_PAGE.with_borrow_mut(|page| *page = None);
+         },
+         _ => {},
+      }
    }
 }
