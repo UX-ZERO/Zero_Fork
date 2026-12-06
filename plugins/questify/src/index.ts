@@ -248,28 +248,52 @@ function status(quest: QuestInfo): string {
   return "open";
 }
 
-function list(): string {
-  if (latest.length === 0) return "No quests yet. Open the quests page once so the app fetches them.";
+/** Discord cuts messages at 2000 characters, so a long list goes out in parts. */
+const PART = 1800;
+/** Without `all`, the list stops here. */
+const SHOWN = 12;
+
+function line(quest: QuestInfo, skip: Set<string>): string {
+  const parts = [
+    quest.name,
+    rewardLabel(quest),
+    quest.tasks.join(", ").toLowerCase().replaceAll("_", " "),
+    status(quest),
+    quest.expiresAt === null ? "" : `until ${day(quest.expiresAt)}`,
+    skip.has(quest.id) ? "ignored" : "",
+    quest.id,
+  ];
+  return `• ${parts.filter(Boolean).join(" · ")}`;
+}
+
+/** The quests as messages: the open ones, soonest to end first, unless `all`. */
+function list(all: boolean): string[] {
+  if (latest.length === 0) return ["No quests yet. Open the quests page once so the app fetches them."];
   const skip = ignored();
-  return latest
-    .map((quest) => {
-      const parts = [
-        quest.name,
-        rewardLabel(quest),
-        quest.tasks.join(", ").toLowerCase().replaceAll("_", " "),
-        status(quest),
-        quest.expiresAt === null ? "" : `until ${day(quest.expiresAt)}`,
-        skip.has(quest.id) ? "ignored" : "",
-        quest.id,
-      ];
-      return `• ${parts.filter(Boolean).join(" · ")}`;
-    })
-    .join("\n");
+  const wanted = all ? latest : latest.filter((quest) => !quest.claimed && status(quest) !== "expired");
+  const sorted = [...wanted].sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
+  const shown = all ? sorted : sorted.slice(0, SHOWN);
+  const lines = shown.map((quest) => line(quest, skip));
+  if (!all && sorted.length > shown.length) {
+    lines.push(`${sorted.length - shown.length} more open quests, /quests all lists every one`);
+  }
+  if (lines.length === 0) lines.push("No open quests, /quests all lists every one");
+  const parts: string[] = [];
+  let current = "";
+  for (const text of lines) {
+    if (current && current.length + text.length + 1 > PART) {
+      parts.push(current);
+      current = "";
+    }
+    current += (current ? "\n" : "") + text;
+  }
+  if (current) parts.push(current);
+  return parts;
 }
 
 phoenix.commands.register({
   name: "quests",
-  description: "Lists your quests. /quests ignore <id> and /quests unignore <id> hide or show one",
+  description: "Lists your open quests, or all of them with /quests all. ignore <id> and unignore <id> hide or show one",
   execute(args, ctx) {
     const [verb, id] = args.trim().split(/\s+/);
     if (verb === "ignore" || verb === "unignore") {
@@ -289,6 +313,6 @@ phoenix.commands.register({
       );
       return;
     }
-    ctx.reply(list());
+    for (const part of list(verb === "all")) ctx.reply(part);
   },
 });
