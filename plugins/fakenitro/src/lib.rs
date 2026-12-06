@@ -710,8 +710,11 @@ fn sticker_link(id: u64, sticker: &Sticker, options: &Options) -> String {
 /// emoji's `:name:` into its token itself after the send hook, by name, and
 /// would land inside a token put there. Links need whitespace around them to
 /// embed, one space between adjacent ones. A `:name:` shared by several servers
-/// picks the first one seen when none of them is usable here.
-fn link_emojis(text: &str, guild: Option<u64>) -> Option<String> {
+/// picks the first one seen when none of them is usable here. Until Phoenix has
+/// resolved the message box's picks (`resolved`), a shortcode only means a
+/// custom emoji when our picker put it there: a picked default emoji is also
+/// `:name:` then, and a custom one sharing its name would replace it.
+fn link_emojis(text: &str, guild: Option<u64>, resolved: bool) -> Option<String> {
    let options = Options::load();
    let rewritten = LIVE.with_borrow(|live| {
       let patterns = &live.as_ref()?.patterns;
@@ -726,10 +729,11 @@ fn link_emojis(text: &str, guild: Option<u64>) -> Option<String> {
                emoji
             } else {
                let name = group(whole, hit, 3)?;
-               let candidates = state.picked.get(name).map_or_else(
-                  || state.by_name.get(name).cloned().unwrap_or_default(),
-                  |id| vec![*id],
-               );
+               let candidates = match state.picked.get(name) {
+                  Some(id) => vec![*id],
+                  None if resolved => state.by_name.get(name).cloned().unwrap_or_default(),
+                  None => return None,
+               };
                let emojis = candidates
                   .iter()
                   .filter_map(|id| state.emojis.get(id))
@@ -1961,7 +1965,8 @@ impl Plugin for Fakenitro {
    }
 
    /// Sends and edits the composer hook missed, like a picked emoji the mirror
-   /// didn't see. Text the send hook already rewrote comes through unchanged.
+   /// didn't see, and shortcodes Phoenix left after resolving its picks. Text
+   /// the send hook already rewrote comes through unchanged.
    fn discord_request(tag: Hook, request: Request, body: &Body) -> RequestVerdict {
       if matches!(tag, Hook::SettingsProto) {
          remember_sent_theme(body);
@@ -1976,9 +1981,10 @@ impl Plugin for Fakenitro {
       let guild = request
          .channel
          .and_then(|channel| STATE.with_borrow(|state| state.channel_guild.get(&channel).copied()));
-      if let Some(linked) = link_emojis(&content, guild) {
+      if let Some(linked) = link_emojis(&content, guild, true) {
          let _ = message.set_content(&linked);
       }
+      STATE.with_borrow_mut(|state| state.picked.clear());
       RequestVerdict::Keep
    }
 
@@ -2019,7 +2025,10 @@ impl Plugin for Fakenitro {
          return messages_handler::Verdict::Keep;
       }
       let guild = STATE.with_borrow(|state| state.guild_of(&place));
-      link_emojis(&text, guild).map_or(
+      let linked = link_emojis(&text, guild, false);
+      // A pick means `:name:` for one message only.
+      STATE.with_borrow_mut(|state| state.picked.clear());
+      linked.map_or(
          messages_handler::Verdict::Keep,
          messages_handler::Verdict::Replace,
       )
