@@ -2,6 +2,8 @@
 //! every binary of its [`Family`], whatever the ISA.
 
 #[cfg(desktop_locators)]
+pub mod autocomplete;
+#[cfg(desktop_locators)]
 pub mod call_idle;
 #[cfg(desktop_locators)]
 pub mod build_expiry;
@@ -35,6 +37,8 @@ pub mod forward;
 pub mod frames;
 #[cfg(desktop_locators)]
 pub mod gateway;
+#[cfg(desktop_locators)]
+pub mod gif_menu;
 #[cfg(desktop_locators)]
 pub mod gif_picker;
 #[cfg(desktop_locators)]
@@ -552,6 +556,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "composer buttons",
       families: DESKTOP,
       run:      |ix| composer::composer_buttons(ix).map(|func| format!("{func:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "composer insertion",
+      families: DESKTOP,
+      run:      |ix| gpui::composer_input::locate(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1276,6 +1286,45 @@ pub const LOCATORS: &[Locator] = &[
          }
          let found = favorite_media::favorite_media(ix)?;
          Ok(format!("{:x?}", favorite_media::poster(ix, &found)?))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "gif menu",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = gif_menu::gif_menu(ix)?;
+         hookable(ix, found.build)?;
+         Ok(format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "gif item",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = gif_menu::gif_item(ix)?;
+         hookable(ix, found.clone)?;
+         Ok(format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "autocomplete",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = autocomplete::autocomplete(ix)?;
+         hookable(ix, found.build)?;
+         Ok(format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]

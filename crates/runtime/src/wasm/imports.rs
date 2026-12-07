@@ -84,7 +84,6 @@ use crate::{
             ui_handler::Event as UiEvent,
          },
          sunbird::plugin::{
-            commands,
             discord,
             discord_write,
             gateway,
@@ -1646,27 +1645,6 @@ impl<T: Send> native::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
-pub struct Command;
-
-impl commands::Host for Guest {
-   fn register(
-      &mut self,
-      _tag: u32,
-      _name: String,
-      _description: String,
-      _icon: Option<Icon>,
-   ) -> Result<Resource<Command>, commands::CommandError> {
-      Err(commands::CommandError::NotOnThisPlatform)
-   }
-}
-
-impl commands::HostCommand for Guest {
-   fn drop(&mut self, command: Resource<Command>) -> wasmtime::Result<()> {
-      self.table.delete(command)?;
-      Ok(())
-   }
-}
-
 /// Which mounted node a platform id belongs to.
 struct Mount {
    session: Weak<Session>,
@@ -2337,6 +2315,21 @@ impl ui::Host for Guest {
       action: ui::MenuAction,
    ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
       self.add_menu_row(tag, target, action)
+   }
+
+   fn add_gif_action(
+      &mut self,
+      tag: u32,
+      row: ui::Choice,
+   ) -> Result<Resource<crate::wasm::actions::GifAction>, ui::UiError> {
+      self.add_gif_action(tag, row)
+   }
+
+   fn add_completions(
+      &mut self,
+      rows: Vec<ui::Completion>,
+   ) -> Result<Resource<crate::wasm::completions::Completions>, ui::UiError> {
+      self.add_completions(rows)
    }
 
    fn current_place(&mut self) -> Place {

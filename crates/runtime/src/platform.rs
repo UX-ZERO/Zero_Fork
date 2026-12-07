@@ -444,6 +444,42 @@ pub struct WasmAction {
    pub target:      MenuTarget,
 }
 
+/// A wasm plugin's row in the menu a GIF in the GIF picker opens.
+#[derive(Clone, Debug)]
+pub struct WasmGifAction {
+   pub id:     u64,
+   pub plugin: String,
+   pub row:    ChoiceSpec,
+}
+
+/// The GIF a picker menu row was pressed on.
+#[derive(Clone, Debug)]
+pub struct PickedGif {
+   /// What sending it posts, like a Tenor page.
+   pub url:    String,
+   /// The animated picture the picker draws, when the platform saw it drawn.
+   pub src:    Option<String>,
+   pub width:  u32,
+   pub height: u32,
+}
+
+/// A row in the message box's `:` autocomplete.
+#[derive(Clone, Debug)]
+pub struct Completion {
+   /// What the text after `:` matches by prefix, like `jolly`.
+   pub name:   String,
+   /// What picking it puts in the message box, like `:jolly:`.
+   pub insert: String,
+}
+
+/// A wasm plugin's rows in the message box's `:` autocomplete.
+#[derive(Clone, Debug)]
+pub struct WasmCompletions {
+   pub id:     u64,
+   pub plugin: String,
+   pub rows:   Vec<Completion>,
+}
+
 /// Why a theme or font change did not happen.
 #[derive(Clone, Debug)]
 pub enum LookError {
@@ -527,6 +563,31 @@ pub struct BannerPicture<'a> {
    pub url:   &'a str,
    /// A circle, else a square with rounded corners.
    pub round: bool,
+}
+
+/// Why the platform could not register a wasm slash command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandRefusal {
+   NotOnThisPlatform,
+   Taken,
+}
+
+/// A wasm plugin's registered slash command.
+#[derive(Clone, Debug)]
+pub struct WasmCommand {
+   pub id:          u64,
+   pub name:        String,
+   pub description: String,
+   pub icon:        Option<IconSpec>,
+   pub plugin:      String,
+}
+
+/// What a wasm slash command returned from `commands-handler.run`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandOutcome {
+   None,
+   Reply(String),
+   Send(String),
 }
 
 pub trait Platform: Sync {
@@ -709,6 +770,13 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Registers a wasm plugin's slash command with the platform's `/` list.
+   fn command_added(&self, _command: &WasmCommand) -> Result<(), CommandRefusal> {
+      Err(CommandRefusal::NotOnThisPlatform)
+   }
+
+   fn command_removed(&self, _id: u64) {}
+
    fn copy(&self, _text: &str) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
@@ -812,6 +880,21 @@ pub trait Platform: Sync {
    }
 
    fn action_removed(&self, _action: &WasmAction) {}
+
+   /// Adds `action` to the GIF picker's menu. Pressing it reaches
+   /// [`crate::wasm_gif_press`].
+   fn gif_action_added(&self, _action: &WasmGifAction) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn gif_action_removed(&self, _action: &WasmGifAction) {}
+
+   /// Adds `completions` to the message box's `:` autocomplete.
+   fn completions_added(&self, _completions: WasmCompletions) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn completions_removed(&self, _id: u64) {}
 
    fn decorator_added(&self, _decorator: &WasmDecorator) {}
 

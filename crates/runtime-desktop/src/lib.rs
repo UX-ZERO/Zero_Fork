@@ -13,6 +13,7 @@ mod call_idle;
 mod channels;
 mod client_commands;
 mod commands;
+mod completions;
 mod composer;
 mod config;
 mod context_menu;
@@ -30,6 +31,7 @@ mod folder_icons;
 mod forward;
 mod frames;
 mod gateway_send;
+mod gif_menu;
 mod gif_picker;
 mod gpui;
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -99,6 +101,7 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
    ButtonSpec,
+   ButtonStyle,
    ChoiceSpec,
    Decoration,
    Error,
@@ -110,6 +113,7 @@ use phoenix_runtime::{
    MountSlot,
    Notice,
    PageEvent,
+   PageKind,
    PageSpec,
    PanelSpec,
    Picker,
@@ -121,7 +125,9 @@ use phoenix_runtime::{
    Tweak,
    UiRefusal,
    WasmAction,
+   WasmCompletions,
    WasmDecorator,
+   WasmGifAction,
    WasmTab,
    discord::{
       Authorization,
@@ -173,13 +179,40 @@ static PAGES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default)
 
 /// Wasm page `id` as a modal page holding its tree.
 fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+   let mut root = page.root.clone();
+   let mut sections = Vec::with_capacity(2);
+   // A page's last child, when it is a primary button, is its main action:
+   // drawn in the footer as Discord's dialogs do, and run by Enter.
+   let main = root.children.last().and_then(|last| {
+      match &last.kind {
+         PageKind::Button {
+            label,
+            style: ButtonStyle::Primary,
+            disabled: false,
+            ..
+         } => Some((last.key, label.clone())),
+         _ => None,
+      }
+   });
+   if let Some((key, label)) = main {
+      root.children.pop();
+      sections.push(modal::ModalSection::Footer(vec![modal::ModalButton {
+         label,
+         danger: false,
+         primary: true,
+         on_press: Arc::new(move || {
+            phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(key));
+         }),
+      }]));
+   }
+   sections.insert(0, modal::ModalSection::Tree {
+      page: id,
+      root,
+      on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
+   });
    modal::PageModalSpec {
-      title:    page.title.clone(),
-      sections: vec![modal::ModalSection::Tree {
-         page:     id,
-         root:     page.root.clone(),
-         on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
-      }],
+      title: page.title.clone(),
+      sections,
    }
 }
 
@@ -378,6 +411,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    health::record("notices", health::Kind::Feature, modal.clone());
    critical("modal", modal);
    feature("context_menu", || context_menu::install(&image, &ix));
+   feature("gif_menu", || gif_menu::install(&image, &ix));
+   feature("completions", || completions::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
@@ -972,9 +1007,25 @@ impl Platform for Desktop {
       }
    }
 
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
+      composer::input::insert(self, text)
+   }
+
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       double_click::set_wasm_active(on);
       Ok(())
+   }
+
+   fn command_added(
+      &self,
+      command: &phoenix_runtime::WasmCommand,
+   ) -> Result<(), phoenix_runtime::CommandRefusal> {
+      commands::add_wasm(command)
+   }
+
+   fn command_removed(&self, id: u64) {
+      commands::remove_wasm(id);
    }
 
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
@@ -1438,6 +1489,22 @@ impl Platform for Desktop {
 
    fn action_removed(&self, action: &WasmAction) {
       context_menu::wasm_removed(action.id);
+   }
+
+   fn gif_action_added(&self, action: &WasmGifAction) -> Result<(), UiRefusal> {
+      gif_menu::added(action)
+   }
+
+   fn gif_action_removed(&self, action: &WasmGifAction) {
+      gif_menu::removed(action.id);
+   }
+
+   fn completions_added(&self, rows: WasmCompletions) -> Result<(), UiRefusal> {
+      completions::added(rows)
+   }
+
+   fn completions_removed(&self, id: u64) {
+      completions::removed(id);
    }
 
    fn decorator_added(&self, decorator: &WasmDecorator) {
