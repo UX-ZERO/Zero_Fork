@@ -1658,6 +1658,18 @@ pub fn argb_to_hsla(argb: u32) -> [f32; 4] {
    [h, s, l, a]
 }
 
+/// Stores a closure's boxed capture in a host Rc. The supplied vtable must drop the Box.
+pub fn alloc_rc_box<T>(capture: Box<T>) -> Option<*mut RcInner> {
+   let rc = alloc_rc_u64(0)?;
+   // SAFETY: the newly allocated Rc has one pointer-sized, aligned data word.
+   unsafe { (&raw mut (*rc).action_id).cast::<*mut T>().write(Box::into_raw(capture)) };
+   Some(rc)
+}
+
+pub fn supports_rc() -> bool {
+   SYMBOLS.get().is_some()
+}
+
 /// Allocates an `RcInner { strong: 1, weak: 1, action_id: value }` on
 /// `Discord.exe`'s own heap so Discord's `Rc::drop` frees it cleanly.
 pub fn alloc_rc_u64(value: u64) -> Option<*mut RcInner> {

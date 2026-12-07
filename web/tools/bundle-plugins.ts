@@ -117,20 +117,53 @@ for (const name of readdirSync(`${root}plugins`).sort()) {
     ...(manifest.warning ? { warning: manifest.warning } : {}),
   });
 }
-// web/external.json pins plugins built in other repos as [{ "name", "url", "sha256" }], each url a released .js
-// bundle or plugin-pack component. They run with the user's session, so a new version lands only through a
-// reviewed change to its pin.
-const externals: { name: string; url: string; sha256: string }[] = JSON.parse(
+// web/external.json lists plugins built in other repos, either pinned as { "name", "url", "sha256" }
+// (reviewed per bump) or pulled from a trusted repo's latest release external.json as { "repo": "owner/repo" }.
+interface ExternalPin {
+  name: string;
+  url: string;
+  sha256: string;
+}
+type ExternalEntry = ExternalPin | { repo: string };
+const rawExternals: ExternalEntry[] = JSON.parse(
   readFileSync(fileURLToPath(new URL('../external.json', import.meta.url)), 'utf8'),
 );
+const needExternals = !dev || only.some((name) => !existsSync(`${root}plugins/${name}`));
+const externals: ExternalPin[] = [];
+if (needExternals) {
+  for (const entry of rawExternals) {
+    if ('repo' in entry) {
+      if (!/^[\w.-]+\/[\w.-]+$/.test(entry.repo)) throw new Error(`invalid external repo: ${entry.repo}`);
+      const listUrl = `https://github.com/${entry.repo}/releases/latest/download/external.json`;
+      const response = await fetch(listUrl);
+      if (!response.ok) throw new Error(`${entry.repo}: ${listUrl} answered ${response.status}`);
+      const items: unknown = await response.json();
+      if (!Array.isArray(items)) throw new Error(`${entry.repo}: ${listUrl} did not return a JSON array`);
+      for (const item of items) {
+        if (
+          typeof item !== 'object' || item === null
+          || typeof item.name !== 'string' || typeof item.url !== 'string' || typeof item.sha256 !== 'string'
+        ) {
+          throw new Error(`${entry.repo}: ${listUrl} has an invalid plugin entry`);
+        }
+        externals.push({ name: item.name, url: item.url, sha256: item.sha256 });
+      }
+    } else {
+      externals.push(entry);
+    }
+  }
+}
+const seenExternals = new Set<string>();
 for (const { name, url, sha256 } of externals) {
   if (dev && !only.includes(name)) continue;
+  if (seenExternals.has(name)) throw new Error(`${name} appears more than once in web/external.json`);
+  seenExternals.add(name);
   if (existsSync(`${root}plugins/${name}`)) throw new Error(`${name} is in both web/external.json and plugins/`);
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${name}: ${url} answered ${response.status}`);
   const bytes = Buffer.from(await response.arrayBuffer());
   const hash = createHash('sha256').update(bytes).digest('hex');
-  if (hash !== sha256.toLowerCase()) throw new Error(`${name}: ${url} has sha256 ${hash}, web/external.json pins ${sha256}`);
+  if (hash !== sha256.toLowerCase()) throw new Error(`${name}: ${url} has sha256 ${hash}, external.json lists ${sha256}`);
   const isWasm = bytes.subarray(0, 4).equals(Buffer.from([0x00, 0x61, 0x73, 0x6d]));
   const manifest = isWasm ? wasmManifest(bytes) : bannerManifest(bytes.toString('utf8'));
   if (!manifest?.description) throw new Error(`${name}: ${url} has no plugin manifest with a description`);

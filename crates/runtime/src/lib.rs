@@ -52,6 +52,7 @@ pub mod installer;
 pub mod js;
 pub mod local;
 pub mod located;
+pub mod native;
 pub mod permissions;
 mod platform;
 mod plugin_platform;
@@ -67,6 +68,9 @@ pub use platform::{
    ButtonSpec,
    ButtonStyle,
    ChoiceSpec,
+   CommandOutcome,
+   CommandRefusal,
+   Completion,
    Decoration,
    Face,
    Gesture,
@@ -86,6 +90,7 @@ pub use platform::{
    PageSpec,
    PanelButtonSpec,
    PanelSpec,
+   PickedGif,
    Picker,
    Piece,
    Platform,
@@ -99,7 +104,10 @@ pub use platform::{
    Tweak,
    UiRefusal,
    WasmAction,
+   WasmCommand,
+   WasmCompletions,
    WasmDecorator,
+   WasmGifAction,
    WasmTab,
 };
 
@@ -657,6 +665,24 @@ pub fn wasm_tab_opened(tab: u64, user: u64) {
    wasm::tabs::opened(tab, user);
 }
 
+/// Whether any wasm plugin currently holds a registered slash command.
+#[must_use]
+pub fn wasm_has_commands() -> bool {
+   wasm::commands::has_commands()
+}
+
+/// Runs the wasm slash command `name` with `args` in `(channel, guild)`.
+/// `None` when no wasm plugin registered `name`.
+#[must_use]
+pub fn wasm_run_command(
+   name: &str,
+   args: &str,
+   channel: Option<u64>,
+   guild: Option<u64>,
+) -> Option<CommandOutcome> {
+   wasm::commands::run(name, args, channel, guild)
+}
+
 /// Sends a press to the wasm button or shortcut the platform holds as `id`.
 pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
@@ -671,6 +697,11 @@ pub fn wasm_action_press(action: u64, child: Option<u32>, message: &str) {
 /// row `child`.
 pub fn wasm_menu_press(action: u64, child: Option<u32>, target: MenuTarget, id: u64) {
    wasm::actions::menu_press(action, child, target, id);
+}
+
+/// Runs wasm GIF picker action `action` on `gif`.
+pub fn wasm_gif_press(action: u64, gif: PickedGif) {
+   wasm::actions::gif_press(action, gif);
 }
 
 /// Redraws the platform's settings pages.
@@ -844,6 +875,7 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, 
 /// Saves `bytes` from `origin` as plugin `name`, a wasm component by its magic
 /// bytes or else JS source.
 fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installed, Error> {
+   native::forget(&name);
    let previous = plugins().into_iter().find(|plugin| plugin.name == name);
    if bytes.starts_with(WASM_MAGIC) {
       {
@@ -977,6 +1009,7 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    initial_plugins::finish_pending(&state.home, name)?;
    update::discard_staged(&state.home, name)?;
+   native::forget(name);
    if let Some(host) = wasm_owner(name) {
       let file = state.plugins_dir().join(format!("{name}.wasm"));
       std::fs::remove_file(&file).map_err(io_error(&file))?;

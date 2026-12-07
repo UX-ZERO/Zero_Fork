@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 
+pub mod composer_input;
+
 use phoenix_hook::{
    arm64::Insn,
    image::Format,
@@ -1633,6 +1635,7 @@ impl Trace {
    fn execute(&mut self, ix: &Index<'_>, step: &Step, clobbers_args: bool) {
       let mut writes = Vec::new();
       match step.op {
+         Op::Addr { reg, target } => writes.push((reg, Expr::Imm(target as u64))),
          Op::Move { dst, src } => writes.push((dst, self.get(src))),
          Op::Imm { reg, value } => writes.push((reg, Expr::Imm(value))),
          Op::Offset { reg, base, offset } => writes.push((reg, self.get(base).offset(offset))),

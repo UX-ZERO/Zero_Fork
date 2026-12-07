@@ -527,6 +527,7 @@ impl Engine {
             }
             source
                .parse::<Permissions>()
+               .map(|permissions| crate::native::grant(name, permissions))
                .map_err(|err| Error::Js(err.to_string()))
          })
          .map_err(|err| SourceError::nowhere(err.to_string()))
@@ -589,6 +590,7 @@ impl Engine {
             .borrow_mut()
             .retain(|_, (plugin, _)| plugin != name);
          discord::forget_request_hooks(name);
+         crate::native::unload(name);
          registry
             .response_hooks
             .borrow_mut()
@@ -987,6 +989,16 @@ fn api<'js>(
    }
    if permissions.allows(Permission::Messages) {
       api.set("messages", messages)?;
+   }
+   if permissions.allows(Permission::Native) {
+      // The platform's inspection methods, when it added them, plus the
+      // plugin's own library.
+      let native = match api.get::<_, Option<Object<'js>>>("native")? {
+         Some(native) => native,
+         None => Object::new(ctx.clone())?,
+      };
+      crate::native::add_api(ctx, plugin, &native)?;
+      api.set("native", native)?;
    }
    api.set("platform", PLATFORM)?;
    api.set("log", log_object(ctx, plugin)?)?;

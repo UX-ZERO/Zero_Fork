@@ -40,6 +40,10 @@ use phoenix_sigs::{
    },
    locate::{
       self,
+      autocomplete::{
+         self,
+         Autocomplete,
+      },
       build_expiry::{
          self,
          BuildExpiry,
@@ -75,6 +79,11 @@ use phoenix_sigs::{
       fields::{
          self,
          TextFields,
+      },
+      gif_menu::{
+         self,
+         GifItem,
+         GifMenu,
       },
       gpui::{
          self,
@@ -238,6 +247,9 @@ pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix
 pub static BUILD_EXPIRY: Locator<BuildExpiry> =
    Locator::new("build_expiry::state", |ix| build_expiry::state(ix));
 pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::gpui(ix));
+#[cfg(any(x86_desktop, arm64_desktop))]
+pub static COMPOSER_INPUT: Locator<gpui::composer_input::ComposerInput> =
+   Locator::new("gpui::composer_input", |ix| gpui::composer_input::locate(ix));
 pub static GPUI_LAYOUTS: Locator<GpuiLayout> = Locator::new("gpui_layout::gpui_layouts", |ix| {
    gpui_layout::gpui_layouts(ix, &GPUI.get(ix)?)
 });
@@ -282,6 +294,11 @@ pub static MANA_THEME: Locator<ManaTheme> =
    Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
 pub static SCENE_DRAW: Locator<SceneDraw> =
    Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
+#[cfg(x86_desktop)]
+pub static WINDOW_FRAMES: Locator<phoenix_sigs::locate::frames::WindowFrames> =
+   Locator::new("frames::window_frames", |ix| {
+      phoenix_sigs::locate::frames::window_frames(ix)
+   });
 pub static COMMANDS: Locator<Commands> =
    Locator::new("commands::commands", |ix| commands::commands(ix));
 pub static GUILD_AFK: Locator<GuildAfk> =
@@ -297,6 +314,12 @@ pub static FAVORITE_MEDIA: Locator<FavoriteMedia> =
    Locator::new("favorite_media::favorite_media", |ix| {
       favorite_media::favorite_media(ix)
    });
+pub static GIF_MENU: Locator<GifMenu> =
+   Locator::new("gif_menu::gif_menu", |ix| gif_menu::gif_menu(ix));
+pub static GIF_ITEM: Locator<GifItem> =
+   Locator::new("gif_menu::gif_item", |ix| gif_menu::gif_item(ix));
+pub static AUTOCOMPLETE: Locator<Autocomplete> =
+   Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
 pub static SELECTABLE: Locator<Selectable> =
@@ -337,6 +360,8 @@ pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
 pub fn prefetch(ix: &LazyIndex<'_>) {
    let locators: &[&dyn Prefetch] = &[
       &ACCESS_GATE,
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      &COMPOSER_INPUT,
       &TEXT_FIELDS,
       &ANIMATION_FRAME,
       #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -361,8 +386,16 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &VIEWS,
       &PANE_COMMANDS,
       &SCENE_DRAW,
+      #[cfg(x86_desktop)]
+      &WINDOW_FRAMES,
       &AVATAR_VIEWER,
       &FAVORITE_MEDIA,
+      #[cfg(x86_desktop)]
+      &GIF_MENU,
+      #[cfg(x86_desktop)]
+      &GIF_ITEM,
+      #[cfg(x86_desktop)]
+      &AUTOCOMPLETE,
       &PENDING_COUNTS,
       &SELECTABLE,
       &RAIL_ITEM,

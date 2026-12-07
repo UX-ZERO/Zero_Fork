@@ -38,6 +38,44 @@ pub fn ready() -> bool {
    ORIGINAL.get().is_some()
 }
 
+/// Presses Discord's shortcut for `key` (one ASCII character) with Ctrl, or
+/// Command on macOS, as if typed into `window`: what its keymap binds to it
+/// runs. Returns whether GPUI took the key-down.
+///
+/// # Safety
+///
+/// `window` and `app` are the live `&mut Window` and `&mut App` of a GPUI
+/// listener running on the UI thread.
+pub unsafe fn press(window: *mut c_void, app: *mut c_void, key: &'static [u8; 1]) -> bool {
+   /// Offsets of the key-down `PlatformInput` the detour reads: its tag,
+   /// `keystroke.key` as `(cap, ptr, len)`, `keystroke.key_char`, the
+   /// modifiers and `is_held`.
+   const KEY: usize = 8;
+   const KEY_CHAR: usize = 32;
+   const CONTROL: usize = 56;
+   const PLATFORM: usize = 59;
+   /// `Option<String>::None`: a capacity past `isize::MAX`.
+   const NONE: usize = 1 << 63;
+   let Some(&original) = ORIGINAL.get() else {
+      return false;
+   };
+   let mut event = [0u8; 0x100];
+   let mut put = |at: usize, word: usize| {
+      event[at..at + 8].copy_from_slice(&word.to_ne_bytes());
+   };
+   put(0, 7);
+   // Capacity 0: dropping the event frees nothing of ours.
+   put(KEY, 0);
+   put(KEY + 8, key.as_ptr().addr());
+   put(KEY + 16, 1);
+   put(KEY_CHAR, NONE);
+   event[if cfg!(target_os = "macos") { PLATFORM } else { CONTROL }] = 1;
+   // SAFETY: a key-down laid out as the locator verified, which the
+   // dispatcher takes and drops; the caller vouches for `window` and `app`.
+   let (_, handled) = unsafe { original(window, event.as_mut_ptr(), app) };
+   handled
+}
+
 #[cfg_attr(not(windows), expect(clippy::missing_const_for_fn, reason = "Windows checks the live keyboard state"))]
 fn alt_gr() -> bool {
    #[cfg(windows)]
@@ -69,6 +107,15 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       } else {
          (control == 1, platform != 0)
       };
+      let bare = !ctrl && alt == 0 && shift == 0 && !extra_modifier;
+      // SAFETY: the key string owns len live bytes until the event is dropped.
+      if bare && len == 5 && !ptr.is_null() && unsafe { std::slice::from_raw_parts(ptr, len) } == b"enter"
+         && crate::modal::submit_on_enter(app)
+      {
+         // SAFETY: this call takes ownership of the same input the original would drop.
+         unsafe { (DROP_EVENT.wait())(event) };
+         return (false, true);
+      }
       if (ctrl || alt == 1) && !extra_modifier && !alt_gr()
          && (1..=32).contains(&len) && !ptr.is_null()
       {
