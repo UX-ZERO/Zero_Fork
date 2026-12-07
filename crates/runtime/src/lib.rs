@@ -47,9 +47,12 @@ pub mod discord;
 pub mod fetch;
 pub mod gateway;
 pub mod highlight;
+pub mod initial_plugins;
 pub mod installer;
 pub mod js;
 pub mod local;
+pub mod located;
+pub mod native;
 pub mod permissions;
 mod platform;
 mod plugin_platform;
@@ -65,6 +68,9 @@ pub use platform::{
    ButtonSpec,
    ButtonStyle,
    ChoiceSpec,
+   CommandOutcome,
+   CommandRefusal,
+   Completion,
    Decoration,
    Face,
    Gesture,
@@ -74,6 +80,8 @@ pub use platform::{
    IconSpec,
    Look,
    LookError,
+   MenuEntry,
+   MenuTarget,
    MountSlot,
    Notice,
    PageEvent,
@@ -82,6 +90,7 @@ pub use platform::{
    PageSpec,
    PanelButtonSpec,
    PanelSpec,
+   PickedGif,
    Picker,
    Piece,
    Platform,
@@ -95,7 +104,10 @@ pub use platform::{
    Tweak,
    UiRefusal,
    WasmAction,
+   WasmCommand,
+   WasmCompletions,
    WasmDecorator,
+   WasmGifAction,
    WasmTab,
 };
 
@@ -107,6 +119,8 @@ pub enum Error {
    NoTarget,
    #[error("the runtime is already running")]
    AlreadyStarted,
+   #[error("initial plugins: {0}")]
+   PluginSetup(String),
    #[error("the runtime has not started")]
    NotStarted,
    #[error("{path}: {source}")]
@@ -129,9 +143,9 @@ pub enum Error {
    },
    #[error(transparent)]
    Hook(#[from] phoenix_hook::Error),
-   #[error("{url}: plugins install from https:// links to a .js file, a GitHub file or a gist")]
+   #[error("{url}: link a .js or .wasm file, a GitHub file or a gist over https://")]
    PluginUrl { url: String },
-   #[error("{url}: this GitHub page is not a file, link the plugin's .js file")]
+   #[error("{url}: this GitHub page is not a file, link the plugin's .js or .wasm file")]
    PluginGitHubPage { url: String },
    #[error("{url}: the gist has {found} .js files, link one with its #file- anchor")]
    PluginGist { url: String, found: usize },
@@ -176,6 +190,19 @@ static PLATFORM: OnceLock<&'static dyn Platform> = OnceLock::new();
 /// Phoenix's Staff Settings page reads `(user.flags | flag_override) & 1`, and
 /// the platforms set that bit while this is on.
 static STAFF: AtomicBool = AtomicBool::new(false);
+
+/// Keeps every plugin off for this start without saving that over the user's
+/// choices. Set by the platform before [`start`].
+static SAFE_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_safe_mode(on: bool) {
+   SAFE_MODE.store(on, Ordering::Release);
+}
+
+#[must_use]
+pub fn safe_mode() -> bool {
+   SAFE_MODE.load(Ordering::Acquire)
+}
 
 /// The running runtime, once [`start`] published it.
 #[must_use]
@@ -367,6 +394,9 @@ pub enum Control {
    },
    Number(f64),
    Button,
+   Notice {
+      danger: bool,
+   },
 }
 
 impl Control {
@@ -389,7 +419,12 @@ impl Control {
                .collect();
             Some(Chosen::List(next))
          },
-         Self::Switch(_) | Self::Text(_) | Self::Secret(_) | Self::Number(_) | Self::Button => None,
+         Self::Switch(_)
+         | Self::Text(_)
+         | Self::Secret(_)
+         | Self::Number(_)
+         | Self::Button
+         | Self::Notice { .. } => None,
       }
    }
 }
@@ -578,12 +613,25 @@ pub fn wasm_decorate_with(decorator: u64, id: u64) -> Option<Rendered> {
    wasm::decorations::render_one(decorator, id)
 }
 
-/// Whether wasm action `action` shows for `message`, the message's JSON as
-/// Phoenix cached it. Blocks on its plugin, so call it off Discord's UI
-/// threads.
+/// Whether wasm action `action` shows on `message`, and `None` when the
+/// plugin could not be asked: busy with an event of its own, or gone. Blocks.
 #[must_use]
-pub fn wasm_action_visible(action: u64, message: &str) -> bool {
-   wasm::actions::visible(action, message)
+pub fn wasm_action_asked(action: u64, message: &str) -> Option<bool> {
+   wasm::actions::asked(action, message)
+}
+
+/// Whether wasm menu row `action` shows on the thing the menu is on, and
+/// `None` when the plugin could not be asked. Blocks.
+#[must_use]
+pub fn wasm_menu_asked(action: u64, target: MenuTarget, id: u64) -> Option<bool> {
+   wasm::actions::menu_asked(action, target, id)
+}
+
+/// The rows of wasm menu row `action`'s submenu for the thing the menu is on,
+/// as the plugin labels them now. `None` when it could not be asked. Blocks.
+#[must_use]
+pub fn wasm_menu_children(action: u64, target: MenuTarget, id: u64) -> Option<Vec<ChoiceSpec>> {
+   wasm::actions::menu_children(action, target, id)
 }
 
 /// What a wasm plugin puts in the message box for a press on custom emoji
@@ -617,6 +665,24 @@ pub fn wasm_tab_opened(tab: u64, user: u64) {
    wasm::tabs::opened(tab, user);
 }
 
+/// Whether any wasm plugin currently holds a registered slash command.
+#[must_use]
+pub fn wasm_has_commands() -> bool {
+   wasm::commands::has_commands()
+}
+
+/// Runs the wasm slash command `name` with `args` in `(channel, guild)`.
+/// `None` when no wasm plugin registered `name`.
+#[must_use]
+pub fn wasm_run_command(
+   name: &str,
+   args: &str,
+   channel: Option<u64>,
+   guild: Option<u64>,
+) -> Option<CommandOutcome> {
+   wasm::commands::run(name, args, channel, guild)
+}
+
 /// Sends a press to the wasm button or shortcut the platform holds as `id`.
 pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
@@ -625,6 +691,17 @@ pub fn wasm_button_pressed(id: u64) {
 /// Runs wasm action `action` on `message`, or its submenu row `child`.
 pub fn wasm_action_press(action: u64, child: Option<u32>, message: &str) {
    wasm::actions::press(action, child, message);
+}
+
+/// Runs wasm menu row `action` on the thing the menu is on, or its submenu
+/// row `child`.
+pub fn wasm_menu_press(action: u64, child: Option<u32>, target: MenuTarget, id: u64) {
+   wasm::actions::menu_press(action, child, target, id);
+}
+
+/// Runs wasm GIF picker action `action` on `gif`.
+pub fn wasm_gif_press(action: u64, gif: PickedGif) {
+   wasm::actions::gif_press(action, gif);
 }
 
 /// Redraws the platform's settings pages.
@@ -798,6 +875,7 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, 
 /// Saves `bytes` from `origin` as plugin `name`, a wasm component by its magic
 /// bytes or else JS source.
 fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installed, Error> {
+   native::forget(&name);
    let previous = plugins().into_iter().find(|plugin| plugin.name == name);
    if bytes.starts_with(WASM_MAGIC) {
       {
@@ -820,6 +898,11 @@ fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installe
 /// Loads a wasm component as plugin `name` and writes it to
 /// `home/plugins/<name>.wasm`, replacing a JS plugin of the same name.
 pub fn save_wasm(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
+   let _guard = initial_plugins::file_lock();
+   save_wasm_locked(name, bytes)
+}
+
+fn save_wasm_locked(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let host = wasm::host().ok_or(Error::Wasm(wasm::WasmError::NotStarted))?;
    let dir = state.plugins_dir();
@@ -848,6 +931,11 @@ pub fn save_wasm(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
 /// `home/plugins/<name>.js` once it started. Code that throws while starting
 /// is not saved, and the version that ran before runs on.
 pub fn save_source(name: &str, source: String) -> Result<(), Error> {
+   let _guard = initial_plugins::file_lock();
+   save_source_locked(name, source, true)
+}
+
+fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let dir = state.plugins_dir();
    let file = dir.join(format!("{name}.js"));
@@ -860,7 +948,9 @@ pub fn save_source(name: &str, source: String) -> Result<(), Error> {
       handle.sync_all()
    };
    write().map_err(io_error(&pending))?;
-   let started = engine().map_or(Ok(()), |mut engine| engine.install(name, source));
+   let started = engine().map_or(Ok(()), |mut engine| {
+      engine.install(name, source, enable_new)
+   });
    if let Err(error) = started {
       let _ = std::fs::remove_file(&pending);
       return Err(Error::PluginStart {
@@ -915,12 +1005,15 @@ pub enum Uninstalled {
 /// Deletes a plugin installed into `home/plugins` and unloads it, putting
 /// back the bundled plugin it replaced.
 pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
+   let _guard = initial_plugins::file_lock();
    let state = STATE.get().ok_or(Error::NotStarted)?;
+   initial_plugins::finish_pending(&state.home, name)?;
+   update::discard_staged(&state.home, name)?;
+   native::forget(name);
    if let Some(host) = wasm_owner(name) {
       let file = state.plugins_dir().join(format!("{name}.wasm"));
       std::fs::remove_file(&file).map_err(io_error(&file))?;
       host.unload(name);
-      update::discard_staged(&state.home, name)?;
       let Some(bundled) = host.bundled(name) else {
          return Ok(Uninstalled::Removed);
       };
@@ -932,7 +1025,6 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
    }
    let file = state.plugins_dir().join(format!("{name}.js"));
    std::fs::remove_file(&file).map_err(io_error(&file))?;
-   update::discard_staged(&state.home, name)?;
    Ok(engine().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name)))
 }
 
@@ -959,16 +1051,16 @@ pub fn reload_all() {
    }
 }
 
-/// The first loaded library named in [`LIBRARIES`], else on Windows the
+/// The loaded library [`LIBRARIES`] lists first, else on Windows the
 /// process's executable.
 pub fn target() -> Result<Image<'static>, Error> {
    // SAFETY: the target is the host app's own library, which stays mapped for
    // the life of the process, and scans run before the host's threads touch its
    // data.
    let mut images = unsafe { Image::loaded() };
-   let at = images
+   let at = LIBRARIES
       .iter()
-      .position(|image| LIBRARIES.contains(&image.file_name()));
+      .find_map(|name| images.iter().position(|image| image.file_name() == *name));
    // The launcher injects only into Phoenix, whose executable it reads from
    // Discord's packaging file, so a name not listed yet is still the client.
    // The executable is the first module listed.

@@ -10,9 +10,13 @@
 !AGENTS.md
 !Cargo.lock
 !Cargo.toml
+!CONTRIBUTING.md
 !README.md
 !flake.lock
 !flake.nix
+
+!.cargo/
+!.cargo/config.toml
 
 !.github/
 !.github/ISSUE_TEMPLATE/
@@ -70,6 +74,7 @@
 !plugins/*/manifest.ts
 !plugins/*/src/
 !plugins/*/src/**/
+!plugins/*/src/**/*.png
 !plugins/*/src/**/*.rs
 !plugins/*/src/**/*.ts
 !plugins/tsconfig.json
@@ -82,6 +87,7 @@
 
 !web/
 !web/discord.json
+!web/external.json
 !web/tools/
 !web/tools/*.ts
 !web/plugins/

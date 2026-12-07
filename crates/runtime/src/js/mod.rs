@@ -29,6 +29,7 @@ use std::{
    sync::{
       Arc,
       atomic::{
+         AtomicBool,
          AtomicU64,
          Ordering,
       },
@@ -119,6 +120,16 @@ const HEAP_LIMIT: usize = 128 << 20;
 
 /// Drains in a row that may run out of budget before [`Engine::starve`] runs.
 const OVERRUNS: u32 = 3;
+
+/// Whether a drain ran out of budget with promise jobs still queued.
+static JOBS_LEFT: AtomicBool = AtomicBool::new(false);
+
+/// Whether promise jobs wait for the next entry into the engine, which any
+/// gateway event then makes even when no JS plugin hooks it.
+#[must_use]
+pub fn jobs_left() -> bool {
+   JOBS_LEFT.load(Ordering::Acquire)
+}
 
 const SEEN_URLS: usize = 32_768;
 
@@ -404,6 +415,7 @@ impl Engine {
             Ok(true) => {},
             Ok(false) => {
                self.overruns.set(0);
+               JOBS_LEFT.store(false, Ordering::Release);
                return;
             },
             Err(err) => log::error!("a promise job threw: {err}"),
@@ -412,11 +424,13 @@ impl Engine {
       let overruns = self.overruns.get() + 1;
       if overruns < OVERRUNS {
          self.overruns.set(overruns);
+         JOBS_LEFT.store(true, Ordering::Release);
          log::warn!("promise jobs ran past {BUDGET:?}, the rest wait for the next call");
          return;
       }
       self.overruns.set(0);
       self.starve();
+      JOBS_LEFT.store(false, Ordering::Release);
    }
 
    /// Runs out the queue with every allocation failing. A job that would
@@ -513,6 +527,7 @@ impl Engine {
             }
             source
                .parse::<Permissions>()
+               .map(|permissions| crate::native::grant(name, permissions))
                .map_err(|err| Error::Js(err.to_string()))
          })
          .map_err(|err| SourceError::nowhere(err.to_string()))
@@ -528,6 +543,10 @@ impl Engine {
                   .map_err(|err| SourceError::caught(&err, source))
             })
          });
+      if outcome.is_err() {
+         // What it registered before it threw would otherwise stay live.
+         self.unload(name);
+      }
       let loaded = self.plugins.get_mut(name)?;
       match outcome {
          Ok(()) => {
@@ -571,6 +590,7 @@ impl Engine {
             .borrow_mut()
             .retain(|_, (plugin, _)| plugin != name);
          discord::forget_request_hooks(name);
+         crate::native::unload(name);
          registry
             .response_hooks
             .borrow_mut()
@@ -626,14 +646,19 @@ impl Engine {
    /// New code that throws while starting is dropped and its error returned.
    /// The version that ran before runs again, and a new plugin is not added.
    /// Over a version that already failed, the new code stays.
-   pub fn install(&mut self, name: &str, source: String) -> Result<(), SourceError> {
+   pub fn install(
+      &mut self,
+      name: &str,
+      source: String,
+      enable_new: bool,
+   ) -> Result<(), SourceError> {
       let previous = self.plugins.get(name).cloned();
       let enabled = if let Some(loaded) = self.plugins.get_mut(name) {
          loaded.install(source);
          loaded.state.is_on()
       } else {
          let mut loaded = Loaded::new(source, Origin::Installed);
-         loaded.state = loaded.header.initial_state(true);
+         loaded.state = loaded.header.initial_state(enable_new);
          let on = loaded.state.is_on();
          self.plugins.insert(name.to_owned(), loaded);
          on
@@ -713,6 +738,11 @@ impl Engine {
    }
 
    pub fn save_choices(&self) {
+      // Safe mode's plugins are off only for this start; saving now would
+      // make that permanent.
+      if crate::safe_mode() {
+         return;
+      }
       let (mut disabled, mut enabled) = (BTreeSet::new(), BTreeSet::new());
       for (name, loaded) in &self.plugins {
          if loaded.header.default_off {
@@ -960,6 +990,16 @@ fn api<'js>(
    if permissions.allows(Permission::Messages) {
       api.set("messages", messages)?;
    }
+   if permissions.allows(Permission::Native) {
+      // The platform's inspection methods, when it added them, plus the
+      // plugin's own library.
+      let native = match api.get::<_, Option<Object<'js>>>("native")? {
+         Some(native) => native,
+         None => Object::new(ctx.clone())?,
+      };
+      crate::native::add_api(ctx, plugin, &native)?;
+      api.set("native", native)?;
+   }
    api.set("platform", PLATFORM)?;
    api.set("log", log_object(ctx, plugin)?)?;
    api.set("storage", storage(ctx, plugin)?)?;
@@ -1129,7 +1169,7 @@ pub fn load_plugins(
       } else {
          !choices.disabled.contains(name)
       };
-      loaded.state = loaded.header.initial_state(enabled);
+      loaded.state = loaded.header.initial_state(enabled && !crate::safe_mode());
    }
 
    let mut engine = state
@@ -1197,7 +1237,7 @@ mod tests {
    fn unsupported_install_and_replacement_never_run() {
       let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
       let source = "// @platform unknown\nthrow new Error('unsupported code ran');";
-      engine.install("p", source.to_owned()).unwrap();
+      engine.install("p", source.to_owned(), true).unwrap();
       assert!(matches!(engine.set_enabled("p", true), Err(crate::ToggleError::Unsupported)));
       engine.reload("p");
       let info = engine.plugins().pop().unwrap();
@@ -1206,9 +1246,11 @@ mod tests {
       assert!(info.state.error().is_none());
 
       engine.plugins.insert("p".to_owned(), loaded(PluginState::Off));
-      engine.install("p", source.to_owned()).unwrap();
+      engine.install("p", source.to_owned(), true).unwrap();
       assert!(!engine.plugins["p"].state.supported());
-      engine.install("p", "throw new Error('disabled code ran');".into()).unwrap();
+      engine
+         .install("p", "throw new Error('disabled code ran');".into(), true)
+         .unwrap();
       assert!(matches!(engine.plugins["p"].state, PluginState::Off));
    }
 
@@ -1219,7 +1261,7 @@ mod tests {
          .plugins
          .insert("p".to_owned(), loaded(PluginState::Off));
       let broken = "throw new Error('boom');";
-      assert!(engine.install("p", broken.to_owned()).is_ok());
+      assert!(engine.install("p", broken.to_owned(), true).is_ok());
       assert_eq!(engine.source("p").as_deref(), Some(broken));
       assert!(matches!(
          engine.plugins.get("p").map(|loaded| &loaded.state),
