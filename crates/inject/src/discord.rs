@@ -78,16 +78,7 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
       let _ = fs::remove_file(dir.join(MANUAL_LABEL));
       return Ok(());
    }
-   let Ok(entries) = fs::read_dir(&dir) else {
-      return Ok(());
-   };
-   // Unpacking writes `<version>.partial`, which doesn't parse.
-   let newest = entries
-      .flatten()
-      .filter(|entry| entry.path().is_dir())
-      .filter_map(|entry| Some((parts(entry.file_name().to_str()?)?, entry.path())))
-      .max_by(|a, b| a.0.cmp(&b.0));
-   let Some((version, staged)) = newest else {
+   let Some((version, staged)) = newest_staged(&dir) else {
       return Ok(());
    };
    let old = client(app);
@@ -106,6 +97,40 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
    }
    let _ = fs::remove_dir_all(&staged);
    Ok(())
+}
+
+/// The newest build staged in `dir` and its version. Unpacking writes
+/// `<version>.partial`, which doesn't parse.
+fn newest_staged(dir: &Path) -> Option<(Vec<u32>, PathBuf)> {
+   fs::read_dir(dir)
+      .ok()?
+      .flatten()
+      .filter(|entry| entry.path().is_dir())
+      .filter_map(|entry| Some((parts(entry.file_name().to_str()?)?, entry.path())))
+      .max_by(|a, b| a.0.cmp(&b.0))
+}
+
+/// The Discord build this start runs once [`apply`] is done: a newer staged
+/// build, else the installed one. `None` for a developer-picked `manual`
+/// build, or when neither version reads, which the newest loader gets.
+pub fn effective(home: &Path, app: &Path) -> Option<String> {
+   let dir = home.join("discord");
+   if dir.join(MANUAL).is_dir() {
+      return None;
+   }
+   let installed = client(app).and_then(|exe| installed(&exe));
+   let staged = newest_staged(&dir).map(|(version, _)| version);
+   let version = match (installed, staged) {
+      (Some(installed), Some(staged)) => installed.max(staged),
+      (installed, staged) => installed.or(staged)?,
+   };
+   Some(
+      version
+         .iter()
+         .map(u32::to_string)
+         .collect::<Vec<_>>()
+         .join("."),
+   )
 }
 
 fn swap(staged: &Path, app: &Path) -> misstep::Result<()> {

@@ -17,6 +17,7 @@ use crate::{
       Native,
       Op,
       Step,
+      Value,
    },
 };
 
@@ -66,8 +67,8 @@ pub struct ComposerInput {
 }
 
 /// The caret observes both focus within the editor and window activation.
-/// Before logging the pair it reads the activation cell inline on Linux.
-/// Windows goes through the active-window test and its tracked getter.
+/// Before logging the pair it reads the activation cell inline on Linux x64.
+/// Windows and arm64 go through the active-window test and its tracked getter.
 fn active_window(ix: &Index<'_>) -> Found<usize> {
    let log = b"caret focus state changed";
    let f = ix.literal(log).one("rich-text caret focus change")?;
@@ -79,11 +80,7 @@ fn active_window(ix: &Index<'_>) -> Found<usize> {
       if ix.image.read(target, log.len()) == Some(log))
       })
       .ok_or("caret focus log")?;
-   let window = if ix.isa == Isa::Aarch64 {
-      parameter(ix, 1)
-   } else {
-      parameter(ix, 0).field(0, 8).field(0, 8)
-   };
+   let window = parameter(ix, 0).field(0, 8).field(0, 8);
    let mut offsets = Vec::new();
    let mut checks = Vec::new();
    let cell = |step: &crate::index::Step, regs: &Trace, window: &Expr| {
@@ -219,7 +216,8 @@ fn mention(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
 
 /// The editable branch clones the editor from the saved pane argument, then
 /// reads that clone as a `RichTextState` entity. The mode switch above it can
-/// be an indirect jump table.
+/// be an indirect jump table. Linux x64 spills the saved pane to the stack in
+/// one switch arm and reloads it right before the editor's address.
 fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
    let (Some(pane), Some(slot)) = (ix.isa.slot_arg(0), ix.isa.slot()) else {
       return false;
@@ -228,15 +226,32 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
       return false;
    };
    let body = steps(ix, render);
-   let mut saved = Vec::new();
+   let mut kept = Vec::new();
    trace(ix, &body[..body.len().min(95)], |step, regs| {
       if let Op::Move { dst, src } = step.op
          && regs.get(src) == Expr::Arg(pane)
          && ix.isa.caller_saved() & (1 << dst) == 0
       {
-         saved.push(Expr::Arg(dst).offset(offset));
+         kept.push(dst);
       }
    });
+   let spills = body.iter().filter_map(|step| {
+      match step.op {
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset: at,
+            size: 8,
+         } if base == ix.isa.sp() && kept.contains(&reg) => Some(Expr::Stack(at).field(0, 8)),
+         _ => None,
+      }
+   });
+   let saved = kept
+      .iter()
+      .map(|&reg| Expr::Arg(reg))
+      .chain(spills)
+      .map(|base| base.offset(offset))
+      .collect::<Vec<_>>();
    body.iter().enumerate().any(|(at, step)| {
       if !matches!(step.op, Op::Offset { offset: n, .. } if n == offset)
          && !matches!(step.op, Op::Imm { value, .. } if value == editor as u64)
@@ -245,7 +260,8 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
       }
       let mut clone = None;
       let mut read = None;
-      trace(ix, &body[at..body.len().min(at + 20)], |s, regs| {
+      let window = &body[at.saturating_sub(1)..body.len().min(at + 20)];
+      trace(ix, window, |s, regs| {
          if let Op::Call(target) = s.op {
             if let Some(out) = clone.take()
                && argument(ix, regs, 0) == out
@@ -279,7 +295,7 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
       return Err("composer does not draw the mention action's editor".to_owned());
    }
    let mut wrappers = Vec::new();
-   for site in ix.call_sites(update_entity) {
+   for site in ix.func(update_entity)?.flat_call_sites() {
       let Some(f) = ix.function(site) else { continue };
       if f.size() > 192 {
          continue;

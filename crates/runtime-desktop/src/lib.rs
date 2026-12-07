@@ -19,6 +19,8 @@ mod config;
 mod context_menu;
 mod counts;
 mod discord;
+mod discord_pins;
+#[cfg(any(windows, target_os = "linux"))] mod discord_prompt;
 #[cfg(any(windows, target_os = "linux"))] mod discord_update;
 mod discord_version;
 mod edge_scroll;
@@ -80,7 +82,7 @@ mod toolbar;
 mod user_link;
 mod user_panel;
 mod views;
-#[cfg(target_os = "linux")] mod wheel;
+#[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
 
 use std::{
    collections::HashMap,
@@ -452,7 +454,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("emoji", || emoji::install(&image, &ix));
    feature("sticker", || sticker::install(&image, &ix));
    feature("stream", || stream::install(&image, &ix));
-   #[cfg(target_os = "linux")]
+   #[cfg(all(target_os = "linux", x86_desktop))]
    feature("wheel", || wheel::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_fade", || message_fade::install(&image, &ix));
@@ -764,6 +766,10 @@ impl Platform for Desktop {
 
    fn update_button(&self, id: u64, button: &ButtonSpec) {
       const ACCENT: u32 = 0xFF58_65F2;
+      // Danger looks like the account row's muted mic: a `status-danger` icon
+      // on a box that darkens the panel by about 22% (measured, no Mana token
+      // holds it).
+      const DIMMED: u32 = 0x3800_0000;
 
       let slot = MOUNTED
          .lock()
@@ -771,6 +777,16 @@ impl Platform for Desktop {
          .get(&id)
          .copied();
       let label = button.label.clone();
+      let danger = button.style == ButtonStyle::Danger;
+      let tint = if danger {
+         Some(mana_theme::color_to_argb(
+            mana_theme::read_token("status-danger")
+               .unwrap_or_else(|| mana_theme::sunbird_palette().danger),
+         ))
+      } else {
+         button.active.then_some(ACCENT)
+      };
+      let background = danger.then_some(DIMMED);
       match slot {
          Some(slot @ (MountSlot::ComposerActions | MountSlot::AccountActions)) => {
             let place = if slot == MountSlot::AccountActions {
@@ -782,7 +798,8 @@ impl Platform for Desktop {
             buttons::set(place, buttons::Button {
                id,
                label,
-               tint: button.active.then_some(ACCENT),
+               tint,
+               background,
                icon,
             });
          },
@@ -803,7 +820,8 @@ impl Platform for Desktop {
             buttons::Button {
                id,
                label,
-               tint: button.active.then_some(ACCENT),
+               tint,
+               background,
                icon: button.icon.as_ref().and_then(icons::path),
             },
             button.menu.clone(),
@@ -938,7 +956,9 @@ impl Platform for Desktop {
          Tweak::SpotifyKeepPlayingInVoice => Hold::Spotify(spotify::Tweak::NoAutoPause),
          Tweak::SpotifyKeepActivityWhenIdle => Hold::Spotify(spotify::Tweak::IdleActivity),
          Tweak::UnlockStreamQuality => Hold::StreamQuality,
-         Tweak::WheelLineHeight if cfg!(target_os = "linux") => Hold::WheelLineHeight,
+         Tweak::WheelLineHeight if cfg!(all(target_os = "linux", x86_desktop)) => {
+            Hold::WheelLineHeight
+         },
          Tweak::NoAnimationMessageFade if cfg!(x86_desktop) => Hold::NoMessageFade,
          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
             Hold::QuickReactions(count)
@@ -995,11 +1015,17 @@ impl Platform for Desktop {
       else {
          return Here::default();
       };
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      let drawn = composer::input::drawn_channel();
+      #[cfg(not(any(x86_desktop, arm64_desktop)))]
+      let drawn = None::<u64>;
       let meta = |key| store::meta(&database, key).ok().flatten();
       Here {
-         channel: meta("selected")
-            .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
-            .map(|selected| selected.channel_id),
+         channel: drawn.map(|channel| channel.to_string()).or_else(|| {
+            meta("selected")
+               .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
+               .map(|selected| selected.channel_id)
+         }),
          guild:   None,
          me:      meta("me")
             .and_then(|raw| serde_json::from_str::<Me>(&raw).ok())
@@ -1162,6 +1188,9 @@ impl Platform for Desktop {
    }
 
    fn started(&self, _first_run: bool, _plugins: &[String]) {
+      // The start thread usually gets here before Discord's first frame, so a
+      // hidden saved theme doesn't flash.
+      looks::follow_theme_plugins();
       let Some(state) = phoenix_runtime::state() else {
          return;
       };
@@ -1198,6 +1227,8 @@ impl Platform for Desktop {
          );
          phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
       }
+      #[cfg(any(windows, target_os = "linux"))]
+      discord_prompt::install();
       std::thread::spawn(discord_version::check);
       match phoenix_ui_desktop::claim_links() {
          Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
@@ -1219,6 +1250,10 @@ impl Platform for Desktop {
       } else if !config.onboarded {
          onboarding::start();
       }
+   }
+
+   fn plugins_changed(&self) {
+      looks::follow_theme_plugins();
    }
 
    fn refresh(&self) {
@@ -1290,6 +1325,10 @@ impl Platform for Desktop {
 
    fn updates_loader(&self) -> bool {
       recovery::installs_loader()
+   }
+
+   fn discord_build(&self) -> Option<String> {
+      discord_version::installed()
    }
 
    fn update_loader(

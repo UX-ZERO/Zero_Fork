@@ -726,16 +726,53 @@ fn window_proc<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    crate::one("Zed::Window WndProc", &procs)
 }
 
-/// The translated keyboard dispatcher and its owned `PlatformInput` destructor.
-pub fn keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
-   match (ix.isa, ix.image.format) {
+/// `PlatformInput::KeyDown` as each platform's synthetic keystroke builds it:
+/// its tag, `keystroke.key` and `keystroke.key_char` as `(cap, ptr, len)`,
+/// the modifier bytes, and `is_held`.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyDown {
+   pub tag:      u32,
+   pub key:      usize,
+   pub key_char: usize,
+   pub control:  usize,
+   pub alt:      usize,
+   pub shift:    usize,
+   pub platform: usize,
+   pub held:     usize,
+}
+
+/// The translated keyboard dispatcher, its owned `PlatformInput` destructor,
+/// and the key-down layout the locators matched.
+#[derive(Clone, Copy, Debug)]
+pub struct KeystrokeDispatch {
+   pub dispatch:   usize,
+   pub drop_event: usize,
+   pub key_down:   KeyDown,
+}
+
+pub fn keystroke_dispatch(ix: &Index<'_>) -> Found<KeystrokeDispatch> {
+   let (dispatch, drop_event) = match (ix.isa, ix.image.format) {
       (Isa::X86_64 { win64: true }, Format::Pe) => windows_keystroke_dispatch(ix),
       (Isa::X86_64 { win64: false }, Format::Elf) => linux_keystroke_dispatch(ix),
       (Isa::X86_64 { win64: false } | Isa::Aarch64, Format::MachO) => {
          macos_keystroke_dispatch(ix)
       },
       _ => Err("GPUI shortcuts have no locator for this platform".to_owned()),
-   }
+   }?;
+   Ok(KeystrokeDispatch {
+      dispatch,
+      drop_event,
+      key_down: KeyDown {
+         tag:      7,
+         key:      8,
+         key_char: 32,
+         control:  56,
+         alt:      57,
+         shift:    58,
+         platform: 59,
+         held:     64,
+      },
+   })
 }
 
 /// Win64's translated input dispatcher and its owned `PlatformInput` destructor.

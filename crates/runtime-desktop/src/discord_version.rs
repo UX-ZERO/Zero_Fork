@@ -1,53 +1,49 @@
-//! Warns when Discord is not the build `web/discord.json` lists for this OS,
-//! older or newer, since the locators were checked on that build.
+//! Warns when Discord is not a build `web/discord.json` lists for this OS
+//! (`discord_pins`), older or newer, since the locators were checked on
+//! those builds. Where Sunbird can download the pinned build, the offer to
+//! (`discord_prompt`) takes the warning's place.
 
-use std::{
-   cmp::Ordering,
-   collections::HashMap,
-};
+use std::cmp::Ordering;
 
-use phoenix_runtime::update::DISCORD_BUILDS;
-
-use crate::notices::{
-   self,
-   Notice,
+use crate::{
+   discord_pins,
+   notices::{
+      self,
+      Notice,
+   },
 };
 
 /// Discord's warning yellow.
 const WARNING: u32 = 0xFFF0_B232;
 
-/// The key `web/discord.json` lists this OS's supported build under.
-const OS: &str = if cfg!(windows) {
-   "windows"
-} else if cfg!(target_os = "linux") {
-   "linux"
-} else {
-   "macos"
-};
-
-#[derive(serde::Deserialize)]
-struct Builds {
-   #[serde(default)]
-   desktop: HashMap<String, String>,
-}
-
-/// Compares the running Discord with the supported build and shows a notice
-/// when they differ. Blocks on the network, so it runs off Discord's threads.
+/// Compares the running Discord with the tested builds and shows a notice
+/// when it is none of them. Blocks on the network, so it runs off Discord's
+/// threads.
 pub fn check() {
+   #[cfg(target_os = "linux")]
+   record_appimage();
+   #[cfg(any(windows, target_os = "linux"))]
+   if crate::discord_update::offer_on_start() {
+      return;
+   }
    let Some(installed) = installed() else {
       log::info!("discord version: cannot read this Discord's version");
       return;
    };
-   let supported = match supported() {
-      Ok(Some(supported)) => supported,
-      Ok(None) => return,
+   let pins = match discord_pins::last().map_or_else(discord_pins::fetch, Ok) {
+      Ok(pins) => pins,
       Err(err) => {
          log::info!("discord version check: {err}");
          return;
       },
    };
+   if pins.is_tested(&installed) {
+      return;
+   }
+   let Some(supported) = pins.tested().first().map(|&version| version.to_owned()) else {
+      return;
+   };
    let (title, advice) = match compare(&installed, &supported) {
-      Some(Ordering::Equal) => return,
       Some(Ordering::Less) => {
          (
             "Discord is older than Sunbird supports",
@@ -64,7 +60,7 @@ pub fn check() {
             "Some features may not work until Sunbird updates.",
          )
       },
-      None => {
+      Some(Ordering::Equal) | None => {
          (
             "Discord is not a build Sunbird supports",
             "Some features may not work.",
@@ -91,11 +87,32 @@ pub fn check() {
    }
 }
 
-fn supported() -> Result<Option<String>, String> {
-   let body = phoenix_runtime::fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
-   let mut builds =
-      serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
-   Ok(builds.desktop.remove(OS))
+/// Records the `AppImage`'s build for the launcher, which can't read it from
+/// inside the image: `<size>-<mtime> <build>` (`stat -c %s-%Y`), so a
+/// replaced image never passes for this one.
+#[cfg(target_os = "linux")]
+fn record_appimage() {
+   use std::time::UNIX_EPOCH;
+
+   let Some(image) = std::env::var_os("APPIMAGE") else {
+      return;
+   };
+   let (Some(build), Some(state)) = (appimage_version(), phoenix_runtime::state()) else {
+      return;
+   };
+   let Some(stamp) = std::fs::metadata(&image).ok().and_then(|meta| {
+      let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+      Some(format!("{}-{}", meta.len(), modified.as_secs()))
+   }) else {
+      return;
+   };
+   let line = format!("{stamp} {build}\n");
+   let path = state.home.join("discord-build");
+   if std::fs::read_to_string(&path).ok().as_deref() != Some(line.as_str())
+      && let Err(err) = std::fs::write(&path, line)
+   {
+      log::info!("discord version: {}: {err}", path.display());
+   }
 }
 
 /// Orders dotted versions part by part, `None` when either is not one.
@@ -206,7 +223,7 @@ pub fn installed() -> Option<String> {
    })
 }
 
-/// Phoenix stores the release and build number separately in its app bundle.
+/// Phoenix stores the release and build number in its app bundle.
 #[cfg(target_os = "macos")]
 pub fn installed() -> Option<String> {
    #[derive(serde::Deserialize)]
@@ -228,7 +245,13 @@ pub fn installed() -> Option<String> {
       return None;
    }
    let bundle: Bundle = serde_json::from_slice(&output.stdout).ok()?;
-   Some(format!("{}.{}", bundle.release, bundle.build))
+   // Package 2.0.2 and later carry the whole version in the build number
+   // (2.0.100825 in both), as `sunbird-macos.sh` reads it too.
+   Some(if bundle.build.contains('.') {
+      bundle.build
+   } else {
+      format!("{}.{}", bundle.release, bundle.build)
+   })
 }
 
 #[cfg(test)]

@@ -1395,6 +1395,24 @@ pub fn hovered(hitbox: *const c_void, window: *const c_void) -> bool {
       .is_some_and(|sym| unsafe { (sym.is_hovered)(hitbox, window) })
 }
 
+/// Ends the mouse event `app` is dispatching (`cx.stop_propagation()`), so no
+/// later listener sees it. False when `propagate_event` was not located.
+///
+/// # Safety
+/// `app` is the live `&mut App` GPUI handed a mouse listener.
+pub unsafe fn stop_propagation(app: *mut u8) -> bool {
+   let Some(sym) = DISMISS_SYM.get() else {
+      return false;
+   };
+   if app.is_null() {
+      return false;
+   }
+   // SAFETY: `propagate_event` is a `bool` in `App`, located by `sigs`, and
+   // `app` is live per this function's contract.
+   unsafe { app.add(sym.propagate_event).write(0) };
+   true
+}
+
 /// `div`'s `Box<Interactivity>`, once the dismiss locators found where it is.
 pub fn interactivity(div: &mut RawDiv) -> Option<*mut u8> {
    let sym = DISMISS_SYM.get()?;

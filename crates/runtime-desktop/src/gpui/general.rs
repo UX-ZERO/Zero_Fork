@@ -5,7 +5,10 @@ use std::sync::{
    OnceLock,
 };
 
-use phoenix_runtime::update;
+use phoenix_runtime::update::{
+   self,
+   Channel,
+};
 
 use super::{
    Action,
@@ -197,6 +200,7 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
          action,
       ),
    );
+   card = b.push_div(b.push_div(card, b.divider()), channel_row(b));
    #[cfg(any(windows, target_os = "linux"))]
    {
       card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
@@ -204,8 +208,73 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
          card = b.push_div(b.push_div(card, b.divider()), discord_manifest_row(b));
       }
    }
+   #[cfg(target_os = "macos")]
+   if let Some(row) = discord_info_row(b) {
+      card = b.push_div(b.push_div(card, b.divider()), row);
+   }
    card = b.push_div(b.push_div(card, b.divider()), server_row(b));
    card
+}
+
+/// The Stable/Prerelease switch. The launcher fetches the chosen channel's
+/// loader when it next starts Discord, and this run keeps the channel it
+/// started with until then, so a switch shows a restart.
+fn channel_row(b: &Builder) -> RawDiv {
+   let chosen = crate::config::load().channel;
+   let active = update::channel();
+   let desc = match (chosen, active) {
+      (Channel::Stable, Channel::Stable) => {
+         "Get Sunbird builds from the prerelease branch before they reach a release. They can \
+          break: if one won't start, run Sunbird's installer or launcher with --channel stable."
+            .to_owned()
+      },
+      (Channel::Prerelease, Channel::Prerelease) => {
+         format!(
+            "On the prerelease channel (build {}). Turn this off to go back to Stable.",
+            update::VERSION
+         )
+      },
+      _ => {
+         format!(
+            "On {} until Discord restarts, then {}.",
+            active.label(),
+            chosen.label()
+         )
+      },
+   };
+   let switch = b.switch_row(
+      "sunbird-prerelease",
+      "Prerelease Channel",
+      Some(&desc),
+      chosen == Channel::Prerelease,
+      Action::SetStartupSetting(|config, on| {
+         config.channel = if on {
+            Channel::Prerelease
+         } else {
+            Channel::Stable
+         };
+      }),
+   );
+   if chosen == active {
+      return switch;
+   }
+   let mut stack = b.v_stack(8.0);
+   stack = b.push_div(stack, switch);
+   b.push_div(
+      stack,
+      b.action_row(
+         "sunbird-channel-restart",
+         "Restart Needed",
+         &format!(
+            "The launcher fetches Sunbird from {} when it starts Discord again.",
+            chosen.label()
+         ),
+         "Restart Discord",
+         BtnVariant::Primary,
+         BtnSize::Medium,
+         Action::RestartSunbird,
+      ),
+   )
 }
 
 /// Asks for explicit confirmation before enabling Sunbird Developer Mode.
@@ -474,6 +543,26 @@ fn discord_row(b: &Builder) -> RawDiv {
    let mut stack = b.v_stack(8.0);
    stack = b.push_div(stack, row);
    b.push_div(stack, b.progress_bar(fraction))
+}
+
+/// The installed Discord and the builds Sunbird is tested with. Discord's
+/// own updater keeps it current on macOS, so there is nothing to download.
+#[cfg(target_os = "macos")]
+fn discord_info_row(b: &Builder) -> Option<RawDiv> {
+   static FETCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+   let Some(pins) = crate::discord_pins::last() else {
+      if !FETCHING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+         std::thread::spawn(|| {
+            if crate::discord_pins::fetch().is_ok() {
+               crate::settings::refresh();
+            }
+         });
+      }
+      return None;
+   };
+   let line = pins.summary(crate::discord_version::installed().as_deref());
+   (!line.is_empty()).then(|| b.text_block("Discord", &line))
 }
 
 fn server_row(b: &Builder) -> RawDiv {

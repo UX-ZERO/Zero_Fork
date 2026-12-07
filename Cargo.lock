@@ -1270,6 +1270,7 @@ dependencies = [
 name = "phoenix-themes"
 version = "0.7.1"
 dependencies = [
+ "flub",
  "serde",
  "serde_json",
 ]

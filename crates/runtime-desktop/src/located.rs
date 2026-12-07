@@ -30,6 +30,7 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::located::{
    rebase,
+   save as write_cache,
    span,
 };
 use phoenix_sigs::{
@@ -534,12 +535,7 @@ pub fn save() {
    if !cache.changed {
       return;
    }
-   let Ok(bytes) = serde_json::to_vec(&cache.saved) else {
-      return;
-   };
-   // Written aside and moved, so a crash mid-write never leaves half a file.
-   let tmp = cache.path.with_extension("json.tmp");
-   if let Err(err) = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &cache.path)) {
+   if let Err(err) = write_cache(&cache.path, &cache.saved) {
       log::warn!("locators: could not save {}: {err}", cache.path.display());
    }
 }

@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "clear-urls"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -132,6 +132,13 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 [[package]]
 name = "font-changer"
 version = "0.2.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "game-activity-toggle"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]

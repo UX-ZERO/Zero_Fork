@@ -64,6 +64,8 @@ pub enum IconSpec {
 pub struct ButtonSpec {
    pub label:    String,
    pub icon:     Option<IconSpec>,
+   /// `Danger` draws an icon button in the theme's danger color.
+   pub style:    ButtonStyle,
    /// Drawn in the accent tint, like a toggle that is on.
    pub active:   bool,
    pub disabled: bool,
@@ -414,6 +416,18 @@ pub struct ChoiceSpec {
    pub danger: bool,
 }
 
+impl ChoiceSpec {
+   /// A row without an icon.
+   #[must_use]
+   pub fn new(label: &str, danger: bool) -> Self {
+      Self {
+         label: label.to_owned(),
+         icon: None,
+         danger,
+      }
+   }
+}
+
 /// Which context menu a plugin's row belongs in. Every menu but the
 /// message one is Desktop only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -580,13 +594,15 @@ pub struct WasmCommand {
    pub description: String,
    pub icon:        Option<IconSpec>,
    pub plugin:      String,
+   /// What `declare` declared, or `None` for a `register`ed command, which
+   /// takes the text typed after its name.
+   pub parameters:  Option<Vec<crate::arguments::Parameter>>,
 }
 
-/// What a wasm slash command returned from `commands-handler.run`.
+/// What a wasm slash command left to do once its reply was shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandOutcome {
-   None,
-   Reply(String),
+   Nothing,
    Send(String),
 }
 
@@ -654,6 +670,9 @@ pub trait Platform: Sync {
    /// saved choices yet.
    fn started(&self, first_run: bool, plugins: &[String]);
 
+   /// A plugin was turned on or off, installed, or removed after the start.
+   fn plugins_changed(&self) {}
+
    /// Redraws the settings pages, after what they show changed.
    fn refresh(&self);
 
@@ -674,6 +693,12 @@ pub trait Platform: Sync {
       _sticky: bool,
       _picture: Option<BannerPicture<'_>>,
    ) {
+   }
+
+   /// The Discord build this runs in, as `web/discord.json` and the site's
+   /// `discord_loaders` name it, when the platform reads one.
+   fn discord_build(&self) -> Option<String> {
+      None
    }
 
    /// Whether the site's loader updates this install, so site plugins wait

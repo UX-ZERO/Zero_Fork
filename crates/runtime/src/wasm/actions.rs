@@ -37,6 +37,7 @@ use crate::{
       },
       imports::{
          icon_uri,
+         next_id,
          refusal,
       },
       lock,
@@ -165,13 +166,12 @@ impl Guest {
       tag: u32,
       row: ui::Choice,
    ) -> Result<Resource<GifAction>, ui::UiError> {
-      static NEXT: AtomicU64 = AtomicU64::new(1);
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       if !self.gif_handler {
          return Err(ui::UiError::Refused);
       }
       let action = WasmGifAction {
-         id:     NEXT.fetch_add(1, Ordering::Relaxed),
+         id:     next_id(),
          plugin: self.plugin.name.clone(),
          row:    self.choice(row)?,
       };

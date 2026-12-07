@@ -11,7 +11,9 @@ use exports::sunbird::plugin::{
 use sunbird::plugin::{
    commands::{
       Command,
-      register,
+      Parameter,
+      ParameterKind,
+      declare,
    },
    entities::Message,
    json::{
@@ -82,10 +84,14 @@ struct Gif {
 const STORED: &str = "gifs";
 const LONGEST_NAME: usize = 32;
 
-const NAMING: u32 = 4;
-const GIF_COMMAND: u32 = 6;
-const LIBRARY_COMMAND: u32 = 7;
-const SENDING: u32 = 8;
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+enum Hook {
+   Naming,
+   GifCommand,
+   LibraryCommand,
+   Sending,
+}
+
 const SEND_KEY: &str = "replace";
 const OPEN_KEY: &str = "library";
 /// Tags are never reused during a plugin session, including after filtering or
@@ -748,7 +754,7 @@ struct GifNames;
 #[sunbird_sdk::plugin(
    grants: [messages, http],
    description: "Names your GIFs so :name: in a message sends them, with a library of every name",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "vimjoyer",
 )]
 impl Plugin for GifNames {
@@ -786,17 +792,17 @@ impl Plugin for GifNames {
          icon:   Some(Icon::Mana("Gif".to_owned())),
          danger: false,
       };
-      let picker = add_gif_action(NAMING, &row).ok();
-      let name = add_message_action(NAMING, &MessageAction {
+      let picker = add_gif_action(Hook::Naming.into(), &row).ok();
+      let name = add_message_action(Hook::Naming.into(), &MessageAction {
          row,
          priority: 0,
          conditional: true,
          children: Vec::new(),
       })
       .ok();
-      let send = hook_send(SENDING);
-      let command = |tag, name: &str, description: &str| {
-         register(tag, name, description, None)
+      let send = hook_send(Hook::Sending.into());
+      let command = |tag: Hook, name: &str, description: &str, parameters: &[Parameter]| {
+         declare(tag.into(), name, description, None, parameters)
             .inspect_err(|err| {
                sunbird::plugin::log::write(
                   sunbird::plugin::log::Level::Warn,
@@ -805,8 +811,18 @@ impl Plugin for GifNames {
             })
             .ok()
       };
-      let gif = command(GIF_COMMAND, "gif", "Sends one of your named GIFs");
-      let gifs = command(LIBRARY_COMMAND, "gifs", "Opens your named GIFs");
+      let gif = command(
+         Hook::GifCommand,
+         "namedgif",
+         "Sends one of your named GIFs",
+         &[Parameter {
+            name:        "name".to_owned(),
+            description: "The GIF's name".to_owned(),
+            kind:        ParameterKind::Text,
+            required:    true,
+         }],
+      );
+      let gifs = command(Hook::LibraryCommand, "gifs", "Opens your named GIFs", &[]);
       HELD.with_borrow_mut(|held| {
          held._name = name;
          held._picker = picker;
@@ -892,7 +908,7 @@ impl Plugin for GifNames {
    }
 
    async fn command(tag: u32, args: String, _place: Place) -> Outcome {
-      if tag == LIBRARY_COMMAND {
+      if Hook::try_from(tag) == Ok(Hook::LibraryCommand) {
          if open_library("").is_none() {
             return Outcome::Reply("Could not open the GIF library".to_owned());
          }

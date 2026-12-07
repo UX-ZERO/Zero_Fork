@@ -8,7 +8,6 @@
 //! Linux install that can be updated in place.
 
 use std::{
-   collections::HashMap,
    fmt::Write as _,
    fs::{
       self,
@@ -40,22 +39,17 @@ use std::{
    },
 };
 
-use phoenix_runtime::{
-   fetch,
-   update::DISCORD_BUILDS,
-};
+use phoenix_runtime::fetch;
 use sha2::{
    Digest as _,
    Sha256,
 };
 
-/// This OS's key in `distros`.
-const KEY: &str = match (cfg!(windows), cfg!(target_arch = "aarch64")) {
-   (true, true) => "windows-aarch64",
-   (true, false) => "windows-x86_64",
-   (false, true) => "linux-aarch64",
-   (false, false) => "linux-x86_64",
+use crate::discord_pins::{
+   self,
+   parts,
 };
+
 /// Discord's Phoenix manifest platform parameter for this OS.
 const PLATFORM: &str = if cfg!(windows) { "win" } else { "linux" };
 /// The marker `scripts/install-discord.sh` leaves in the folder it installed,
@@ -80,20 +74,6 @@ const RETRY_WAIT: Duration = Duration::from_secs(2);
 /// Discord's packages are a few hundred MB, so a wrong `size` can't fill the
 /// disk.
 const MAX_SIZE: u64 = 1 << 30;
-
-#[derive(serde::Deserialize)]
-struct Builds {
-   #[serde(default)]
-   distros: HashMap<String, PinnedDistro>,
-}
-
-#[derive(serde::Deserialize)]
-struct PinnedDistro {
-   version: String,
-   url:     String,
-   sha256:  String,
-   size:    u64,
-}
 
 #[derive(serde::Deserialize)]
 struct ManifestResponse {
@@ -266,6 +246,7 @@ pub fn known_manifests() -> Vec<ManifestEntry> {
 }
 
 fn set(state: State) {
+   crate::discord_prompt::changed(&state);
    *lock() = state;
    phoenix_runtime::refresh_settings();
 }
@@ -300,6 +281,32 @@ pub fn check() {
    thread::spawn(|| set(pinned().unwrap_or_else(State::Failed)));
 }
 
+/// Checks on this thread at startup, and offers the pinned build in a
+/// notification when Discord is older (once per pinned build). True when it
+/// is downloadable, so no other notice needs to point at it.
+pub fn offer_on_start() -> bool {
+   {
+      let mut state = lock();
+      if matches!(
+         *state,
+         State::Checking | State::Downloading { .. } | State::Unpacking(_)
+      ) {
+         return true;
+      }
+      *state = State::Checking;
+   }
+   let state = pinned().unwrap_or_else(State::Failed);
+   set(state.clone());
+   match state {
+      State::Available(distro) => {
+         crate::discord_prompt::offer(&distro);
+         true
+      },
+      State::Ready(_) => true,
+      _ => false,
+   }
+}
+
 fn pinned() -> Result<State, String> {
    #[cfg(target_os = "linux")]
    if managed_root().is_none() {
@@ -314,10 +321,7 @@ fn pinned() -> Result<State, String> {
          .unwrap_or_else(|| "Custom Discord build".to_owned());
       return Ok(State::Ready(label));
    }
-   let body = fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
-   let mut builds =
-      serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
-   let Some(pinned_distro) = builds.distros.remove(KEY) else {
+   let Some(pinned_distro) = discord_pins::fetch()?.pin else {
       return Ok(State::Current);
    };
    let pinned = parts(&pinned_distro.version).ok_or("discord.json has no valid Discord version")?;
@@ -459,9 +463,7 @@ fn parse_manifest_entries(channel: &str, body: &[u8]) -> Result<Vec<ManifestEntr
 }
 
 fn fetch_pinned_entry() -> Result<Option<ManifestEntry>, String> {
-   let body = fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
-   let mut builds = serde_json::from_slice::<Builds>(&body).map_err(|err| err.to_string())?;
-   let Some(distro) = builds.distros.remove(KEY) else {
+   let Some(distro) = discord_pins::fetch()?.pin else {
       return Ok(None);
    };
    Ok(Some(ManifestEntry {
@@ -629,6 +631,12 @@ fn join_version(nums: &[u32]) -> Option<String> {
 }
 
 fn allowed_url(url: &str) -> bool {
+   // A test server `discord.json` was taken from serves its packages too.
+   if let Some(origin) = discord_pins::local_origin()
+      && let Some(path) = url.strip_prefix(&origin)
+   {
+      return path.starts_with("/distro/phoenix/");
+   }
    let Some(rest) = url.strip_prefix("https://") else {
       return false;
    };
@@ -665,14 +673,12 @@ fn staging() -> Result<PathBuf, String> {
 /// the launcher's swap is two renames.
 #[cfg(target_os = "linux")]
 fn staging() -> Result<PathBuf, String> {
-   let root = managed_root().ok_or(UNMANAGED)?;
+   let root = managed_root()
+      .ok_or("Sunbird can only update a Discord installed with install-discord.sh")?;
    let mut dir = root.into_os_string();
    dir.push(".update");
    Ok(PathBuf::from(dir))
 }
-
-#[cfg(target_os = "linux")]
-const UNMANAGED: &str = "Sunbird can only update a Discord installed with install-discord.sh";
 
 /// The folder `scripts/install-discord.sh` installed this Discord in, found by
 /// its marker above the running executable.
@@ -837,20 +843,14 @@ fn hex(bytes: &[u8]) -> String {
    })
 }
 
-fn parts(version: &str) -> Option<Vec<u32>> {
-   version.split('.').map(|part| part.parse().ok()).collect()
-}
-
 /// The row's line, and the fraction downloaded while it downloads.
 #[must_use]
 pub fn describe(state: &State) -> (String, Option<f32>) {
-   const MB: f64 = 1_048_576.0;
-   let installed = crate::discord_version::installed().unwrap_or_else(|| "?".to_owned());
-   #[expect(
-      clippy::cast_precision_loss,
-      reason = "a few hundred MB, shown rounded"
-   )]
-   let mb = |bytes: u64| bytes as f64 / MB;
+   let installed = crate::discord_version::installed();
+   let summary = discord_pins::last()
+      .unwrap_or_default()
+      .summary(installed.as_deref());
+   let installed = installed.unwrap_or_else(|| "?".to_owned());
    match state {
       State::Unchecked | State::Checking => {
          (
@@ -858,25 +858,30 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
             None,
          )
       },
-      State::Current => (format!("Discord {installed} is up to date."), None),
+      State::Current if summary.is_empty() => (format!("Discord {installed} is up to date."), None),
+      State::Current => (summary, None),
       #[cfg(target_os = "linux")]
       State::Unmanaged => {
          (
-            "Sunbird updates Discord when it was installed with \
-             `curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh`. An \
-             AppImage can't be updated in place."
-               .to_owned(),
+            format!(
+               "{summary} Sunbird updates Discord when it was installed with `curl -fsSL \
+                https://assets.sunbird.tools/plugins/install-discord.sh | sh`. An AppImage \
+                can't be updated in place."
+            )
+            .trim_start()
+            .to_owned(),
             None,
          )
       },
       State::Available(distro) => {
          (
             format!(
-               "Discord {} is the build Sunbird supports (this is {installed}). The download is \
-                {:.0} MB.",
+               "{summary} Discord {} is a {:.0} MB download.",
                distro.version,
                mb(distro.size)
-            ),
+            )
+            .trim_start()
+            .to_owned(),
             None,
          )
       },
@@ -913,6 +918,17 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
       },
       State::Failed(err) => (format!("Discord update failed: {err}"), None),
    }
+}
+
+/// `bytes` in MB, for showing.
+#[must_use]
+pub fn mb(bytes: u64) -> f64 {
+   #[expect(
+      clippy::cast_precision_loss,
+      reason = "a few hundred MB, shown rounded"
+   )]
+   let bytes = bytes as f64;
+   bytes / 1_048_576.0
 }
 
 #[cfg(test)]

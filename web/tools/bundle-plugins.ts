@@ -1,7 +1,7 @@
 // Bundles plugins/*/src/index.ts into web/plugins/<name>.js (esbuild IIFE, es2023, opened by the `// @` lines
 // written from plugins/<name>/manifest.ts), builds the Rust plugins into web/plugins/<name>.wasm, and lists
-// both in web/plugins/index.json for the site. It also fetches the plugins web/external.json pins (built in
-// other repos) into web/plugins and lists them the same way.
+// both in web/plugins/index.json for the site. It also fetches the plugins of the releases web/external.json
+// pins (built in other repos) into web/plugins and lists them the same way.
 // usage: node web/tools/bundle-plugins.ts   (esbuild on PATH, or ESBUILD=path/to/esbuild)
 //        node web/tools/bundle-plugins.ts --out <dir> [name...]   bundles only, unlisted ones too, for dev builds
 //                                                                  (external plugins only when named)
@@ -35,6 +35,51 @@ interface Packed {
   name: string;
   manifest: { description: string; warning?: string; unlisted?: boolean; platform?: Phoenix.Manifest['platform'] };
 }
+
+// web/discord.json's `loaders`, a Discord build that this Sunbird no longer runs on mapped to the last release
+// that did, as version.json's `discord_loaders`: the build's release, that release's loader version, and the CRC-32
+// of each desktop loader in it by platform (`linux-x86_64`, `macos-arm64`, `windows-x86_64`). The loaders come from
+// the release's site.tar.gz, which scripts/old-loaders.sh unpacks into web/loaders/<release>/ for the site to serve
+// at loaders/<release>/<file>, and each must match the CRC-32 that release's own version.json listed.
+interface DiscordLoader {
+  release: string;
+  version: string;
+  crcs: Record<string, number>;
+}
+const discordLoaders = (): Record<string, DiscordLoader> => {
+  const web = fileURLToPath(new URL('../', import.meta.url));
+  const builds: {
+    desktop?: Record<string, string>;
+    distros?: Record<string, { version: string; previous?: { version: string } }>;
+    loaders?: Record<string, string>;
+  } = JSON.parse(readFileSync(`${web}discord.json`, 'utf8'));
+  const tested = new Set([
+    ...Object.values(builds.desktop ?? {}),
+    ...Object.values(builds.distros ?? {}).flatMap((pin) => [pin.version, pin.previous?.version ?? []].flat()),
+  ]);
+  const map: Record<string, DiscordLoader> = {};
+  for (const [build, release] of Object.entries(builds.loaders ?? {})) {
+    if (!/^\d+(\.\d+)+$/.test(build)) throw new Error(`discord.json loaders: ${build} is not a dotted build`);
+    if (!/^v\d+\.\d+\.\d+$/.test(release)) throw new Error(`discord.json loaders: ${release} is not a release tag`);
+    if (tested.has(build)) throw new Error(`discord.json loaders: ${build} is pinned, so this release runs on it`);
+    const dir = `${web}loaders/${release}/`;
+    if (!existsSync(`${dir}version.json`)) throw new Error(`no ${dir}version.json, run scripts/old-loaders.sh first`);
+    const site: { loader: string; loader_crcs?: Record<string, number> } = JSON.parse(
+      readFileSync(`${dir}version.json`, 'utf8'),
+    );
+    const crcs: Record<string, number> = {};
+    for (const name of readdirSync(dir).sort()) {
+      const platform = name.match(/^(?:lib)?phoenix-((?:linux|macos|windows)-[\w]+)\.(?:so|dylib|dll)$/)?.[1];
+      if (platform === undefined) continue;
+      const crc = crc32(readFileSync(`${dir}${name}`));
+      if (site.loader_crcs?.[name] !== crc) throw new Error(`${dir}${name} is not the loader ${release} shipped`);
+      crcs[platform] = crc;
+    }
+    if (Object.keys(crcs).length === 0) throw new Error(`${dir} has no desktop loaders`);
+    map[build] = { release, version: site.loader, crcs };
+  }
+  return map;
+};
 
 // The `// @` lines crates/runtime reads in Header and permissions.rs.
 const banner = (manifest: Phoenix.Manifest): string => {
@@ -117,40 +162,38 @@ for (const name of readdirSync(`${root}plugins`).sort()) {
     ...(manifest.warning ? { warning: manifest.warning } : {}),
   });
 }
-// web/external.json lists plugins built in other repos, either pinned as { "name", "url", "sha256" }
-// (reviewed per bump) or pulled from a trusted repo's latest release external.json as { "repo": "owner/repo" }.
+// web/external.json pins each other repo's release by tag and the sha256 of its external.json, so a plugin
+// bump goes through review here. That list pins every plugin file by sha256 under the same release.
 interface ExternalPin {
   name: string;
   url: string;
   sha256: string;
 }
-type ExternalEntry = ExternalPin | { repo: string };
-const rawExternals: ExternalEntry[] = JSON.parse(
+const sha256Hex = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const releases: { repo: string; tag: string; sha256: string }[] = JSON.parse(
   readFileSync(fileURLToPath(new URL('../external.json', import.meta.url)), 'utf8'),
 );
 const needExternals = !dev || only.some((name) => !existsSync(`${root}plugins/${name}`));
 const externals: ExternalPin[] = [];
-if (needExternals) {
-  for (const entry of rawExternals) {
-    if ('repo' in entry) {
-      if (!/^[\w.-]+\/[\w.-]+$/.test(entry.repo)) throw new Error(`invalid external repo: ${entry.repo}`);
-      const listUrl = `https://github.com/${entry.repo}/releases/latest/download/external.json`;
-      const response = await fetch(listUrl);
-      if (!response.ok) throw new Error(`${entry.repo}: ${listUrl} answered ${response.status}`);
-      const items: unknown = await response.json();
-      if (!Array.isArray(items)) throw new Error(`${entry.repo}: ${listUrl} did not return a JSON array`);
-      for (const item of items) {
-        if (
-          typeof item !== 'object' || item === null
-          || typeof item.name !== 'string' || typeof item.url !== 'string' || typeof item.sha256 !== 'string'
-        ) {
-          throw new Error(`${entry.repo}: ${listUrl} has an invalid plugin entry`);
-        }
-        externals.push({ name: item.name, url: item.url, sha256: item.sha256 });
-      }
-    } else {
-      externals.push(entry);
+for (const { repo, tag, sha256 } of needExternals ? releases : []) {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^[\w.-]+$/.test(tag)) throw new Error(`invalid external release: ${repo} ${tag}`);
+  const assets = `https://github.com/${repo}/releases/download/${tag}/`;
+  const response = await fetch(`${assets}external.json`);
+  if (!response.ok) throw new Error(`${repo}: ${assets}external.json answered ${response.status}`);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const hash = sha256Hex(bytes);
+  if (hash !== sha256) throw new Error(`${repo}: ${assets}external.json has sha256 ${hash}, web/external.json pins ${sha256}`);
+  const items: unknown = JSON.parse(bytes.toString('utf8'));
+  if (!Array.isArray(items)) throw new Error(`${repo}: ${assets}external.json is not a JSON array`);
+  for (const item of items) {
+    if (
+      typeof item !== 'object' || item === null
+      || typeof item.name !== 'string' || typeof item.sha256 !== 'string'
+      || typeof item.url !== 'string' || !item.url.startsWith(assets)
+    ) {
+      throw new Error(`${repo}: ${assets}external.json has an invalid plugin entry`);
     }
+    externals.push({ name: item.name, url: item.url, sha256: item.sha256 });
   }
 }
 const seenExternals = new Set<string>();
@@ -162,7 +205,7 @@ for (const { name, url, sha256 } of externals) {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${name}: ${url} answered ${response.status}`);
   const bytes = Buffer.from(await response.arrayBuffer());
-  const hash = createHash('sha256').update(bytes).digest('hex');
+  const hash = sha256Hex(bytes);
   if (hash !== sha256.toLowerCase()) throw new Error(`${name}: ${url} has sha256 ${hash}, external.json lists ${sha256}`);
   const isWasm = bytes.subarray(0, 4).equals(Buffer.from([0x00, 0x61, 0x73, 0x6d]));
   const manifest = isWasm ? wasmManifest(bytes) : bannerManifest(bytes.toString('utf8'));
@@ -250,9 +293,12 @@ if (existsSync(so)) {
   );
   // Older runtimes read only `plugins`, so they never ask for a .wasm.
   const wasm_plugins = Object.fromEntries(wasm.map((name) => [name, crc32(readFileSync(`${out}${name}.wasm`))]));
+  // Last, and keyed by platform rather than file name: older launchers take the first `"loader"` and every
+  // `"<loader file>": <crc>` line of this file, so the map must never repeat either.
+  const discord_loaders = discordLoaders();
   writeFileSync(
     fileURLToPath(new URL('../version.json', import.meta.url)),
-    JSON.stringify({ loader, loader_crcs, launcher_crcs, plugins, wasm_plugins }, null, 2) + '\n',
+    JSON.stringify({ loader, loader_crcs, launcher_crcs, plugins, wasm_plugins, discord_loaders }, null, 2) + '\n',
   );
 } else {
   console.log('no libphoenix-android-arm64.so, leaving web/version.json as it is');

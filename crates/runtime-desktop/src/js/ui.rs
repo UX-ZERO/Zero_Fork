@@ -22,6 +22,7 @@ use phoenix_runtime::{
    ChoiceSpec,
    IconSpec,
    MenuTarget,
+   arguments::Input,
    discord::RequestAction,
    js::{
       Engine,
@@ -1713,6 +1714,7 @@ fn add_composer_button<'js>(
       id,
       label,
       tint,
+      background: None,
       icon,
    });
 
@@ -1757,7 +1759,7 @@ fn add_composer_button<'js>(
             if !live {
                return Ok(());
             }
-            let button = {
+            buttons::set(place, {
                let mut state = state.borrow_mut();
                if let Some(label) = label {
                   state.0 = label;
@@ -1774,10 +1776,10 @@ fn add_composer_button<'js>(
                   id,
                   label: state.0.clone(),
                   tint: state.1,
+                  background: None,
                   icon: state.2,
                }
-            };
-            buttons::set(place, button);
+            });
             Ok(())
          },
       )?,
@@ -2831,7 +2833,7 @@ pub fn intercept_send_body(
       if !hooked
          && !commanded
          && !phoenix_runtime::wasm_intercepts_sends()
-         && !phoenix_runtime::wasm_has_commands()
+         && !phoenix_runtime::wasm::commands::has_commands()
       {
          return RequestAction::Pass;
       }
@@ -2846,37 +2848,7 @@ pub fn intercept_send_body(
          return RequestAction::Pass;
       };
       let typed = match commands::typed(&original) {
-         Some((name, args)) => {
-            let js = ctx.map_or(Outcome::Unknown, |ctx| {
-               commands::run(ctx, name, args, channel_id)
-            });
-            match js {
-               Outcome::Unknown => {
-                  match phoenix_runtime::wasm_run_command(
-                     name,
-                     args,
-                     channel_id.parse().ok(),
-                     None,
-                  ) {
-                     Some(phoenix_runtime::CommandOutcome::Send(text)) if !text.is_empty() => {
-                        Outcome::Send(text)
-                     },
-                     Some(phoenix_runtime::CommandOutcome::Reply(reply)) => {
-                        if !reply.is_empty() {
-                           phoenix_runtime::toast(&reply);
-                        }
-                        Outcome::Nothing
-                     },
-                     Some(
-                        phoenix_runtime::CommandOutcome::None
-                        | phoenix_runtime::CommandOutcome::Send(_),
-                     ) => Outcome::Nothing,
-                     None => Outcome::Unknown,
-                  }
-               },
-               other => other,
-            }
-         },
+         Some((name, args)) => commands::run_any(ctx, name, Input::Typed(args), channel_id),
          None => Outcome::Unknown,
       };
       let value = match typed {
@@ -2908,7 +2880,11 @@ pub fn send_context<'js>(ctx: &Ctx<'js>, channel_id: &str) -> rquickjs::Result<O
    let argument = Object::new(ctx.clone())?;
    argument.set("channelId", channel_id)?;
    argument.set("currentUserId", Value::new_null(ctx.clone()))?;
-   argument.set("reply", Function::new(ctx.clone(), String::new)?)?;
+   // Desktop shows a wasm command's reply the same way.
+   argument.set(
+      "reply",
+      Function::new(ctx.clone(), |text: String| phoenix_runtime::toast(&text))?,
+   )?;
    Ok(argument)
 }
 

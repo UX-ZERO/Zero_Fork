@@ -1162,11 +1162,12 @@ declare namespace Phoenix {
     | `${Platform}-${"x86" | "arm" | "i686" | "x86_64" | "armv7" | "arm64" | "aarch64"}`;
 
   /// A library exports `int sunbird_native_init(const SunbirdApi *api)` (0 on success) and may
-  /// export `void sunbird_native_unload(void)`. `api` is `{ u32 version; usize context;
-  /// log(context, level, text, len); hook(context, target, detour, void **original) -> i32;
-  /// unhook(context, target) -> i32 }` (`crates/runtime/src/native.rs`, version 1). Hooks go
-  /// through Sunbird's ShadowHook, so they don't collide with Sunbird's own, and come off when the
-  /// plugin unloads. The library stays mapped after that, and a reload calls `init` again.
+  /// export `void sunbird_native_unload(void)`. `api` is `Api` in `crates/runtime/src/native.rs`
+  /// (version 1): `u32 version`, `usize context`, then `log`, `hook`, `unhook`, `query`,
+  /// `observe_draw`, `redraw`, `index`, `cached`, `cache`, `keep_frames` and `present_again`,
+  /// each taking `context` first. Hooks go through Sunbird's ShadowHook, so they don't collide
+  /// with Sunbird's own, and come off when the plugin unloads. The library stays mapped after
+  /// that, and a reload calls `init` again.
   /// A library may also export `int sunbird_native_early(const SunbirdApi *api)`: from the next
   /// start on, while its plugin stays on, it runs from Sunbird's constructor before Discord's own
   /// code, and the first `load` of such a library asks the user to restart.
@@ -1842,17 +1843,43 @@ declare namespace Phoenix {
     plugin: string;
   }
 
+  /// One value a command takes. Desktop lists it as an option in Discord's command UI; mobile
+  /// reads it from the words typed after `/name` (a `"quoted run"` counts as one word, and a last
+  /// `text` option takes the rest of the line).
+  interface CommandOption {
+    /// Lowercase, without spaces, at most 32 characters.
+    name: string;
+    description?: string;
+    /// `text` when left out.
+    type?: "text" | "integer" | "number" | "boolean" | "user" | "channel" | "role";
+    /// Required options come before optional ones.
+    required?: boolean;
+  }
+
+  /// What `execute` gets besides the `UiContext`: the declared options' values by name, numbers and
+  /// booleans as themselves, users, channels and roles as id strings. Options left out are missing.
+  interface CommandContext extends UiContext {
+    options?: Record<string, string | number | boolean>;
+  }
+
   /// Slash commands typed in the message box. Matching ones are listed first in Discord's `/`
   /// suggestions, and picking one fills in `/name `. Desktop lists them as a Sunbird app's
-  /// commands with one `args` option.
+  /// commands, with the declared `options` and none when a command declares none.
   interface Commands {
-    /// `execute` runs when `/name args` is sent. Return text to send that instead, or nothing
-    /// (or a promise) to send nothing.
+    /// `execute` runs when `/name ...` is sent, with the text after the name as `args` (the
+    /// options' values in order, on desktop) and the declared options in `ctx.options`. Values
+    /// that don't fit the options show why instead of running it. Return text to send that
+    /// instead, or nothing (or a promise) to send nothing. `ctx.reply` shows text only to the
+    /// user.
     register(options: {
       name: string;
       description?: string;
       icon?: Icon;
-      execute(args: string, ctx: UiContext): string | { content: string } | void | Promise<unknown>;
+      options?: CommandOption[];
+      execute(
+        args: string,
+        ctx: CommandContext,
+      ): string | { content: string } | void | Promise<unknown>;
     }): Remover;
     list(): CommandInfo[];
   }
