@@ -52,6 +52,7 @@ pub mod installer;
 pub mod js;
 pub mod local;
 pub mod located;
+pub mod native;
 pub mod permissions;
 mod platform;
 mod plugin_platform;
@@ -844,6 +845,7 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, 
 /// Saves `bytes` from `origin` as plugin `name`, a wasm component by its magic
 /// bytes or else JS source.
 fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installed, Error> {
+   native::forget(&name);
    let previous = plugins().into_iter().find(|plugin| plugin.name == name);
    if bytes.starts_with(WASM_MAGIC) {
       {
@@ -977,6 +979,7 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    initial_plugins::finish_pending(&state.home, name)?;
    update::discard_staged(&state.home, name)?;
+   native::forget(name);
    if let Some(host) = wasm_owner(name) {
       let file = state.plugins_dir().join(format!("{name}.wasm"));
       std::fs::remove_file(&file).map_err(io_error(&file))?;

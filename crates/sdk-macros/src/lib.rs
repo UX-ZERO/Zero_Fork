@@ -51,6 +51,7 @@ enum Grant {
    DiscordWrite,
    Http,
    Messages,
+   Native,
 }
 
 impl Grant {
@@ -62,10 +63,11 @@ impl Grant {
          "discord_write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
+         "native" => Ok(Self::Native),
          _ => {
             Err(syn::Error::new(
                ident.span(),
-               "not a grant: gateway, rewrite, discord_read, discord_write, http, messages",
+               "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, native",
             ))
          },
       }
@@ -79,6 +81,7 @@ impl Grant {
          Self::DiscordWrite => "with-discord-write",
          Self::Http => "with-http",
          Self::Messages => "with-messages",
+         Self::Native => "with-native",
       }
    }
 }

@@ -155,7 +155,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 21] = [
+const GRANTED: [(&str, Option<Permission>); 22] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -175,6 +175,7 @@ const GRANTED: [(&str, Option<Permission>); 21] = [
    ("discord-write", Some(Permission::DiscordWrite)),
    ("http", Some(Permission::Http)),
    ("messages", Some(Permission::Messages)),
+   ("native", Some(Permission::Native)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -1001,6 +1002,7 @@ impl Plugin {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      crate::native::unload(&self.shared.name);
    }
 
    /// Marks a start under `token` failed, unless something overtook it.
@@ -1024,6 +1026,7 @@ impl Plugin {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      crate::native::unload(&self.shared.name);
    }
 
    /// Restarts after a backoff when `session`, which trapped, still runs the

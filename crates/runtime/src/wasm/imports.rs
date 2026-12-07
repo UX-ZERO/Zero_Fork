@@ -92,6 +92,7 @@ use crate::{
             http,
             log as guest_log,
             messages,
+            native,
             rewrite,
             settings,
             storage,
@@ -1613,6 +1614,35 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
          ) => Err(http::FetchError::BadUrl),
          Err(err) => Err(http::FetchError::Network(err.to_string())),
       }
+   }
+}
+
+impl native::Host for Guest {
+   fn call(
+      &mut self,
+      library: u32,
+      name: String,
+      arg: Vec<u8>,
+   ) -> Result<Option<Vec<u8>>, String> {
+      crate::native::call(&self.plugin.name, library, &name, &arg)
+   }
+}
+
+impl<T: Send> native::HostWithStore<T> for HasSelf<Guest> {
+   async fn load(
+      accessor: &Accessor<T, Self>,
+      url: String,
+      sha256: String,
+   ) -> Result<u32, String> {
+      let plugin = owner(accessor);
+      if !crate::native::allowed(&plugin.name) {
+         return Err("waiting for the user to allow native code".to_owned());
+      }
+      let name = plugin.name.clone();
+      off_thread(&plugin, move || crate::native::load(&name, &url, &sha256))
+         .await
+         .ok_or_else(|| "no thread for the download".to_owned())?
+         .and_then(|id| u32::try_from(id).map_err(|err| err.to_string()))
    }
 }
 

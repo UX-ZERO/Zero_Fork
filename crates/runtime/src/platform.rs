@@ -771,6 +771,30 @@ pub trait Platform: Sync {
       Err(LookError::NotOnThisPlatform)
    }
 
+   /// What a native library's `query` asks the platform, like a locator's
+   /// result as JSON. `None` for what the platform doesn't know.
+   fn native_query(&self, _what: &str) -> Option<String> {
+      None
+   }
+
+   /// Asks every visible window for a frame, for a native library drawing
+   /// something that moves.
+   fn request_frames(&self) {}
+
+   /// Keeps visible windows presenting on every display refresh (turning off
+   /// GPUI's damage tracking, hooking `Window::present`, and running a frame
+   /// pump) while `on`, or puts things back when `!on`. Returns whether this
+   /// build supports it.
+   fn animate_frames(&self, _on: bool) -> bool {
+      false
+   }
+
+   /// From inside a window's draw: asks for that window to present again once
+   /// `Window::present` finishes, without re-laying out its UI. When
+   /// `pace_with_display`, Wayland chains the next frame on the compositor's
+   /// frame callback instead of waiting for a timer.
+   fn present_again(&self, _pace_with_display: bool) {}
+
    /// Shows a picker of `options`, or with `message` a dialog, and waits for
    /// the index picked, `None` when dismissed. Blocks, so call it off
    /// Discord's UI threads.

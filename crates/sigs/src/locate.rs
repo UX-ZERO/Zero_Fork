@@ -32,6 +32,8 @@ pub mod folder_icon;
 #[cfg(desktop_locators)]
 pub mod forward;
 #[cfg(desktop_locators)]
+pub mod frames;
+#[cfg(desktop_locators)]
 pub mod gateway;
 #[cfg(desktop_locators)]
 pub mod gif_picker;
@@ -1088,6 +1090,27 @@ pub const LOCATORS: &[Locator] = &[
                   .map_or_else(|| "off".to_owned(), |at| format!("+{at:#x}"))
             ))
          })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "window frames",
+      families: DESKTOP,
+      run:      |ix| {
+         if matches!(ix.isa, crate::index::Isa::X86_64 { .. })
+            && ix.image.format != phoenix_hook::image::Format::MachO
+         {
+            frames::window_frames(ix).and_then(|found| {
+               Ok(format!(
+                  "present {}, needs_present +{:#x}, damage_switch {:#x}",
+                  hookable(ix, found.present)?,
+                  found.needs_present,
+                  found.damage_switch
+               ))
+            })
+         } else {
+            Ok("Windows and Linux x86-64 only".to_owned())
+         }
       },
    },
    #[cfg(desktop_locators)]
