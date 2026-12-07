@@ -1,4 +1,3 @@
-
 use std::{
    cell::{
       Cell,
@@ -66,30 +65,31 @@ const SETTING_NOTIFY: &str = "notifyBlockedRequests";
 const SETTING_KEEP_STATS: &str = "keepStatistics";
 const SETTING_SHOW_REPORT: &str = "showDetailedReport";
 const SETTING_RESET_STATS: &str = "resetStatistics";
-
-// The original v1 statistics format had these six route counters. Keep them
-// mandatory when loading that format; metricsV2 is a newly-added counter.
-const LEGACY_ROUTE_KEYS: [&str; 6] = [
+const REQUIRED_ROUTE_KEYS: [&str; 5] = [
    "science",
    "metrics",
    "track",
    "telemetry",
    "analytics",
-   "gameDetection",
 ];
+
+const LEGACY_GAME_DETECTION_KEY: &str = "gameDetection";
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
    Science,
-   // One prefix interceptor handles both /metrics/v2 and /metrics. The tag is
-   // also used by deferred notifications for the v2 route.
+
+   // One prefix interceptor handles both /metrics/v2 and /metrics.
+   // The tag is also used by deferred notifications for the v2 route.
    MetricsV2,
+
    // This tag is used by deferred notifications for the legacy /metrics route.
    Metrics,
+
    Track,
    Telemetry,
    Analytics,
-   GameDetection,
+
    ReportPage,
    ReportCopy,
    ReportRefresh,
@@ -105,7 +105,7 @@ struct RouteInfo {
    badge_related: bool,
 }
 
-const ROUTES: [RouteInfo; 7] = [
+const ROUTES: [RouteInfo; 6] = [
    RouteInfo {
       tag: Hook::Science,
       key: "science",
@@ -154,14 +154,6 @@ const ROUTES: [RouteInfo; 7] = [
       title: "Additional analytics",
       badge_related: false,
    },
-   RouteInfo {
-      tag: Hook::GameDetection,
-      key: "gameDetection",
-      method: Method::Get,
-      path: "/applications/detectable",
-      title: "Game-detection catalogue",
-      badge_related: true,
-   },
 ];
 
 #[derive(Clone, Copy)]
@@ -201,7 +193,7 @@ fn define_settings() {
       switch_setting(
          SETTING_BADGE_COMPATIBILITY,
          "Allow Telemetry necessary for badge progression",
-         "Allows POST /science and GET /applications/detectable while keeping other monitored telemetry blocked. This may help Game Time / Game Variety progression, but is not guaranteed.",
+         "Allows POST /science while keeping the other monitored telemetry endpoints blocked. /science is a broad analytics endpoint, not a documented badge-only endpoint; this is best-effort compatibility and may allow unrelated analytics.",
          false,
       ),
       switch_setting(
@@ -229,7 +221,7 @@ fn define_settings() {
          key: SETTING_RESET_STATS.to_owned(),
          title: "Reset Statistics".to_owned(),
          description: Some(
-            "Deletes the blocked-request history and resets every counter to zero. The result is checked before a success message is shown."
+            "Resets the blocked-request history and every counter to zero. The result is checked before a success message is shown."
                .to_owned(),
          ),
          kind: Kind::Button(None),
@@ -283,21 +275,29 @@ impl Statistics {
          started_at_ms: now(),
          ..Self::default()
       };
+
       stats.ensure_routes();
       stats
    }
 
+   /// Adds counters for the currently monitored routes.
+   //
+   /// Retired routes are deliberately not recreated here. In particular, gameDetection is only accepted by the migration code below.
    fn ensure_routes(&mut self) {
       for route in ROUTES {
-         self.route_counts.entry(route.key.to_owned()).or_insert(0);
+         self.route_counts
+            .entry(route.key.to_owned())
+            .or_insert(0);
       }
+
       if self.started_at_ms == 0 {
          self.started_at_ms = now();
       }
    }
 
-   /// Reject malformed or internally inconsistent snapshots rather than
-   /// silently treating them as empty statistics and overwriting the old data.
+   /// Reject malformed or internally inconsistent snapshots rather than silently treating them as empty statistics and overwriting old data.
+   ///
+   /// The validator accepts the retired gameDetection counter and its history solely so they can be removed safely by the migration step.
    fn is_valid(&self) -> bool {
       if self.started_at_ms == 0
          || self.history.len() > MAX_HISTORY_ENTRIES
@@ -306,50 +306,105 @@ impl Statistics {
          return false;
       }
 
-      for key in LEGACY_ROUTE_KEYS {
+      // These counters were part of the original statistics format.
+      for key in REQUIRED_ROUTE_KEYS {
          if !self.route_counts.contains_key(key) {
             return false;
          }
       }
 
-      if self
-         .route_counts
-         .keys()
-         .any(|key| !ROUTES.iter().any(|route| route.key == key.as_str()))
-      {
+      // Only current routes and the retired gameDetection counter are valid.
+      // Unknown keys indicate a malformed or incompatible snapshot.
+      if self.route_counts.keys().any(|key| {
+         !ROUTES.iter().any(|route| route.key == key.as_str())
+            && key.as_str() != LEGACY_GAME_DETECTION_KEY
+      }) {
          return false;
       }
 
-      let counted_total = ROUTES.iter().fold(0_u64, |total, route| {
-         total.saturating_add(self.route_counts.get(route.key).copied().unwrap_or(0))
-      });
+      // All stored counters must add up to the stored total. This includes the retired gameDetection counter before it is removed by migration.
+      let counted_total = self.route_counts.values().fold(
+         0_u64,
+         |total, count| total.saturating_add(*count),
+      );
+
       if counted_total != self.total_blocked {
          return false;
       }
 
+      // Check that every history entry describes a known current or supported legacy route, and that retained history does not exceed its counter.
+      let mut history_counts: BTreeMap<String, u64> = BTreeMap::new();
+
       for entry in &self.history {
-         let Some(route) = ROUTES.iter().find(|route| route.key == entry.route_key.as_str()) else {
+         if entry.timestamp_ms == 0 {
             return false;
+         }
+
+         let valid_route_entry = if entry.route_key == LEGACY_GAME_DETECTION_KEY {
+            // Previous version incorrectly treated the game catalogue as telemetry. Accept its exact historical shape for migration.
+            entry.method == "GET"
+               && entry.path == "/applications/detectable"
+               && entry.title == "Game-detection catalogue"
+         } else if let Some(route) = ROUTES
+            .iter()
+            .find(|route| route.key == entry.route_key.as_str())
+         {
+            // Older versions used the `metrics` key for POST /metrics/v2.
+            // Accept those entries so otherwise valid saved history survives
+            // the update. New entries use the dedicated `metricsV2` key.
+            let legacy_metrics_v2 = entry.route_key == "metrics"
+               && entry.method == "POST"
+               && entry.path == "/metrics/v2"
+               && entry.title == "Client metrics";
+
+            let matches_current_route = entry.method == method_name(route.method)
+               && entry.path == route.path
+               && entry.title == route.title;
+
+            matches_current_route || legacy_metrics_v2
+         } else {
+            false
          };
 
-         // The merge-base version used the `metrics` key for POST /metrics/v2.
-         // Accept those older entries as valid so a plugin update does not
-         // discard an otherwise intact history. New entries use `metricsV2`.
-         let legacy_metrics_v2 = entry.route_key == "metrics"
-            && entry.method == "POST"
-            && entry.path == "/metrics/v2"
-            && entry.title == "Client metrics";
+         if !valid_route_entry {
+            return false;
+         }
 
-         let matches_current_route = entry.method == method_name(route.method)
-            && entry.path == route.path
-            && entry.title == route.title;
+         let count = history_counts
+            .entry(entry.route_key.clone())
+            .or_insert(0);
 
-         if entry.timestamp_ms == 0 || !(matches_current_route || legacy_metrics_v2) {
+         *count = (*count).saturating_add(1);
+      }
+
+      // Every retained history entry must be backed by an aggregate counter.
+      // The aggregate may be larger because the detailed history is capped.
+      for (key, history_count) in &history_counts {
+         if self.route_counts.get(key).copied().unwrap_or(0) < *history_count {
             return false;
          }
       }
 
       true
+   }
+
+   /// Removes the obsolete game-catalogue data from a previously saved statistics snapshot.
+   ///
+   /// The old aggregate count is subtracted from total_blocked, and its detailed history entries are discarded. This prevents old catalogue requests from appearing as blocked telemetry in the new report.
+   ///
+   /// Returns true if the snapshot contained legacy data and was changed.
+   fn remove_legacy_game_detection_data(&mut self) -> bool {
+      let legacy_count = self.route_counts.remove(LEGACY_GAME_DETECTION_KEY);
+      let previous_history_len = self.history.len();
+
+      self.history
+         .retain(|entry| entry.route_key != LEGACY_GAME_DETECTION_KEY);
+
+      if let Some(count) = legacy_count {
+         self.total_blocked = self.total_blocked.saturating_sub(count);
+      }
+
+      legacy_count.is_some() || self.history.len() != previous_history_len
    }
 }
 
@@ -367,9 +422,8 @@ thread_local! {
    static STATISTICS: RefCell<Statistics> = RefCell::new(Statistics::fresh());
    static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
    static REPORT_PAGE: RefCell<Option<ReportPage>> = const { RefCell::new(None) };
-   // False means writes are suspended because the previous load or write
-   // failed. This prevents later traffic from silently overwriting recoverable
-   // saved data. An explicit successful reset or snapshot write clears it.
+
+   // False means writes are suspended because the previous load or write failed. This prevents later traffic from silently overwriting recoverable saved data. An explicit successful reset or snapshot write clears it.
    static PERSISTENCE_READY: Cell<bool> = const { Cell::new(false) };
    static PERSISTENCE_PROBLEM: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -395,7 +449,6 @@ fn route_for_tag(tag: Hook) -> Option<RouteInfo> {
       Hook::Track => Some(ROUTES[3]),
       Hook::Telemetry => Some(ROUTES[4]),
       Hook::Analytics => Some(ROUTES[5]),
-      Hook::GameDetection => Some(ROUTES[6]),
       Hook::ReportPage | Hook::ReportCopy | Hook::ReportRefresh => None,
    }
 }
@@ -431,7 +484,11 @@ fn request_matches(route: RouteInfo, request: &Request) -> bool {
    }
 
    let path = bare_path(&request.path);
-   path == route.path || path.strip_suffix('/').is_some_and(|trimmed| trimmed == route.path)
+
+   path == route.path
+      || path
+         .strip_suffix('/')
+         .is_some_and(|trimmed| trimmed == route.path)
 }
 
 fn should_block(options: Options, route: RouteInfo) -> bool {
@@ -463,17 +520,29 @@ fn format_timestamp(timestamp_ms: u64) -> String {
 
    // Civil date from days since the Unix epoch (Gregorian calendar).
    let z = days + 719_468;
-   let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+   let era = if z >= 0 {
+      z
+   } else {
+      z - 146_096
+   } / 146_097;
+
    let day_of_era = z - era * 146_097;
-   let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524
+
+   let year_of_era = (day_of_era
+      - day_of_era / 1_460
+      + day_of_era / 36_524
       - day_of_era / 146_096)
       / 365;
+
    let mut year = year_of_era + era * 400;
+
    let day_of_year = day_of_era
       - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+
    let month_prime = (5 * day_of_year + 2) / 153;
    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+
    year += i64::from(month <= 2);
 
    let hour = seconds_in_day / 3_600;
@@ -487,6 +556,7 @@ fn format_timestamp(timestamp_ms: u64) -> String {
 
 fn record_block(route: RouteInfo, bytes: u64, options: Options) -> u64 {
    let timestamp_ms = now();
+
    let entry = BlockedRequest {
       timestamp_ms,
       method: method_name(route.method).to_owned(),
@@ -498,9 +568,16 @@ fn record_block(route: RouteInfo, bytes: u64, options: Options) -> u64 {
 
    STATISTICS.with_borrow_mut(|stats| {
       stats.total_blocked = stats.total_blocked.saturating_add(1);
-      let count = stats.route_counts.entry(route.key.to_owned()).or_insert(0);
+
+      let count = stats
+         .route_counts
+         .entry(route.key.to_owned())
+         .or_insert(0);
+
       *count = count.saturating_add(1);
+
       stats.history.push(entry);
+
       if stats.history.len() > MAX_HISTORY_ENTRIES {
          let excess = stats.history.len() - MAX_HISTORY_ENTRIES;
          stats.history.drain(0..excess);
@@ -514,46 +591,50 @@ fn record_block(route: RouteInfo, bytes: u64, options: Options) -> u64 {
    timestamp_ms
 }
 
-/// Writes the current in-memory snapshot and reports immediate storage errors
-/// to the caller. Normal request recording uses this only while persistence is
-/// ready; the reset action intentionally writes an empty snapshot instead.
+/// Writes the current in-memory snapshot and reports immediate storage errors to the caller. Normal request recording uses this only while persistence is ready; the reset action intentionally writes an empty snapshot instead.
 fn write_statistics_snapshot() -> Result<(), String> {
    let json = STATISTICS.with_borrow(|stats| stats.to_json());
+
    match storage::set(STATS_KEY, &json) {
       Ok(()) => {
          set_persistence_state(true, None);
          Ok(())
       },
       Err(error) => {
-         let message = format!("saving blocked-request statistics failed: {}", error.name());
+         let message = format!(
+            "saving blocked-request statistics failed: {}",
+            error.name()
+         );
+
          set_persistence_state(false, Some(message.clone()));
          Err(message)
       },
    }
 }
 
-/// Stores an empty snapshot as a reset marker. The WIT `storage::delete`
-/// function returns no result, so it cannot be used to verify a durable delete.
-/// `storage::set` is used instead because it returns StorageError and lets the
-/// plugin report an immediate failure rather than claiming that old history
-/// was removed when it may still be present on disk.
+/// Stores an empty snapshot as a reset marker. The WIT `storage::delete` function returns no result, so it cannot be used to verify a durable delete.
+/// `storage::set` is used instead because it returns StorageError and lets the plugin report an immediate failure rather than claiming that old history was removed when it may still be present on disk.
 fn write_empty_statistics_snapshot() -> Result<(), String> {
    let json = Statistics::fresh().to_json();
+
    match storage::set(STATS_KEY, &json) {
       Ok(()) => {
          set_persistence_state(true, None);
          Ok(())
       },
       Err(error) => {
-         let message = format!("saving the empty reset snapshot failed: {}", error.name());
+         let message = format!(
+            "saving the empty reset snapshot failed: {}",
+            error.name()
+         );
+
          set_persistence_state(false, Some(message.clone()));
          Err(message)
       },
    }
 }
 
-/// Normal event writes stop after a storage failure. This avoids overwriting a
-/// possibly-recoverable old snapshot on every subsequent telemetry request.
+/// Normal event writes stop after a storage failure. This avoids overwriting a possibly recoverable old snapshot on every subsequent telemetry request.
 fn save_statistics_if_ready() {
    if !persistence_ready() {
       return;
@@ -568,36 +649,52 @@ fn load_statistics(options: Options) {
    STATISTICS.with_borrow_mut(|stats| *stats = Statistics::fresh());
 
    if !options.keep_statistics {
-      // Do not load an older snapshot while persistence is disabled. A later
-      // explicit opt-in writes this fresh session over the old snapshot.
+      // Do not load an older snapshot while persistence is disabled. A later explicit opt-in writes this fresh session over the old snapshot.
       set_persistence_state(true, None);
       return;
    }
 
    match storage::get(STATS_KEY) {
       None => {
-         // `storage::get` also returns None when the host cannot read its
-         // storage file. Write a fresh baseline now so such failures surface
-         // before the report claims persistence is available. If no previous
-         // key exists, this simply creates the initial empty snapshot.
+         // `storage::get` also returns None when the host cannot read its storage file. Write a fresh baseline so immediate storage errors surface before the report claims persistence is available.
          if let Err(error) = write_statistics_snapshot() {
             write(Level::Warn, &format!("no-telemetry: {error}"));
+
             toast(&format!(
                "No Telemetry: could not initialize saved statistics ({error}). Persistence is suspended."
             ));
          }
       },
+
       Some(json) => match Statistics::parse(&json) {
          Some(mut loaded) if loaded.is_valid() => {
+            // Migrate old snapshots before adding the current route counters.
+            // The retired gameDetection counter and its history must not be included in new reports or future saved statistics.
+            let migrated = loaded.remove_legacy_game_detection_data();
+
             loaded.ensure_routes();
+
             STATISTICS.with_borrow_mut(|stats| *stats = loaded);
             set_persistence_state(true, None);
+
+            // Persist the cleaned snapshot immediately. If Phoenix rejects this write, the in-memory data remains migrated, and the old snapshot will be migrated again on the next launch.
+            if migrated {
+               if let Err(error) = write_statistics_snapshot() {
+                  write(Level::Warn, &format!("no-telemetry: {error}"));
+
+                  toast(&format!(
+                     "No Telemetry: old game-catalogue statistics were removed from the current session, but the migrated snapshot could not be saved ({error}). The old saved snapshot may be migrated again on the next start."
+                  ));
+               }
+            }
          },
+
          _ => {
-            // Keep the invalid on-disk value untouched. Automatic event writes
-            // remain suspended until the user explicitly resets statistics.
+            // Keep the invalid on-disk value untouched. Automatic event writes remain suspended until the user explicitly resets statistics.
             let message = "saved statistics are invalid; the existing snapshot was preserved and will not be overwritten. Use Reset Statistics to intentionally replace it.".to_owned();
+
             set_persistence_state(false, Some(message.clone()));
+
             write(Level::Warn, &format!("no-telemetry: {message}"));
             toast(&format!("No Telemetry: {message}"));
          },
@@ -605,17 +702,17 @@ fn load_statistics(options: Options) {
    }
 }
 
-/// Clears memory first, then verifies that Phoenix accepted an empty snapshot
-/// before reporting success. `storage::delete` has no result in the current WIT
-/// API, so reset deliberately uses `storage::set` rather than an unverifiable
-/// delete. If this save fails, the old on-disk history may return after restart.
+/// Clears memory first, then verifies that Phoenix accepted an empty snapshot before reporting success. `storage::delete` has no result in the current WIT API, so reset deliberately uses `storage::set` rather than an unverifiable delete. 
+/// If this save fails, the old on-disk history may return after restart.
 fn reset_statistics() -> Result<String, String> {
    STATISTICS.with_borrow_mut(|stats| *stats = Statistics::fresh());
 
    match write_empty_statistics_snapshot() {
       Ok(()) => Ok(
-         "History and counters reset; Phoenix accepted the empty statistics snapshot.".to_owned()
+         "History and counters reset; Phoenix accepted the empty statistics snapshot."
+            .to_owned(),
       ),
+
       Err(error) => Err(format!(
          "Reset is only in memory. Phoenix did not accept the empty statistics snapshot ({error}). The previous saved history may return after restart; automatic persistence is suspended until a successful reset or save."
       )),
@@ -626,7 +723,7 @@ fn current_route_action(options: Options, route: RouteInfo) -> &'static str {
    if !options.block_all_telemetry {
       "Allowed — telemetry protection is disabled"
    } else if options.allow_badge_telemetry && route.badge_related {
-      "Allowed — badge compatibility exception"
+      "Allowed — /science badge-compatibility exception"
    } else {
       "Blocked — telemetry protection is enabled"
    }
@@ -635,9 +732,11 @@ fn current_route_action(options: Options, route: RouteInfo) -> &'static str {
 fn build_report() -> String {
    let stats = STATISTICS.with_borrow(|current| current.clone());
    let options = Options::load();
+
    let oldest_omitted = stats
       .total_blocked
       .saturating_sub(stats.history.len() as u64);
+
    let persistence_status = if !options.keep_statistics {
       "OFF — session only"
    } else if persistence_ready() {
@@ -662,8 +761,16 @@ fn build_report() -> String {
       format_timestamp(now()),
       format_timestamp(stats.started_at_ms),
       if options.block_all_telemetry { "ON" } else { "OFF" },
-      if options.allow_badge_telemetry { "ON — badge-related routes are allowed" } else { "OFF" },
-      if options.notify_blocked_requests { "ON" } else { "OFF" },
+      if options.allow_badge_telemetry {
+         "ON — POST /science is allowed"
+      } else {
+         "OFF"
+      },
+      if options.notify_blocked_requests {
+         "ON"
+      } else {
+         "OFF"
+      },
       persistence_status,
       stats.total_blocked,
       stats.history.len(),
@@ -672,11 +779,18 @@ fn build_report() -> String {
    );
 
    if let Some(problem) = persistence_problem() {
-      report.push_str(&format!("\nPERSISTENCE WARNING\n{problem}\n"));
+      report.push_str(&format!(
+         "\nPERSISTENCE WARNING\n{problem}\n"
+      ));
    }
 
    for route in ROUTES {
-      let count = stats.route_counts.get(route.key).copied().unwrap_or(0);
+      let count = stats
+         .route_counts
+         .get(route.key)
+         .copied()
+         .unwrap_or(0);
+
       report.push_str(&format!(
          "\n{} {} — {}\nBlocked total: {}\nCurrent rule: {}\n",
          method_name(route.method),
@@ -688,6 +802,7 @@ fn build_report() -> String {
    }
 
    report.push_str("\nBLOCKED REQUEST HISTORY (newest first)\n");
+
    if stats.history.is_empty() {
       report.push_str("No telemetry requests have been blocked yet.\n");
    } else {
@@ -707,8 +822,9 @@ fn build_report() -> String {
    report.push_str(
       "\nPRIVACY AND COVERAGE\n\
        The history stores only fixed endpoint names, method, timestamp and readable payload size. It does not store request bodies, query strings, dynamic paths, headers, cookies or tokens. The detailed history keeps the latest 1,000 blocked requests; aggregate counters continue increasing. This is a targeted REST API filter, not a complete network firewall, and does not cover every WebSocket/gateway event, native diagnostic, crash report or other network destination.\n\
+       GET /applications/detectable is not intercepted. It provides Discord's game-detection catalogue to the client and is not a report of the user's current gaming activity.\n\
        \nBADGE COMPATIBILITY\n\
-       The compatibility option allows all POST /science events and GET /applications/detectable. Discord does not document a dedicated Game Time / Game Variety reporting endpoint, so this broad exception may also allow unrelated analytics and is not guaranteed to enable badge progression.\n",
+       The compatibility option allows POST /science only. This is a broad analytics endpoint, not a documented dedicated Game Time / Game Variety reporting endpoint. Allowing it may also permit unrelated analytics and is not guaranteed to enable badge progression.\n",
    );
 
    report
@@ -784,6 +900,7 @@ fn open_report_page() -> Result<(), String> {
    actions.insert(&copy_button, None);
    actions.insert(&refresh_button, None);
    scroll.insert(&report_text, None);
+
    root.insert(&actions, None);
    root.insert(&scroll, None);
 
@@ -842,9 +959,7 @@ fn register_route(route: RouteInfo) -> Interceptor {
    intercept_requests(route.tag.into(), &filter)
 }
 
-/// Register one /metrics prefix candidate and route the exact /metrics/v2 and
-/// /metrics paths in JavaScript. /metrics/v2 is tested first so it cannot be
-/// mistaken for the legacy /metrics path.
+/// Register one /metrics prefix candidate and route the exact /metrics/v2 and /metrics paths in the handler. /metrics/v2 is tested first so it cannot be mistaken for the legacy /metrics path.
 fn register_metrics_prefix() -> Interceptor {
    let filter = Route {
       method: Some(Method::Post),
@@ -857,17 +972,23 @@ fn register_metrics_prefix() -> Interceptor {
    intercept_requests(Hook::MetricsV2.into(), &filter)
 }
 
-fn handle_request(route: RouteInfo, request: Request, body: &Body) -> RequestVerdict {
+fn handle_request(
+   route: RouteInfo,
+   request: Request,
+   body: &Body,
+) -> RequestVerdict {
    if !request_matches(route, &request) {
       return RequestVerdict::Keep;
    }
 
    let options = Options::load();
+
    if !should_block(options, route) {
       return RequestVerdict::Keep;
    }
 
    let bytes = body_size(body);
+
    record_block(route, bytes, options);
 
    if options.notify_blocked_requests {
@@ -878,9 +999,11 @@ fn handle_request(route: RouteInfo, request: Request, body: &Body) -> RequestVer
    RequestVerdict::Drop
 }
 
-fn handle_metrics_request(request: Request, body: &Body) -> RequestVerdict {
-   // The interceptor's prefix is /metrics, but only these two exact routes are
-   // intentionally covered. Match v2 first to preserve the original protection.
+fn handle_metrics_request(
+   request: Request,
+   body: &Body,
+) -> RequestVerdict {
+   // The interceptor's prefix is /metrics, but only these two exact routes are intentionally covered. Match v2 first to preserve the original protection.
    let route = if request_matches(ROUTES[1], &request) {
       Some(ROUTES[1])
    } else if request_matches(ROUTES[2], &request) {
@@ -901,27 +1024,37 @@ fn handle_persistence_setting_change(options: Options) {
          let problem = persistence_problem().unwrap_or_else(|| {
             "the previous storage operation failed".to_owned()
          });
+
          toast(&format!(
             "No Telemetry: persistence was not enabled because saved data is not safe to overwrite ({problem}). Use Reset Statistics to intentionally replace it."
          ));
+
          return;
       }
 
       match write_statistics_snapshot() {
-         Ok(()) => toast("No Telemetry: persistence enabled; current history was accepted by Phoenix storage"),
+         Ok(()) => toast(
+            "No Telemetry: persistence enabled; current history was accepted by Phoenix storage",
+         ),
+
          Err(error) => {
             write(Level::Warn, &format!("no-telemetry: {error}"));
-            toast(&format!("No Telemetry: could not save statistics ({error})"));
+
+            toast(&format!(
+               "No Telemetry: could not save statistics ({error})"
+            ));
          },
       }
    } else {
-      // Clear any previously persisted history by saving a known-empty
-      // snapshot. `storage::delete` returns no result in the Rust WIT API, so
-      // it cannot provide the error handling needed for this operation.
+      // Clear any previously persisted history by saving a known-empty snapshot. `storage::delete` returns no result in the Rust WIT API, so it cannot provide the error handling needed for this operation.
       match write_empty_statistics_snapshot() {
-         Ok(()) => toast("No Telemetry: persistence disabled; the empty snapshot was accepted by Phoenix storage"),
+         Ok(()) => toast(
+            "No Telemetry: persistence disabled; the empty snapshot was accepted by Phoenix storage",
+         ),
+
          Err(error) => {
             write(Level::Warn, &format!("no-telemetry: {error}"));
+
             toast(&format!(
                "No Telemetry: persistence disabled, but saved history could not be cleared ({error}); it may return after restart"
             ));
@@ -942,24 +1075,33 @@ struct NoTelemetry;
 impl Plugin for NoTelemetry {
    async fn init() -> Result<(), String> {
       define_settings();
+
       let options = Options::load();
       load_statistics(options);
 
-      // Register individual telemetry routes, excluding both metrics entries;
-      // those share one /metrics prefix interceptor below.
+      // Register individual telemetry routes, excluding both metrics entries.
+      // Those two routes share one /metrics prefix interceptor.
+      //
+      // /applications/detectable is intentionally not registered.
       let mut interceptors: Vec<Interceptor> = ROUTES
          .iter()
          .copied()
          .filter(|route| route.key != "metricsV2" && route.key != "metrics")
          .map(register_route)
          .collect();
+
       interceptors.push(register_metrics_prefix());
+
       INTERCEPTORS.with_borrow_mut(|slot| *slot = interceptors);
 
       Ok(())
    }
 
-   fn discord_request(tag: Hook, request: Request, body: &Body) -> RequestVerdict {
+   fn discord_request(
+      tag: Hook,
+      request: Request,
+      body: &Body,
+   ) -> RequestVerdict {
       if matches!(tag, Hook::MetricsV2) {
          return handle_metrics_request(request, body);
       }
@@ -967,6 +1109,7 @@ impl Plugin for NoTelemetry {
       let Some(route) = route_for_tag(tag) else {
          return RequestVerdict::Keep;
       };
+
       handle_request(route, request, body)
    }
 
@@ -988,19 +1131,34 @@ impl Plugin for NoTelemetry {
          SETTING_SHOW_REPORT => {
             match open_report_page() {
                Ok(()) => toast("No Telemetry: detailed report opened"),
-               Err(error) => toast(&format!("No Telemetry: could not open report ({error})")),
+
+               Err(error) => toast(&format!(
+                  "No Telemetry: could not open report ({error})"
+               )),
             }
          },
+
          SETTING_RESET_STATS => {
             match reset_statistics() {
-               Ok(message) => toast(&format!("No Telemetry: {message}")),
+               Ok(message) => {
+                  toast(&format!("No Telemetry: {message}"));
+               },
+
                Err(error) => {
-                  write(Level::Error, &format!("no-telemetry: reset incomplete: {error}"));
-                  toast(&format!("No Telemetry: RESET INCOMPLETE — {error}"));
+                  write(
+                     Level::Error,
+                     &format!("no-telemetry: reset incomplete: {error}"),
+                  );
+
+                  toast(&format!(
+                     "No Telemetry: RESET INCOMPLETE — {error}"
+                  ));
                },
             }
+
             refresh_report_page();
          },
+
          _ => {},
       }
    }
@@ -1011,13 +1169,16 @@ impl Plugin for NoTelemetry {
             copy(&build_report());
             toast("No Telemetry: detailed history copied to clipboard");
          },
+
          (Hook::ReportRefresh, Event::Press) => {
             refresh_report_page();
             toast("No Telemetry: report refreshed");
          },
+
          (Hook::ReportPage, Event::Dismissed) => {
             REPORT_PAGE.with_borrow_mut(|page| *page = None);
          },
+
          _ => {},
       }
    }
