@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 
+pub mod composer_input;
+
 use phoenix_hook::{
    arm64::Insn,
    image::Format,
@@ -294,8 +296,8 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       .first()
       .ok_or("alloc_or_oom not found in Switch::on_change")?;
 
-   let (tester, anchor, _) = anchored(ix, b"tester-updates-sign-in")?;
-   let after_btn = tester
+   let (logs, anchor, _) = anchored(ix, b"phoenix-upload-logs")?;
+   let after_btn = logs
       .calls_at()
       .into_iter()
       .filter(|&(site, _)| site > anchor)
@@ -315,15 +317,77 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       .ok_or("ActionRow no longer calls div_new and flex first")?
       + 1;
    let action_row = after_btn[row_at];
-   let button_on_click = *after_btn[..row_at]
+   let alloc = ix.func(alloc_or_oom)?;
+   let alloc_calls = alloc.calls();
+   // macOS arm64 2233 boxes the handler through an outlined stub that jumps
+   // to a byte-identical copy of `alloc_or_oom`.
+   let allocates = |callee: usize| {
+      callee == alloc_or_oom
+         || ix
+            .func(callee)
+            .is_ok_and(|func| func.size() == alloc.size() && func.calls() == alloc_calls)
+   };
+   let button_on_click = *after_btn[1..row_at]
       .iter()
-      .rfind(|&&callee| {
-         ix.function(callee).is_some_and(|func| func.size() > GLUE) && !ix.is_block_copy(callee)
+      .find(|&&callee| {
+         ix.func(callee).is_ok_and(|func| {
+            func
+               .flat_steps()
+               .iter()
+               .filter_map(|step| {
+                  match step.op {
+                     Op::Call(target) => Some(target),
+                     _ => None,
+                  }
+               })
+               .take(3)
+               .any(allocates)
+         })
       })
       .ok_or("Button::on_click not found before ActionRow")?;
-   let div_into_any = *after_btn
-      .get(row_at + 1)
-      .ok_or("Div::into_any_element not found after ActionRow")?;
+   // The logs row goes into `div_child_div`, other rows into
+   // `into_any_element`, so the callee most `ActionRow` calls lead into wins.
+   // macOS 2.0.100825 reaches the row through outlined stubs, and the
+   // conversion through a stub ending in its `b` island, so islands count as
+   // the function they jump to.
+   let island = |callee: usize| {
+      if ix.isa == Isa::Aarch64
+         && let Ok(func) = ix.func(callee)
+         && let [step] = func.steps()[..]
+         && let Op::Jump(tail) = step.op
+      {
+         tail
+      } else {
+         callee
+      }
+   };
+   let mut next = HashMap::<usize, usize>::new();
+   for site in ix.func(action_row)?.flat_call_sites() {
+      let follows = ix.function(site).and_then(|func| {
+         func
+            .calls_at()
+            .into_iter()
+            .find(|&(at, _)| at > site)
+            .map(|(_, callee)| island(callee))
+      });
+      if let Some(callee) = follows {
+         *next.entry(callee).or_default() += 1;
+      }
+   }
+   let mut ranked = next
+      .into_iter()
+      .map(|(callee, count)| (count, callee))
+      .collect::<Vec<(usize, usize)>>();
+   ranked.sort_unstable_by(|a, b| b.cmp(a));
+   let div_into_any = match ranked[..] {
+      [(top, callee), (next, _), ..] if top > next => callee,
+      [(_, callee)] => callee,
+      _ => {
+         return Err(format!(
+            "Div::into_any_element has no clear winner in {ranked:x?}"
+         ));
+      },
+   };
 
    let row = ix.func(action_row)?.calls();
    let second = row[1..]
@@ -591,23 +655,33 @@ fn window_validation_arm64(ix: &Index<'_>) -> Found<usize> {
             Op::Cmp { reg, value } if reg == index && (FORCE_UPDATE..64).contains(&value)
          )
       });
+      // `lslv` of one by the index, or `lsrv` of the mask by it.
       let Some(shift) = near.iter().position(|step| {
          matches!(step.native, Native::Arm64(Insn::Other(word))
-            if word & 0x7FE0_FC00 == 0x1AC0_2000 && ((word >> 16) & 0x1F) as Reg == index)
+            if word & 0x7FE0_F800 == 0x1AC0_2000 && ((word >> 16) & 0x1F) as Reg == index)
       }) else {
          continue;
       };
-      let check = near[shift + 1..].windows(2).find_map(|pair| {
+      // 2.0.101056 schedules frame address arithmetic between the two.
+      let after = &near[shift + 1..];
+      let check = after.iter().enumerate().find_map(|(load, step)| {
          let Op::Load {
             reg,
             base,
             offset,
             size: 8,
-         } = pair[0].op
+         } = step.op
          else {
             return None;
          };
-         matches!(pair[1].native, Native::Arm64(Insn::CmpReg { rm, wide: true, .. }) if rm == reg)
+         after[load + 1..]
+            .iter()
+            .take(3)
+            .take_while(|step| step.writes & 1 << reg == 0)
+            .any(|step| {
+               matches!(step.native,
+                  Native::Arm64(Insn::CmpReg { rm, wide: true, .. }) if rm == reg)
+            })
             .then_some((base, offset))
       });
       if let (true, Some((base, offset))) = (bounded, check)
@@ -675,16 +749,53 @@ fn window_proc<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    crate::one("Zed::Window WndProc", &procs)
 }
 
-/// The translated keyboard dispatcher and its owned `PlatformInput` destructor.
-pub fn keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
-   match (ix.isa, ix.image.format) {
+/// `PlatformInput::KeyDown` as each platform's synthetic keystroke builds it:
+/// its tag, `keystroke.key` and `keystroke.key_char` as `(cap, ptr, len)`,
+/// the modifier bytes, and `is_held`.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyDown {
+   pub tag:      u32,
+   pub key:      usize,
+   pub key_char: usize,
+   pub control:  usize,
+   pub alt:      usize,
+   pub shift:    usize,
+   pub platform: usize,
+   pub held:     usize,
+}
+
+/// The translated keyboard dispatcher, its owned `PlatformInput` destructor,
+/// and the key-down layout the locators matched.
+#[derive(Clone, Copy, Debug)]
+pub struct KeystrokeDispatch {
+   pub dispatch:   usize,
+   pub drop_event: usize,
+   pub key_down:   KeyDown,
+}
+
+pub fn keystroke_dispatch(ix: &Index<'_>) -> Found<KeystrokeDispatch> {
+   let (dispatch, drop_event) = match (ix.isa, ix.image.format) {
       (Isa::X86_64 { win64: true }, Format::Pe) => windows_keystroke_dispatch(ix),
       (Isa::X86_64 { win64: false }, Format::Elf) => linux_keystroke_dispatch(ix),
       (Isa::X86_64 { win64: false } | Isa::Aarch64, Format::MachO) => {
          macos_keystroke_dispatch(ix)
       },
       _ => Err("GPUI shortcuts have no locator for this platform".to_owned()),
-   }
+   }?;
+   Ok(KeystrokeDispatch {
+      dispatch,
+      drop_event,
+      key_down: KeyDown {
+         tag:      7,
+         key:      8,
+         key_char: 32,
+         control:  56,
+         alt:      57,
+         shift:    58,
+         platform: 59,
+         held:     64,
+      },
+   })
 }
 
 /// Win64's translated input dispatcher and its owned `PlatformInput` destructor.
@@ -867,6 +978,8 @@ pub struct ViewNotify {
    pub notify:           usize,
    pub entity_stack_ptr: usize,
    pub entity_stack_len: usize,
+   /// The composer render's Window argument, its Context the next.
+   pub composer_window:  usize,
 }
 
 /// The entity stack and notification closure used by `request_animation_frame`.
@@ -874,7 +987,7 @@ pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
    let frame = ix.func(super::modal::animation_frame(ix)?)?;
    let calls = frame.calls();
    let (current_view, entity_stack_ptr, entity_stack_len) = current_view_in(ix, &calls)?;
-   verify_composer_args(ix, current_view)?;
+   let composer_window = composer_window(ix, current_view)?;
    let scheduler = unique(
       calls
          .into_iter()
@@ -897,6 +1010,7 @@ pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
       notify,
       entity_stack_ptr,
       entity_stack_len,
+      composer_window,
    })
 }
 
@@ -1047,28 +1161,59 @@ fn view_stack(ix: &Index<'_>, func: usize) -> Option<(usize, usize)> {
    Some((usize::try_from(ptr).ok()?, usize::try_from(len).ok()?))
 }
 
-fn verify_composer_args(ix: &Index<'_>, current_view: usize) -> Found<()> {
-   let render = ix.func(super::composer::composer_buttons(ix)?)?;
-   let window = ix.isa.arg(0).ok_or("composer window ABI")?;
-   let (window_in, context_in) = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
-      (Expr::Stack(0x28).field(0, 8), Expr::Stack(0x30).field(0, 8))
-   } else {
-      (
-         Expr::Arg(ix.isa.slot_arg(3).ok_or("composer Window slot")?),
-         Expr::Arg(ix.isa.slot_arg(4).ok_or("composer Context slot")?),
-      )
-   };
-   let mut calls_view = false;
-   let mut reads_context = false;
+/// The integer argument index of the composer render's Window, with its
+/// Context right after. Build 101321 dropped an argument ahead of the two, and
+/// its render reaches the current view only through a callee taking the
+/// Window and the App, so either proves the slot.
+pub(super) fn composer_window(ix: &Index<'_>, current_view: usize) -> Found<usize> {
+   render_window(ix, super::composer::composer_buttons(ix)?, current_view)
+}
+
+/// [`composer_window`] for any render taking the composer's arguments.
+pub(super) fn render_window(ix: &Index<'_>, render: usize, current_view: usize) -> Found<usize> {
+   let render = ix.func(render)?;
+   let receiver = ix.isa.arg(0).ok_or("composer window ABI")?;
+   let second = ix.isa.arg(1).ok_or("composer window ABI")?;
    let steps = render.flat_steps();
-   trace(ix, &steps[..steps.len().min(160)], |step, regs| {
-      calls_view |= step.op == Op::Call(current_view) && regs.get(window) == window_in;
-      reads_context |= matches!(step.op, Op::Load { base, offset: 0, size: 8, .. }
-         if regs.get(base) == context_in);
+   let steps = &steps[..steps.len().min(160)];
+   let slots = [3, 2].into_iter().filter(|&slot| {
+      let (Some(window_in), Some(context_in)) = (slot_expr(ix.isa, slot), slot_expr(ix.isa, slot + 1))
+      else {
+         return false;
+      };
+      let app = context_in.clone().field(0, 8);
+      let mut reaches_window = false;
+      let mut reads_context = false;
+      trace(ix, steps, |step, regs| {
+         if let Op::Call(callee) = step.op
+            && regs.get(receiver) == window_in
+         {
+            reaches_window |= callee == current_view || regs.get(second) == app;
+         }
+         reads_context |= matches!(step.op, Op::Load { base, offset: 0, size: 8, .. }
+            if regs.get(base) == context_in);
+      });
+      reaches_window && reads_context
    });
-   (calls_view && reads_context)
-      .then_some(())
-      .ok_or_else(|| "composer Window/Context arguments changed".to_owned())
+   unique(slots, "composer Window/Context arguments")
+}
+
+/// What an incoming integer argument reads as at entry, counting the x86
+/// return slot as `entry_arg` does.
+fn slot_expr(isa: Isa, slot: usize) -> Option<Expr> {
+   if let Some(reg) = isa.slot_arg(slot) {
+      return Some(Expr::Arg(reg));
+   }
+   let index = if isa == Isa::Aarch64 { slot } else { slot + 1 };
+   let first: usize = match isa {
+      Isa::X86_64 { win64: true } => 0x28,
+      Isa::X86_64 { win64: false } => 8,
+      Isa::Aarch64 => 0,
+      Isa::Thumb2 => return None,
+   };
+   let spilled = index.checked_sub((0..).map_while(|arg| isa.arg(arg)).count())?;
+   let offset = isize::try_from(first + 8 * spilled).ok()?;
+   Some(Expr::Stack(offset).field(0, 8))
 }
 
 fn closure_notify(ix: &Index<'_>, callback: usize) -> Option<usize> {
@@ -1411,6 +1556,12 @@ fn entity_slots(ix: &Index<'_>) -> Found<EntitySlots> {
          ) => {
             vacant = Some((regs.get(base), offset, u8::MAX));
          },
+         // An indexed `cmp byte [map + idx * stride], 0` lowers to no `CmpMem`.
+         (_, Native::X86(iced_x86::Mnemonic::Cmp)) => {
+            if let Some((Expr::Field(base, offset, 1), Expr::Imm(0))) = comparison(ix, step, regs) {
+               vacant = Some((*base, offset, u8::MAX));
+            }
+         },
          (
             _,
             Native::Arm64(Insn::Tbz {
@@ -1578,6 +1729,7 @@ impl Trace {
    fn execute(&mut self, ix: &Index<'_>, step: &Step, clobbers_args: bool) {
       let mut writes = Vec::new();
       match step.op {
+         Op::Addr { reg, target } => writes.push((reg, Expr::Imm(target as u64))),
          Op::Move { dst, src } => writes.push((dst, self.get(src))),
          Op::Imm { reg, value } => writes.push((reg, Expr::Imm(value))),
          Op::Offset { reg, base, offset } => writes.push((reg, self.get(base).offset(offset))),
@@ -1868,6 +2020,12 @@ fn reg_guard(ix: &Index<'_>, step: &Step, regs: &Trace) -> Option<(Expr, u64, us
          nonzero: false,
          target,
       }) => Some((regs.get(rt), 0, target)),
+      // `cbnz` on a loaded `bool`, which x86 tests as `cmp byte, 1; je`.
+      Native::Arm64(Insn::Cbz {
+         rt,
+         nonzero: true,
+         target,
+      }) if matches!(regs.get(rt), Expr::Field(_, _, 1)) => Some((regs.get(rt), 1, target)),
       Native::X86(iced_x86::Mnemonic::Je) | Native::Arm64(Insn::BCond { cond: 0, .. }) => {
          let (left, Expr::Imm(value)) = regs.cmp.clone()? else {
             return None;

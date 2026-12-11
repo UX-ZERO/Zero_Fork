@@ -11,12 +11,17 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 use rquickjs::{
    Ctx,
    Object,
 };
 
 use crate::{
+   account::FrontAccount,
    discord::{
       Authorization,
       DiscordError,
@@ -33,13 +38,15 @@ use crate::{
       StoreError,
    },
    update::{
+      LoaderUpdates,
       Slot,
       Update,
    },
 };
 
 /// Where a wasm plugin's button goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum MountSlot {
    ComposerActions,
    /// The account row at the foot of the channel list, ahead of Mute.
@@ -64,6 +71,8 @@ pub enum IconSpec {
 pub struct ButtonSpec {
    pub label:    String,
    pub icon:     Option<IconSpec>,
+   /// `Danger` draws an icon button in the theme's danger color.
+   pub style:    ButtonStyle,
    /// Drawn in the accent tint, like a toggle that is on.
    pub active:   bool,
    pub disabled: bool,
@@ -118,7 +127,7 @@ pub enum UiRefusal {
 }
 
 /// A switch that stays on while any plugin holds it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tweak {
    HideFriendRequestCount,
    HideMessageRequestCount,
@@ -130,6 +139,14 @@ pub enum Tweak {
    /// Keeps the profile popout's role list drawn whole.
    ExpandProfileRoles,
    StayAfterForward,
+   /// Stops F1 from opening Discord's help page.
+   NoF1,
+   /// Pressing a mention of a user Discord has not loaded fetches their profile.
+   OpenUnloadedUsers,
+   /// Every reaction added goes out as a super reaction.
+   SuperReactions,
+   /// The compositor draws the window's titlebar and frame.
+   NativeTitlebar,
    NoHaptics,
    SpotifyKeepPlayingInVoice,
    SpotifyKeepActivityWhenIdle,
@@ -137,13 +154,23 @@ pub enum Tweak {
    /// Wheel scrolling in the message and DM lists goes GPUI's line height per
    /// line, as Settings does, in place of a fixed 53/3 px. Linux only.
    WheelLineHeight,
+   /// New and deleted messages appear and disappear without fading.
+   NoAnimationMessageFade,
+   /// In a message box Enter starts a new line and Ctrl+Enter sends.
+   CtrlEnterSend,
+   /// A GIF chosen in the picker goes into the message box instead of being
+   /// sent.
+   GifPaste,
    /// The message hover bar shows this many quick reactions.
    QuickReactions(u8),
+   /// Discord's own sounds play at this percentage of their volume.
+   SoundVolume(u8),
 }
 
 /// The name of [`Tweak::QuickReactions`] before its count, like
 /// `quick-reactions-5`.
 const QUICK_REACTIONS: &str = "quick-reactions-";
+const SOUND_VOLUME: &str = "sound-volume-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
 impl FromStr for Tweak {
@@ -160,12 +187,22 @@ impl FromStr for Tweak {
          "collapse-channels" => Self::CollapseChannels,
          "expand-profile-roles" => Self::ExpandProfileRoles,
          "stay-after-forward" => Self::StayAfterForward,
+         "no-f1" => Self::NoF1,
+         "open-unloaded-users" => Self::OpenUnloadedUsers,
+         "super-reactions" => Self::SuperReactions,
+         "native-titlebar" => Self::NativeTitlebar,
          "no-haptics" => Self::NoHaptics,
          "spotify-keep-playing-in-voice" => Self::SpotifyKeepPlayingInVoice,
          "spotify-keep-activity-when-idle" => Self::SpotifyKeepActivityWhenIdle,
          "unlock-stream-quality" => Self::UnlockStreamQuality,
          "wheel-line-height" => Self::WheelLineHeight,
+         "no-animation-message-fade" => Self::NoAnimationMessageFade,
+         "ctrl-enter-send" => Self::CtrlEnterSend,
+         "gif-paste" => Self::GifPaste,
          _ => {
+            if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
+               return percent.parse().map(Self::SoundVolume).map_err(drop);
+            }
             let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
             return count.parse().map(Self::QuickReactions).map_err(drop);
          },
@@ -180,6 +217,9 @@ pub enum Decoration {
    MessageContent,
    /// After a message's timestamp, by message id.
    MessageHeader,
+   /// A message's body text, which a decorator's tint mixes into, by message
+   /// id.
+   MessageText,
    /// After a name in the member and DM lists, by user id.
    MemberName,
    /// After the author's name in message headers, by user id.
@@ -192,6 +232,9 @@ pub enum Decoration {
    ServerTooltip,
    /// A titled section on phone profiles, by user id.
    ProfileSection,
+   /// Under a message's content like [`Self::MessageContent`], its text
+   /// taken as Discord markup in the message's server and channel.
+   MessageContentMarkup,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
@@ -271,8 +314,26 @@ pub struct WasmTab {
 /// A wasm plugin's page: its title and the node tree it built.
 #[derive(Clone, Debug)]
 pub struct PageSpec {
-   pub title: String,
-   pub root:  PageNode,
+   pub title:  String,
+   pub root:   PageNode,
+   /// Set when the plugin opened it as a dialog.
+   pub dialog: Option<DialogSpec>,
+}
+
+/// What makes a page a dialog.
+#[derive(Clone, Debug)]
+pub struct DialogSpec {
+   pub subtitle: Option<String>,
+   pub size:     DialogSize,
+   /// Its buttons go in the footer in place of Close.
+   pub footer:   Option<PageNode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogSize {
+   Small,
+   Medium,
+   Large,
 }
 
 /// One node of a page. `key` names it in [`PageEvent`]s.
@@ -281,6 +342,13 @@ pub struct PageNode {
    pub key:      u32,
    pub kind:     PageKind,
    pub children: Vec<Self>,
+}
+
+/// One entry of a select.
+#[derive(Clone, Debug)]
+pub struct SelectEntry {
+   pub value: String,
+   pub label: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -380,6 +448,65 @@ pub enum PageKind {
       on:    bool,
    },
    Divider,
+   /// Picks report [`PageEvent::Typed`] with the entry's value.
+   Select {
+      entries:  Vec<SelectEntry>,
+      selected: Option<String>,
+   },
+   /// Discord's segmented control. Picks report [`PageEvent::Typed`] like a
+   /// select.
+   Segmented {
+      entries:  Vec<SelectEntry>,
+      selected: Option<String>,
+   },
+   /// Discord's progress bar, `value` from 0 to 1, `label` for screen readers.
+   Progress {
+      value: f32,
+      label: String,
+   },
+   /// Discord's slider over `min..=max` in `step`s, at `value`. A drag
+   /// reports [`PageEvent::Typed`] with the value as a decimal.
+   Slider {
+      min:   f32,
+      max:   f32,
+      step:  f32,
+      value: f32,
+      marks: Vec<SliderMark>,
+   },
+   /// A radio group. Picks report [`PageEvent::Typed`] like a select.
+   Radio {
+      entries:  Vec<SelectEntry>,
+      selected: Option<String>,
+   },
+   /// A checkbox and its label. Clicks report [`PageEvent::Toggled`].
+   Checkbox {
+      label:   String,
+      checked: bool,
+   },
+   /// Discord's text badge, filled with `color` (0xRRGGBB) or the theme's.
+   Badge {
+      text:  String,
+      color: Option<u32>,
+   },
+}
+
+/// A tick under a [`PageKind::Slider`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliderMark {
+   pub value: f32,
+   pub label: Option<String>,
+}
+
+/// A page control only the client's own component draws, which a platform
+/// offers where it has that component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageControl {
+   Segmented,
+   Progress,
+   Slider,
+   Radio,
+   Checkbox,
+   Badge,
 }
 
 /// What the user did on a wasm plugin's page.
@@ -399,17 +526,82 @@ pub struct ChoiceSpec {
    pub danger: bool,
 }
 
-/// A wasm plugin's row in the message long-press menu.
+impl ChoiceSpec {
+   /// A row without an icon.
+   #[must_use]
+   pub fn new(label: &str, danger: bool) -> Self {
+      Self {
+         label: label.to_owned(),
+         icon: None,
+         danger,
+      }
+   }
+}
+
+/// Which context menu a plugin's row belongs in. Every menu but the
+/// message one is Desktop only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuTarget {
+   /// The message menu, which every platform has.
+   Message,
+   /// A person, wherever one is right clicked.
+   User,
+   /// A channel in the server's channel list.
+   Channel,
+   /// A server in the server list.
+   Guild,
+}
+
+/// A wasm plugin's row in a context menu.
 #[derive(Clone, Debug)]
 pub struct WasmAction {
    pub id:          u64,
    pub plugin:      String,
    pub row:         ChoiceSpec,
    pub priority:    i32,
-   /// Shown only where [`crate::wasm_action_visible`] says so.
+   /// Shown only where [`crate::wasm_action_asked`] (or, for the other
+   /// menus, [`crate::wasm_menu_asked`]) answers `Some(true)`.
    pub conditional: bool,
    /// A submenu on Desktop.
    pub children:    Vec<ChoiceSpec>,
+   /// Which menu it sits in.
+   pub target:      MenuTarget,
+}
+
+/// A wasm plugin's row in the menu a GIF in the GIF picker opens.
+#[derive(Clone, Debug)]
+pub struct WasmGifAction {
+   pub id:     u64,
+   pub plugin: String,
+   pub row:    ChoiceSpec,
+}
+
+/// The GIF a picker menu row was pressed on.
+#[derive(Clone, Debug)]
+pub struct PickedGif {
+   /// What sending it posts, like a Tenor page.
+   pub url:    String,
+   /// The animated picture the picker draws, when the platform saw it drawn.
+   pub src:    Option<String>,
+   pub width:  u32,
+   pub height: u32,
+}
+
+/// A row in the message box's `:` autocomplete.
+#[derive(Clone, Debug)]
+pub struct Completion {
+   /// What the text after `:` matches by prefix, like `jolly`.
+   pub name:   String,
+   /// What picking it puts in the message box, like `:jolly:`.
+   pub insert: String,
+}
+
+/// A wasm plugin's rows in the message box's `:` autocomplete.
+#[derive(Clone, Debug)]
+pub struct WasmCompletions {
+   pub id:     u64,
+   pub plugin: String,
+   pub rows:   Vec<Completion>,
 }
 
 /// Why a theme or font change did not happen.
@@ -497,6 +689,36 @@ pub struct BannerPicture<'a> {
    pub round: bool,
 }
 
+/// Why the platform could not register a wasm slash command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandRefusal {
+   NotOnThisPlatform,
+   Taken,
+}
+
+/// A wasm plugin's registered slash command.
+#[derive(Clone, Debug)]
+pub struct WasmCommand {
+   pub id:          u64,
+   pub name:        String,
+   pub description: String,
+   pub icon:        Option<IconSpec>,
+   pub plugin:      String,
+   /// What `declare` declared, or `None` for a `register`ed command, which
+   /// takes the text typed after its name.
+   pub parameters:  Option<Vec<crate::arguments::Parameter>>,
+   /// The subcommands it declared, run by the path after its name, none for
+   /// a command without.
+   pub subcommands: Vec<crate::arguments::Subcommand>,
+}
+
+/// What a wasm slash command left to do once its reply was shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandOutcome {
+   Nothing,
+   Send(String),
+}
+
 pub trait Platform: Sync {
    /// Sends `request` through the platform's own HTTP stack.
    fn send(&self, request: &Request) -> Result<Response, FetchError>;
@@ -521,6 +743,19 @@ pub trait Platform: Sync {
    /// returns its JSON reply, on clients that have the command layer.
    fn command(&self, _name: &str, _request: &str) -> Result<String, DiscordError> {
       Err(DiscordError::NoCommands)
+   }
+
+   /// The account in front, on a platform that keeps several signed in at
+   /// once. Plugin hooks ask from Discord's own threads, so it reads only
+   /// what the platform already holds and never calls into Discord.
+   fn front_account(&self) -> FrontAccount {
+      FrontAccount::Untracked
+   }
+
+   /// The OS and CPU plugins are matched against, as `std::env::consts`
+   /// names them.
+   fn host(&self) -> (&'static str, &'static str) {
+      (std::env::consts::OS, std::env::consts::ARCH)
    }
 
    /// Keeps the platform's own JS state in `ctx`'s userdata.
@@ -561,6 +796,9 @@ pub trait Platform: Sync {
    /// saved choices yet.
    fn started(&self, first_run: bool, plugins: &[String]);
 
+   /// A plugin was turned on or off, installed, or removed after the start.
+   fn plugins_changed(&self) {}
+
    /// Redraws the settings pages, after what they show changed.
    fn refresh(&self);
 
@@ -583,13 +821,19 @@ pub trait Platform: Sync {
    ) {
    }
 
-   /// Whether the site's loader updates this install, so site plugins wait
-   /// for it.
-   fn updates_loader(&self) -> bool {
-      false
+   /// The Discord build this runs in, as `web/discord.json` and the site's
+   /// `discord_loaders` name it, when the platform reads one.
+   fn discord_build(&self) -> Option<String> {
+      None
    }
 
-   /// How the user gets a newer loader when [`Self::updates_loader`] is false.
+   /// What replaces the running loader with the site's newer one.
+   fn loader_updates(&self) -> LoaderUpdates {
+      LoaderUpdates::ByHand
+   }
+
+   /// How the user gets a newer loader when [`Self::loader_updates`] is
+   /// [`LoaderUpdates::ByHand`].
    fn loader_update_hint(&self) -> &'static str {
       "restart Sunbird to update"
    }
@@ -677,6 +921,13 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Registers a wasm plugin's slash command with the platform's `/` list.
+   fn command_added(&self, _command: &WasmCommand) -> Result<(), CommandRefusal> {
+      Err(CommandRefusal::NotOnThisPlatform)
+   }
+
+   fn command_removed(&self, _id: u64) {}
+
    fn copy(&self, _text: &str) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
@@ -699,6 +950,12 @@ pub trait Platform: Sync {
 
    /// Turns double taps on messages on or off. On, each reaches [`crate::wasm_double_tap`].
    fn double_taps(&self, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Turns voice channel join interception on or off. On, each user-initiated
+   /// join reaches [`crate::wasm_voice_join`].
+   fn voice_joins(&self, _on: bool) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
@@ -739,6 +996,41 @@ pub trait Platform: Sync {
       Err(LookError::NotOnThisPlatform)
    }
 
+   /// What a native library's `query` asks the platform, like a locator's
+   /// result as JSON. `None` for what the platform doesn't know.
+   fn native_query(&self, _what: &str) -> Option<String> {
+      None
+   }
+
+   /// Message `id` as JSON, as the client last drew it, for messages its
+   /// cache never stored. `None` sends `stores.find-message` to the cache.
+   fn drawn_message(&self, _id: u64) -> Option<Arc<str>> {
+      None
+   }
+
+   /// Asks every visible window for a frame, for a native library drawing
+   /// something that moves.
+   fn request_frames(&self) {}
+
+   /// Keeps visible windows presenting on every display refresh (turning off
+   /// GPUI's damage tracking, hooking `Window::present`, and running a frame
+   /// pump) while `on`, or puts things back when `!on`. Returns whether this
+   /// build supports it.
+   fn animate_frames(&self, _on: bool) -> bool {
+      false
+   }
+
+   /// From inside a window's draw: asks for that window to present again once
+   /// `Window::present` finishes, without re-laying out its UI. When
+   /// `pace_with_display`, Wayland chains the next frame on the compositor's
+   /// frame callback instead of waiting for a timer.
+   fn present_again(&self, _pace_with_display: bool) {}
+
+   /// What `native::backdrop` answers or a plugin's native consent may have
+   /// changed, so a theme counting on a background shader can show opaque
+   /// while none draws. Runs off Discord's UI and render threads.
+   fn backdrop_changed(&self) {}
+
    /// Shows a picker of `options`, or with `message` a dialog, and waits for
    /// the index picked, `None` when dismissed. Blocks, so call it off
    /// Discord's UI threads.
@@ -751,9 +1043,31 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
-   fn action_added(&self, _action: &WasmAction) {}
+   /// Whether pages can hold `control`, drawn by the client's own component.
+   fn page_control(&self, _control: PageControl) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn action_added(&self, _action: &WasmAction) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
 
    fn action_removed(&self, _action: &WasmAction) {}
+
+   /// Adds `action` to the GIF picker's menu. Pressing it reaches
+   /// [`crate::wasm_gif_press`].
+   fn gif_action_added(&self, _action: &WasmGifAction) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn gif_action_removed(&self, _action: &WasmGifAction) {}
+
+   /// Adds `completions` to the message box's `:` autocomplete.
+   fn completions_added(&self, _completions: WasmCompletions) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn completions_removed(&self, _id: u64) {}
 
    fn decorator_added(&self, _decorator: &WasmDecorator) {}
 

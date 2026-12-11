@@ -15,6 +15,23 @@ pub trait DesktopOs {
    /// state keeps the token a forced update has to carry, 0 when not found.
    fn force_redraw(validation_offset: usize);
 
+   /// Asks every visible GPUI window for a frame, which presents its last
+   /// scene again when it set `needs_present`, for animated native plugins.
+   /// Where views can't be left alone, as on Windows, they re-render too.
+   fn request_frames() {
+      Self::force_redraw(0);
+   }
+
+   /// From inside a window's present: asks for that window's next frame as
+   /// soon as the compositor shows this one, so animated content keeps pace
+   /// with the display rather than with a timer. Only Wayland, where GPUI
+   /// waits on the compositor between frames, needs it.
+   #[cfg_attr(
+      not(all(x86_desktop, target_os = "linux")),
+      expect(dead_code, reason = "only x86 Linux frames chain on Wayland")
+   )]
+   fn frame_again() {}
+
    /// The calling thread's id as the OS and debuggers show it.
    #[cfg_attr(
       not(any(x86_desktop, target_os = "macos", windows)),
@@ -38,6 +55,13 @@ pub trait DesktopOs {
 
    /// Called on the UI thread before a double click reaches plugins.
    fn tap_modifiers() -> phoenix_runtime::TapModifiers;
+
+   /// Whether a visible Discord window has stopped answering, where the OS
+   /// can tell.
+   // ponytail: Windows only; Linux and macOS have no cheap hung-window query.
+   fn hung() -> bool {
+      false
+   }
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -73,6 +97,7 @@ mod windows {
       fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
       fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
+      fn IsHungAppWindow(hwnd: isize) -> i32;
    }
 
    #[repr(C)]
@@ -155,6 +180,29 @@ mod windows {
          let state = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) };
          Some(state < 0)
       }
+
+      fn hung() -> bool {
+         let mut found = (std::process::id(), false);
+         // SAFETY: `hung_window` reads and writes `found` only during this
+         // call.
+         unsafe { EnumWindows(hung_window, (&raw mut found).addr().cast_signed()) };
+         found.1
+      }
+   }
+
+   /// Sets the flag in `lparam`'s `(pid, hung)` when `hwnd` is one of that
+   /// process's visible windows and has stopped answering.
+   unsafe extern "system" fn hung_window(hwnd: isize, lparam: isize) -> i32 {
+      // SAFETY: `lparam` is the `(pid, hung)` `hung` passed.
+      let found = unsafe { &mut *(lparam as *mut (u32, bool)) };
+      let mut pid = 0u32;
+      // SAFETY: Win32 queries on a window handle EnumWindows passed.
+      let hung = unsafe {
+         GetWindowThreadProcessId(hwnd, &raw mut pid);
+         pid == found.0 && IsWindowVisible(hwnd) != 0 && IsHungAppWindow(hwnd) != 0
+      };
+      found.1 |= hung;
+      i32::from(!hung)
    }
 
    /// Posts GPUI's forced update with its validated window token to each of
@@ -208,6 +256,7 @@ mod windows {
 #[cfg(target_os = "linux")]
 mod linux {
    use std::{
+      cell::Cell,
       ffi::{
          CStr,
          c_char,
@@ -273,13 +322,20 @@ mod linux {
    static EPOCH: OnceLock<Instant> = OnceLock::new();
    static FORCE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
+   thread_local! {
+      /// Set by [`DesktopOs::frame_again`] during the frame running on this
+      /// thread.
+      static AGAIN_WANTED: Cell<bool> = const { Cell::new(false) };
+   }
+
    fn now_ms() -> u64 {
       u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
    }
 
    /// Runs on GPUI's main thread for every frame of every window. While a
    /// forced redraw is due it sets the window's `force_render`, which
-   /// re-renders every view, cached ones included.
+   /// re-renders every view, cached ones included. A frame that called
+   /// [`DesktopOs::frame_again`] leaves its window wanting the next one.
    unsafe fn frame_detour(window: *const usize, requested: usize, b: usize, c: usize) -> usize {
       let Some(frame) = FRAME.get() else {
          return 0;
@@ -297,8 +353,18 @@ mod linux {
          ping,
          requested: requested_cell,
       });
+      let outer = AGAIN_WANTED.replace(false);
       // SAFETY: forwards `frame`'s own arguments.
-      unsafe { (frame.orig)(window, requested, b, c) }
+      let result = unsafe { (frame.orig)(window, requested, b, c) };
+      if AGAIN_WANTED.replace(outer) {
+         // SAFETY: `remember` keeps `status` alive, and GPUI only moves it
+         // on this thread, between frames.
+         let status = unsafe { AtomicU8::from_ptr((status + RC_VALUE) as *mut u8) };
+         // In flight means this frame was committed, so the compositor's
+         // frame callback comes and GPUI draws again right then.
+         let _ = status.compare_exchange(IN_FLIGHT, AGAIN, Ordering::AcqRel, Ordering::Acquire);
+      }
+      result
    }
 
    fn remember(window: Window) {
@@ -369,6 +435,53 @@ mod linux {
       match unsafe { image.write_code(skip.site, &skip.patched[..skip.len]) } {
          Ok(()) => log::info!("desktop video: skipping vapostproc @ {:#x}", skip.site),
          Err(err) => log::warn!("desktop video: {err}"),
+      }
+   }
+
+   #[cfg(target_arch = "x86_64")]
+   fn check_http_video_source(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let patch = match crate::located::get("locate::http_source_check", || {
+         phoenix_sigs::locate::video::http_source_check(ix)
+      }) {
+         Ok(patch) => patch,
+         Err(err) => {
+            log::warn!("desktop video: {err}, HTTP video keeps downloading before playback");
+            return;
+         },
+      };
+      if !supports_video_tls() {
+         log::warn!("desktop video: no GIO TLS backend, HTTPS video keeps downloading before playback");
+         return;
+      }
+      // SAFETY: the locator found the argument's byte, and prepare runs before
+      // the client starts playback threads.
+      match unsafe { image.write_code(patch.site, &patch.patched[..patch.len]) } {
+         Ok(()) => log::info!("desktop video: enabled HTTP source detection"),
+         Err(err) => log::warn!("desktop video: {err}"),
+      }
+   }
+
+   #[cfg(target_arch = "x86_64")]
+   fn supports_video_tls() -> bool {
+      type DefaultBackend = unsafe extern "C" fn() -> *mut c_void;
+      type SupportsTls = unsafe extern "C" fn(*mut c_void) -> libc::c_int;
+
+      // SAFETY: dlopen and dlsym take NUL-terminated names. The handle keeps
+      // GIO loaded for the process and the returned backend is owned by GIO.
+      unsafe {
+         let gio = libc::dlopen(c"libgio-2.0.so.0".as_ptr(), libc::RTLD_NOW);
+         if gio.is_null() {
+            return false;
+         }
+         let default = libc::dlsym(gio, c"g_tls_backend_get_default".as_ptr());
+         let supports = libc::dlsym(gio, c"g_tls_backend_supports_tls".as_ptr());
+         if default.is_null() || supports.is_null() {
+            return false;
+         }
+         let default = std::mem::transmute::<*mut c_void, DefaultBackend>(default);
+         let supports = std::mem::transmute::<*mut c_void, SupportsTls>(supports);
+         let backend = default();
+         !backend.is_null() && supports(backend) != 0
       }
    }
 
@@ -633,6 +746,8 @@ mod linux {
          skip_va_scaler(image, ix);
          allow_avdec_h264(image, ix);
          offer_system_frames();
+         #[cfg(target_arch = "x86_64")]
+         check_http_video_source(image, ix);
          install_primary_display(image, ix);
          let found = crate::located::WAYLAND_FRAME.get(ix);
          let found = match found {
@@ -664,10 +779,14 @@ mod linux {
       }
 
       fn force_redraw(_validation_offset: usize) {
+         FORCE_UNTIL.store(now_ms() + FORCE_MS, Ordering::Release);
+         Self::request_frames();
+      }
+
+      fn request_frames() {
          let Some(frame) = FRAME.get() else {
             return;
          };
-         FORCE_UNTIL.store(now_ms() + FORCE_MS, Ordering::Release);
          let windows = WINDOWS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -675,6 +794,10 @@ mod linux {
          for window in windows {
             request_frame(frame, window);
          }
+      }
+
+      fn frame_again() {
+         AGAIN_WANTED.set(true);
       }
 
       fn current_thread_id() -> u32 {
@@ -720,9 +843,21 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
+   use std::ffi::{
+      CStr,
+      CString,
+      c_char,
+      c_int,
+      c_void,
+   };
+
    use phoenix_hook::{
       image::Image,
       x86,
+   };
+   use phoenix_sigs::locate::macos::{
+      RELAUNCH_SCRIPT,
+      Relaunch,
    };
 
    use super::DesktopOs;
@@ -732,6 +867,15 @@ mod macos {
    #[link(name = "CoreGraphics", kind = "framework")]
    unsafe extern "C" {
       fn CGEventSourceFlagsState(state: i32) -> u64;
+   }
+
+   unsafe extern "C" {
+      fn getsectiondata(
+         header: *const c_void,
+         segment: *const c_char,
+         section: *const c_char,
+         size: *mut libc::c_ulong,
+      ) -> *mut u8;
    }
 
    impl DesktopOs for Macos {
@@ -750,24 +894,12 @@ mod macos {
       /// `$SUNBIRD`, set by the copy's Info.plist, since the updated bundle is
       /// signed by Discord again and ignores the loader.
       fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-         const SCRIPT: &[u8] = br#"while kill -0 $0 2>&-;do sleep .2;done;/usr/bin/open -n "${SUNBIRD:-$1}";rm -rf "$2""#;
-
-         let at = match crate::located::get("macos::relaunch_script", || {
-            phoenix_sigs::locate::macos::relaunch_script(ix)
+         match crate::located::get("macos::relaunch", || {
+            phoenix_sigs::locate::macos::relaunch(ix)
          }) {
-            Ok(at) => at,
-            Err(err) => {
-               log::warn!("relaunch: {err}, an update restarts without Sunbird");
-               return;
-            },
-         };
-         let mut script = SCRIPT.to_vec();
-         script.resize(phoenix_sigs::locate::macos::RELAUNCH_SCRIPT.len(), b' ');
-         // SAFETY: a string no thread reads while the loader's constructor
-         // runs, replaced by one of the same length.
-         match unsafe { image.write_code(at, &script) } {
-            Ok(()) => log::info!("relaunch: Discord's updater restarts through Sunbird"),
-            Err(err) => log::warn!("relaunch: {err}"),
+            Ok(Relaunch::Script(at)) => rewrite_relaunch_script(image, at),
+            Ok(Relaunch::Helper(_)) => redirect_relaunch_helper(image),
+            Err(err) => log::warn!("relaunch: {err}, an update restarts without Sunbird"),
          }
       }
 
@@ -834,5 +966,120 @@ mod macos {
       fn primary_held() -> Option<bool> {
          None
       }
+   }
+
+   fn rewrite_relaunch_script(image: &Image<'static>, at: usize) {
+      const SCRIPT: &[u8] =
+         br#"while kill -0 $0 2>&-;do sleep .2;done;/usr/bin/open -n "${SUNBIRD:-$1}";rm -rf "$2""#;
+
+      let mut script = SCRIPT.to_vec();
+      script.resize(RELAUNCH_SCRIPT.len(), b' ');
+      // SAFETY: a string no thread reads while the loader's constructor
+      // runs, replaced by one of the same length.
+      match unsafe { image.write_code(at, &script) } {
+         Ok(()) => log::info!("relaunch: Discord's updater restarts through Sunbird"),
+         Err(err) => log::warn!("relaunch: {err}"),
+      }
+   }
+
+   /// Swaps Discord's `posix_spawnp` import, which std's `Command` spawns the
+   /// relaunch helper through.
+   fn redirect_relaunch_helper(image: &Image<'static>) {
+      if std::env::var_os("SUNBIRD").is_none() {
+         log::warn!("relaunch: no SUNBIRD launcher, an update restarts without Sunbird");
+         return;
+      }
+      let header = Macos::image_base(image);
+      let mut len: libc::c_ulong = 0;
+      // SAFETY: `header` is the Mach-O header dyld mapped for Discord, and the
+      // names are NUL-terminated.
+      let start = unsafe {
+         getsectiondata(
+            header as *const c_void,
+            c"__DATA_CONST".as_ptr(),
+            c"__got".as_ptr(),
+            &raw mut len,
+         )
+      };
+      if header == 0 || start.is_null() {
+         log::warn!("relaunch: Discord has no __got, an update restarts without Sunbird");
+         return;
+      }
+      let start = start.addr();
+      let len = usize::try_from(len).unwrap_or(0);
+      let target = libc::posix_spawnp as *const () as usize;
+      let slots = (start..start + len)
+         .step_by(size_of::<usize>())
+         .filter(|&slot| image.read_usize(slot) == Some(target))
+         .map(|slot| (slot, spawnp as *const () as usize))
+         .collect::<Vec<_>>();
+      if slots.is_empty() {
+         log::warn!(
+            "relaunch: Discord doesn't import posix_spawnp, an update restarts without Sunbird"
+         );
+         return;
+      }
+      // SAFETY: import slots in Discord's `__got`, swapped before its threads
+      // spawn anything, and the detour has the import's C signature.
+      match unsafe { image.swap_words(&slots) } {
+         Ok(_) => log::info!("relaunch: Discord's relaunch helper restarts through Sunbird"),
+         Err(err) => log::warn!("relaunch: {err}"),
+      }
+   }
+
+   /// Runs a waiter that opens `$SUNBIRD` in place of the relaunch helper
+   /// Discord starts after an update or for Restart, which would open the
+   /// bundle itself without the loader or the launcher's loader update.
+   unsafe extern "C" fn spawnp(
+      pid: *mut libc::pid_t,
+      file: *const c_char,
+      actions: *const libc::posix_spawn_file_actions_t,
+      attrs: *const libc::posix_spawnattr_t,
+      argv: *const *mut c_char,
+      envp: *const *mut c_char,
+   ) -> c_int {
+      const WAITER: &CStr =
+         c"while kill -0 $0 2>&-;do sleep .2;done;exec /usr/bin/open -n \"$SUNBIRD\"";
+
+      // SAFETY: std's NUL-terminated argv for the spawn.
+      if unsafe { relaunches(argv) }
+         && let Ok(waited) = CString::new(std::process::id().to_string())
+      {
+         log::info!("relaunch: Discord restarts through Sunbird's launcher");
+         let shell = c"/bin/sh";
+         let waiter = [
+            shell.as_ptr().cast_mut(),
+            c"-c".as_ptr().cast_mut(),
+            WAITER.as_ptr().cast_mut(),
+            waited.as_ptr().cast_mut(),
+            std::ptr::null_mut(),
+         ];
+         // SAFETY: Discord's own spawn state, with an argv that outlives the
+         // call.
+         return unsafe {
+            libc::posix_spawnp(pid, shell.as_ptr(), actions, attrs, waiter.as_ptr(), envp)
+         };
+      }
+      // SAFETY: Discord's own arguments to the import.
+      unsafe { libc::posix_spawnp(pid, file, actions, attrs, argv, envp) }
+   }
+
+   /// Whether `argv` starts Discord's relaunch helper for an update or Restart,
+   /// `<exe> --phoenix-mac-relaunch update|restart <pid> ...`.
+   ///
+   /// # Safety
+   ///
+   /// `argv` is a null-terminated array of NUL-terminated strings.
+   unsafe fn relaunches(argv: *const *mut c_char) -> bool {
+      // SAFETY: forwarded from the caller. Each read below follows a non-null
+      // entry, so it reaches at most the terminator.
+      let arg = |index: usize| unsafe {
+         let at = *argv.add(index);
+         (!at.is_null()).then(|| CStr::from_ptr(at).to_bytes())
+      };
+      !argv.is_null()
+         && arg(0).is_some()
+         && arg(1) == Some(b"--phoenix-mac-relaunch".as_slice())
+         && matches!(arg(2), Some(b"update" | b"restart"))
    }
 }

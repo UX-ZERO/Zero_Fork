@@ -43,6 +43,7 @@ use crate::redraw::{self, Target};
 use crate::{
    accessories::{
       RenderedAccessory,
+      Side,
       render_now,
    },
    cache::{
@@ -92,12 +93,14 @@ impl Place {
       }
    }
 
-   /// The wasm decorations drawn here, and whether each goes at the row's end.
-   const fn wasm(self) -> &'static [(Decoration, bool)] {
+   /// The wasm decorations drawn here, and where in the row each goes.
+   const fn wasm(self) -> &'static [(Decoration, Side)] {
       match self {
-         Self::Members => &[(Decoration::MemberName, false)],
-         Self::Headers => &[(Decoration::AuthorName, false)],
-         Self::Channels => &[(Decoration::ChannelStart, false), (Decoration::ChannelEnd, true)],
+         Self::Members => &[(Decoration::MemberName, Side::Start)],
+         Self::Headers => &[(Decoration::AuthorName, Side::Start)],
+         Self::Channels => {
+            &[(Decoration::ChannelStart, Side::Start), (Decoration::ChannelEnd, Side::End)]
+         },
       }
    }
 
@@ -108,7 +111,9 @@ impl Place {
          Decoration::AuthorName => Some(Self::Headers),
          Decoration::ChannelStart | Decoration::ChannelEnd => Some(Self::Channels),
          Decoration::MessageContent
+         | Decoration::MessageContentMarkup
          | Decoration::MessageHeader
+         | Decoration::MessageText
          | Decoration::ServerTooltip
          | Decoration::ProfileSection => None,
       }
@@ -254,11 +259,11 @@ impl Decorations {
                            crate::js::ui::render_decorations(&engine, self.place, uid)
                         })
                      };
-                     for &(decoration, end) in self.place.wasm() {
+                     for &(decoration, side) in self.place.wasm() {
                         items.extend(
                            phoenix_runtime::wasm_decorate(decoration, uid)
                               .into_iter()
-                              .map(|rendered| RenderedAccessory::from_wasm(&rendered, end)),
+                              .map(|rendered| RenderedAccessory::from_wasm(&rendered, side)),
                         );
                      }
                      let drawn = !items.is_empty();
@@ -328,13 +333,38 @@ static ENV_USER_ID: AtomicUsize = AtomicUsize::new(0);
 /// Locates the member row and hooks the calls adding its name, from
 /// `DllMain`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let member = crate::located::get("rows::member_row", || rows::member_row(ix));
+   // Node rows draw through the header hooks' node primitives, not GPUI's.
+   #[cfg(arm64_desktop)]
+   if let Ok(MemberRow {
+      func,
+      name: MemberName::Builder {
+         stack_args, adds, ..
+      },
+      ..
+   }) = &member
+   {
+      arm64::install_builder(image, *func, *stack_args, adds);
+   }
+   #[cfg(x86_desktop)]
+   if let Ok(MemberRow {
+      func,
+      name: MemberName::Builder {
+         sites,
+         stack_args,
+         adds,
+      },
+      ..
+   }) = &member
+   {
+      install_builder(image, *func, sites, *stack_args, adds);
+   }
    if !gpui::supports_accessories() {
       log::warn!("desktop members: GPUI text/push primitives unavailable, skipping");
       return;
    }
    // Without it, decorations show their text instead of icons.
    gpui::locate_svg(ix);
-   let member = crate::located::get("rows::member_row", || rows::member_row(ix));
    let dm = crate::located::DM_ROW.get(ix);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    if redraw::available()
@@ -343,23 +373,38 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    {
       install_member_capture(image, row.func, window);
    }
+   #[cfg(x86_desktop)]
+   if let Ok(MemberRow {
+      func,
+      name: MemberName::Calls { .. },
+      ..
+   }) = &member
+   {
+      match crate::located::get("rows::node_row", || rows::node_row(ix, *func)) {
+         Ok(row) => install_node_row(image, row),
+         Err(err) => log::warn!("desktop members: {err}, skipping plain rows"),
+      }
+   }
    match member {
       Ok(MemberRow {
-         env,
          name:
             MemberName::Calls {
                sites,
                frame,
                closure_slot,
+               env,
             },
          ..
       }) => install_name(image, &sites, frame, closure_slot, env),
       #[cfg(arm64_desktop)]
       Ok(MemberRow {
-         env,
-         name: MemberName::Closure(closure),
+         name: MemberName::Closure { closure, env },
          ..
       }) => arm64::install_member(image, closure, env),
+      Ok(MemberRow {
+         name: MemberName::Builder { .. },
+         ..
+      }) => {},
       #[cfg(not(arm64_desktop))]
       Ok(_) => log::warn!("desktop members: the member row hooks no name calls, skipping"),
       Err(err) => log::warn!("desktop members: {err}, skipping"),
@@ -516,6 +561,12 @@ unsafe extern "C" fn dm_child_detour(
    row
 }
 
+/// The box member rows built from nodes give each icon, in px, as the DM row's
+/// GPUI pieces do. The header's 24 px box drew a full-height glyph 18 px tall
+/// next to a 12 px name on 100825; this one draws it level with the name and
+/// Discord's own badges.
+const ICON_SIZE: f32 = gpui::icon_px(gpui::NAME_PIECE_PX);
+
 /// The member row spaces its children 4 px apart and the DM row's name box
 /// does not, so DM decorations add that space themselves.
 const DM_LEAD: f32 = 4.0;
@@ -550,6 +601,191 @@ fn install_name(
          Err(err) => log::warn!("desktop members: member name hook failed: {err}"),
       }
    }
+}
+
+/// The member name builder, `(user id, ..) -> node`, with as many stack
+/// arguments as both ABIs leave room for after their registers.
+#[cfg(x86_desktop)]
+type BuilderFn =
+   unsafe extern "C" fn(u64, usize, usize, usize, usize, usize, usize, usize) -> *mut c_void;
+
+#[cfg(x86_desktop)]
+static ORIG_BUILDER: OnceLock<BuilderFn> = OnceLock::new();
+/// `(row, &parts) -> row`, adding the built name to the row.
+#[cfg(x86_desktop)]
+type AddNameFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+/// One detour per call adding a built name, as each may call its own copy.
+#[cfg(x86_desktop)]
+const ADDS: usize = 4;
+#[cfg(x86_desktop)]
+static ORIG_ADDS: [OnceLock<AddNameFn>; ADDS] = [const { OnceLock::new() }; ADDS];
+
+#[cfg(x86_desktop)]
+std::thread_local! {
+   /// The user id the member name builder last took on this thread, until
+   /// the row adds that name.
+   static BUILT_FOR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Points every call to the member name builder at [`builder_detour`], which
+/// notes the user id, and the calls adding its node to the row at
+/// [`add_name_detour`], which appends decorations after it.
+#[cfg(x86_desktop)]
+fn install_builder(
+   image: &Image<'static>,
+   builder: usize,
+   sites: &[usize],
+   stack_args: usize,
+   adds: &[usize],
+) {
+   let registers = phoenix_hook::x86::Abi::of(image).arg_regs().len();
+   if registers + stack_args > 8 {
+      log::warn!(
+         "desktop members: the member name builder reads {stack_args} stack arguments, skipping"
+      );
+      return;
+   }
+   if adds.len() > ADDS {
+      log::warn!("desktop members: {} member name adds, skipping", adds.len());
+      return;
+   }
+   // SAFETY: `builder` returns a node handle and reads at most the eight
+   // arguments `BuilderFn` forwards, checked above.
+   let _ = ORIG_BUILDER.set(unsafe { std::mem::transmute::<usize, BuilderFn>(builder) });
+   for &site in sites {
+      // SAFETY: runs from `prepare` before Discord threads execute, with no
+      // island code; the detour takes and forwards the builder's arguments.
+      match unsafe { image.hook_call(site, &[], builder_detour as *const () as usize) } {
+         Ok(target) if target == builder => {
+            log::info!("desktop members: hooked the member name builder @ {site:#x}");
+         },
+         Ok(target) => log::warn!("desktop members: {site:#x} called {target:#x}"),
+         Err(err) => log::warn!("desktop members: member name builder hook failed: {err}"),
+      }
+   }
+   let detours: [usize; ADDS] = [
+      add_name_detour::<0> as *const () as usize,
+      add_name_detour::<1> as *const () as usize,
+      add_name_detour::<2> as *const () as usize,
+      add_name_detour::<3> as *const () as usize,
+   ];
+   for ((&site, detour), orig) in adds.iter().zip(detours).zip(&ORIG_ADDS) {
+      let Some(target) = callee_at(image, site) else {
+         continue;
+      };
+      // SAFETY: `target` is the call's own two-argument add, stored before
+      // the call can reach the detour.
+      let _ = orig.set(unsafe { std::mem::transmute::<usize, AddNameFn>(target) });
+      // SAFETY: runs from `prepare` before Discord threads execute, with no
+      // island code; the detour forwards both arguments.
+      match unsafe { image.hook_call(site, &[], detour) } {
+         Ok(_) => log::info!("desktop members: hooked the member name add @ {site:#x}"),
+         Err(err) => log::warn!("desktop members: member name add hook failed: {err}"),
+      }
+   }
+}
+
+/// `(row, name) -> row`, adding a plain member row's name node.
+#[cfg(x86_desktop)]
+static ORIG_NODE_ADD: OnceLock<AddNameFn> = OnceLock::new();
+/// Where [`node_add_detour`] reads the user id, `[frame+id]`.
+#[cfg(x86_desktop)]
+static NODE_USER_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// Points the call adding a plain member row's name at [`node_add_detour`].
+#[cfg(x86_desktop)]
+fn install_node_row(image: &Image<'static>, row: rows::NodeRow) {
+   let Some(target) = callee_at(image, row.add) else {
+      return;
+   };
+   NODE_USER_ID.store(row.id, Ordering::Release);
+   // SAFETY: `target` is the call's own two-argument add, stored before the
+   // call can reach the detour.
+   let _ = ORIG_NODE_ADD.set(unsafe { std::mem::transmute::<usize, AddNameFn>(target) });
+   let island = row.frame.island(phoenix_hook::x86::Abi::of(image).arg(2));
+   // SAFETY: runs from `prepare` before Discord threads execute; the island
+   // only sets the third argument register, which the add does not read.
+   match unsafe { image.hook_call(row.add, &island, node_add_detour as *const () as usize) } {
+      Ok(_) => log::info!("desktop members: hooked the plain member name add @ {:#x}", row.add),
+      Err(err) => log::warn!("desktop members: plain member name hook failed: {err}"),
+   }
+}
+
+/// Adds a plain row's name, then the decorations for the user id at
+/// `[frame+id]`.
+#[cfg(x86_desktop)]
+unsafe extern "C" fn node_add_detour(
+   row: *mut c_void,
+   name: *mut c_void,
+   frame: *const u8,
+) -> *mut c_void {
+   let Some(orig) = ORIG_NODE_ADD.get() else {
+      return row;
+   };
+   // SAFETY: forwards the add's own arguments.
+   let row = unsafe { orig(row, name) };
+   if row.is_null() || frame.is_null() || !MEMBERS.active() {
+      return row;
+   }
+   // SAFETY: the locator found the row keeping the member's user id in this
+   // frame slot at the call.
+   let user_id = unsafe {
+      frame
+         .add(NODE_USER_ID.load(Ordering::Relaxed))
+         .cast::<u64>()
+         .read_unaligned()
+   };
+   if user_id < MIN_SNOWFLAKE {
+      return row;
+   }
+   match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
+      Ok(Some(drawn)) => crate::headers::append_to_node(row, drawn, ICON_SIZE),
+      _ => row,
+   }
+}
+
+/// Adds the built name to the row, then the decorations for the user id the
+/// builder took.
+#[cfg(x86_desktop)]
+unsafe extern "C" fn add_name_detour<const SITE: usize>(
+   row: *mut c_void,
+   parts: *mut c_void,
+) -> *mut c_void {
+   let Some(orig) = ORIG_ADDS[SITE].get() else {
+      return row;
+   };
+   // SAFETY: forwards the add's own arguments.
+   let row = unsafe { orig(row, parts) };
+   let user_id = BUILT_FOR.replace(0);
+   if user_id < MIN_SNOWFLAKE || row.is_null() || !MEMBERS.active() {
+      return row;
+   }
+   match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
+      Ok(Some(drawn)) => crate::headers::append_to_node(row, drawn, ICON_SIZE),
+      _ => row,
+   }
+}
+
+/// Notes the user id the member name builder takes for [`add_name_detour`].
+/// Arguments past the builder's own are the caller's stack, read and passed
+/// back untouched.
+#[cfg(x86_desktop)]
+unsafe extern "C" fn builder_detour(
+   user_id: u64,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+) -> *mut c_void {
+   let Some(orig) = ORIG_BUILDER.get() else {
+      return std::ptr::null_mut();
+   };
+   BUILT_FOR.set(user_id);
+   // SAFETY: forwards the builder's own arguments.
+   unsafe { orig(user_id, a1, a2, a3, a4, a5, a6, a7) }
 }
 
 unsafe extern "C" fn name_child_detour(
@@ -622,6 +858,7 @@ mod arm64 {
       DmRow,
       Image,
       MEMBERS,
+      MIN_SNOWFLAKE,
       NameChildFn,
       OnceLock,
       Ordering,
@@ -648,6 +885,159 @@ mod arm64 {
 
    thread_local! {
       static ACTIVE_DM_USER: Cell<u64> = const { Cell::new(0) };
+      /// The user id the member name builder last took on this thread, until
+      /// the row adds that name.
+      static BUILT_FOR: Cell<u64> = const { Cell::new(0) };
+   }
+
+   /// The member name builder, `(user id, ..) -> node`, with every argument
+   /// register forwarded.
+   type BuilderFn = unsafe extern "C" fn(
+      u64,
+      usize,
+      usize,
+      usize,
+      usize,
+      usize,
+      usize,
+      usize,
+      f64,
+      f64,
+      f64,
+      f64,
+      f64,
+      f64,
+      f64,
+      f64,
+   ) -> *mut c_void;
+   /// `(row, &parts) -> row`, adding the built name to the row.
+   type AddNameFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+   /// One detour per function adding a built name, as rows call their own
+   /// copies.
+   const ADDS: usize = 4;
+
+   static ORIG_BUILDER: OnceLock<BuilderFn> = OnceLock::new();
+   static ORIG_ADDS: [OnceLock<AddNameFn>; ADDS] = [const { OnceLock::new() }; ADDS];
+
+   /// Hooks the member name builder's entry, noting the user id, and the
+   /// entries of the functions its rows add the name with, which append the
+   /// decorations' icons after it.
+   pub fn install_builder(
+      image: &Image<'static>,
+      builder: usize,
+      stack_args: usize,
+      adds: &[usize],
+   ) {
+      if stack_args > 0 {
+         log::warn!(
+            "desktop members: the member name builder reads {stack_args} stack arguments, skipping"
+         );
+         return;
+      }
+      let mut targets = adds
+         .iter()
+         .filter_map(|&site| {
+            let word = u32::from_le_bytes(image.read(site, 4)?.try_into().ok()?);
+            match phoenix_hook::arm64::decode(word, site) {
+               phoenix_hook::arm64::Insn::Bl { target } => Some(target),
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>();
+      targets.sort_unstable();
+      targets.dedup();
+      if targets.is_empty() || targets.len() > ADDS {
+         log::warn!(
+            "desktop members: {} member name add targets, skipping",
+            targets.len()
+         );
+         return;
+      }
+      // SAFETY: called from `prepare` before Discord threads run; the builder
+      // returns its node in x0 and reads no stack argument, checked above.
+      let Some(orig) = (unsafe {
+         crate::hook::<BuilderFn>(
+            image,
+            builder,
+            builder_detour as *const () as usize,
+            "desktop members: member name builder hook failed",
+         )
+      }) else {
+         return;
+      };
+      let _ = ORIG_BUILDER.set(orig);
+      log::info!("desktop members: hooked the member name builder @ {builder:#x}");
+      let detours: [usize; ADDS] = [
+         add_name_detour::<0> as *const () as usize,
+         add_name_detour::<1> as *const () as usize,
+         add_name_detour::<2> as *const () as usize,
+         add_name_detour::<3> as *const () as usize,
+      ];
+      for ((target, detour), slot) in targets.into_iter().zip(detours).zip(&ORIG_ADDS) {
+         // SAFETY: called from `prepare` before Discord threads run; each add
+         // takes the row and the parts' address and returns the row in x0.
+         if let Some(orig) = unsafe {
+            crate::hook::<AddNameFn>(
+               image,
+               target,
+               detour,
+               "desktop members: member name add hook failed",
+            )
+         } {
+            let _ = slot.set(orig);
+            log::info!("desktop members: hooked the member name add @ {target:#x}");
+         }
+      }
+   }
+
+   #[allow(clippy::too_many_arguments)]
+   unsafe extern "C" fn builder_detour(
+      user_id: u64,
+      a1: usize,
+      a2: usize,
+      a3: usize,
+      a4: usize,
+      a5: usize,
+      a6: usize,
+      a7: usize,
+      f0: f64,
+      f1: f64,
+      f2: f64,
+      f3: f64,
+      f4: f64,
+      f5: f64,
+      f6: f64,
+      f7: f64,
+   ) -> *mut c_void {
+      let Some(orig) = ORIG_BUILDER.get() else {
+         return std::ptr::null_mut();
+      };
+      BUILT_FOR.set(user_id);
+      // SAFETY: forwards the builder's own argument registers.
+      unsafe {
+         orig(
+            user_id, a1, a2, a3, a4, a5, a6, a7, f0, f1, f2, f3, f4, f5, f6, f7,
+         )
+      }
+   }
+
+   unsafe extern "C" fn add_name_detour<const SITE: usize>(
+      row: *mut c_void,
+      parts: *mut c_void,
+   ) -> *mut c_void {
+      let Some(orig) = ORIG_ADDS[SITE].get() else {
+         return row;
+      };
+      // SAFETY: forwards the add's own arguments.
+      let row = unsafe { orig(row, parts) };
+      let user_id = BUILT_FOR.replace(0);
+      if user_id < MIN_SNOWFLAKE || row.is_null() || !MEMBERS.active() {
+         return row;
+      }
+      match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
+         Ok(Some(drawn)) => crate::headers::arm64::append_to_node(row, drawn, super::ICON_SIZE),
+         _ => row,
+      }
    }
 
    /// Hooks the member name closure, `(sret, row, env) -> Div`, reading the

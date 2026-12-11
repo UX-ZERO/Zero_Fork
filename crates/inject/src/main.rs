@@ -13,12 +13,25 @@
 //! `phoenix.dll` there before each launch, replacing itself first when the
 //! site ships a newer launcher. Discord's own files stay untouched, so its
 //! updates never undo Sunbird. `--uninstall` removes both.
+//!
+//! `--channel <stable|prerelease>`, or `SUNBIRD_CHANNEL`, saves the update
+//! channel in `launcher.conf` before the download, so an install whose
+//! prerelease won't start can go back to stable without Sunbird's settings.
+//!
+//! `--discord <dir>`, or `SUNBIRD_DISCORD`, starts the Discord Phoenix in
+//! `dir` (an install folder holding `app`, or the folder holding the
+//! executable). Installing saves it in `discord.txt`, which later starts
+//! follow. Without one saved, the launcher looks for Phoenix installs under
+//! `%LOCALAPPDATA%` and asks which to use when it finds several.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)] mod channel;
 #[cfg(windows)] mod discord;
 #[cfg(windows)] mod http;
+#[cfg(any(windows, test))] mod loaders;
 #[cfg(windows)] mod shortcuts;
+#[cfg(any(windows, test))] mod version_info;
 
 #[cfg(windows)]
 fn main() {
@@ -88,6 +101,12 @@ mod windows {
    } else {
       "phoenix-windows-x86_64.dll"
    };
+   /// This loader's key in `version.json`'s `discord_loaders`.
+   const PLATFORM: &str = if cfg!(target_arch = "aarch64") {
+      "windows-aarch64"
+   } else {
+      "windows-x86_64"
+   };
 
    const CREATE_SUSPENDED: u32 = 0x4;
    const MEM_COMMIT_RESERVE: u32 = 0x3000;
@@ -123,6 +142,7 @@ mod windows {
       ) -> i32;
       fn GetModuleHandleW(name: *const u16) -> Handle;
       fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
+      fn LoadLibraryW(name: *const u16) -> Handle;
       fn QueueUserAPC(function: *mut c_void, thread: Handle, data: usize) -> u32;
       fn ResumeThread(thread: Handle) -> u32;
       fn TerminateProcess(process: Handle, code: u32) -> i32;
@@ -234,10 +254,16 @@ mod windows {
    }
 
    /// Every running process of `exe`, opened to end it: Discord's main
-   /// process and its helpers.
+   /// process and its helpers. In a channel install that includes an older
+   /// build still running, which a second start would hand off to.
    fn running(exe: &Path) -> Vec<(Handle, u32)> {
       let name = exe.file_name().unwrap_or_default();
       let want = exe.as_os_str().to_string_lossy().to_lowercase();
+      let channel = |exe: &Path| {
+         let root = crate::channel::root(exe.parent()?)?;
+         Some(root.as_os_str().to_string_lossy().to_lowercase())
+      };
+      let want_channel = channel(exe);
       // SAFETY: a process snapshot of the whole system.
       let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_PROCESSES, 0) };
       if snapshot as isize == -1 {
@@ -263,7 +289,9 @@ mod windows {
                   QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &raw mut len)
                } != 0;
                let path = String::from_utf16_lossy(&path[..len as usize]).to_lowercase();
-               if named && path == want {
+               let same = path == want
+                  || want_channel.is_some() && channel(Path::new(&path)) == want_channel;
+               if named && same {
                   found.push((process, pid));
                } else {
                   // SAFETY: opened above, closed once.
@@ -377,6 +405,408 @@ mod windows {
 
    /// Set for the launcher a self-update starts, so it doesn't update again.
    const SELF_UPDATED: &str = "SUNBIRD_SELF_UPDATED";
+   /// Picks the update channel like `--channel`.
+   const CHANNEL_VAR: &str = "SUNBIRD_CHANNEL";
+   /// Picks the Discord install like `--discord`. Discord inherits it, so
+   /// every restart through the launcher starts the same install.
+   const DISCORD_VAR: &str = "SUNBIRD_DISCORD";
+
+   /// Where the launcher takes Sunbird from, as `crates/runtime/src/update.rs`
+   /// names them in `launcher.conf`.
+   #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+   enum Channel {
+      #[default]
+      Stable,
+      Prerelease,
+   }
+
+   impl Channel {
+      fn parse(name: &str) -> Option<Self> {
+         match name.trim() {
+            "stable" => Some(Self::Stable),
+            "prerelease" => Some(Self::Prerelease),
+            _ => None,
+         }
+      }
+
+      const fn name(self) -> &'static str {
+         match self {
+            Self::Stable => "stable",
+            Self::Prerelease => "prerelease",
+         }
+      }
+
+      /// Where `site` serves this channel's `version.json` and `plugins/`.
+      fn base(self, site: &str) -> String {
+         match self {
+            Self::Stable => site.to_owned(),
+            Self::Prerelease => format!("{site}/prerelease"),
+         }
+      }
+
+      /// The channel loader `version` was published on: prerelease builds
+      /// carry `-pre.<run>`.
+      fn of_version(version: &str) -> Self {
+         if version.contains("-pre.") {
+            Self::Prerelease
+         } else {
+            Self::Stable
+         }
+      }
+
+      /// The last `channel=` line of `conf`; a missing or unknown one is
+      /// stable.
+      fn from_conf(conf: &str) -> Self {
+         conf
+            .lines()
+            .rev()
+            .find_map(|line| {
+               let (key, value) = line.split_once('=')?;
+               (key.trim() == "channel").then_some(value)
+            })
+            .and_then(Self::parse)
+            .unwrap_or_default()
+      }
+   }
+
+   /// `--channel <name>`, which comes before the other arguments.
+   fn channel_arg(
+      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
+   ) -> misstep::Result<Option<Channel>> {
+      if args.next_if(|arg| arg == "--channel").is_none() {
+         return Ok(None);
+      }
+      let name = args
+         .next()
+         .context("--channel needs stable or prerelease")?;
+      named_channel(&name.to_string_lossy()).map(Some)
+   }
+
+   /// `--discord <dir>`, which comes after `--channel`.
+   fn discord_arg(
+      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
+   ) -> misstep::Result<Option<PathBuf>> {
+      if args.next_if(|arg| arg == "--discord").is_none() {
+         return Ok(None);
+      }
+      let dir = args
+         .next()
+         .filter(|dir| !dir.is_empty())
+         .context("--discord needs the folder Discord Phoenix is installed in")?;
+      Ok(Some(PathBuf::from(dir)))
+   }
+
+   /// Whether `args` hand the launcher a DLL: a dev run, which installs
+   /// nothing, so it starts the saved Discord like the installed launcher.
+   fn dev_run(args: &[OsString]) -> bool {
+      args
+         .iter()
+         .take_while(|arg| *arg != "--")
+         .any(|arg| is_dll(arg))
+   }
+
+   fn is_dll(arg: &OsStr) -> bool {
+      Path::new(arg)
+         .extension()
+         .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+   }
+
+   /// Where the launcher saves the Discord install it starts.
+   const DISCORD_FILE: &str = "discord.txt";
+
+   /// The official installer's Discord, when nothing else names one.
+   fn default_app(local: &Path) -> PathBuf {
+      local.join(r"DiscordPhoenix\app")
+   }
+
+   /// The saved Discord install, while it still holds Phoenix.
+   fn saved_app(home: &Path) -> Option<PathBuf> {
+      let saved = PathBuf::from(fs::read_to_string(home.join(DISCORD_FILE)).ok()?.trim());
+      if let Some(app) = crate::discord::app_in(&saved) {
+         return Some(app);
+      }
+      // A saved channel install whose builds can't be listed (Windows lets
+      // known files open without list access) stays picked, rather than
+      // discovering and launching a different install. Any other saved path
+      // without Phoenix falls through to discovery.
+      saved.join("Update.exe").is_file().then_some(saved)
+   }
+
+   fn save_app(home: &Path, app: &Path) {
+      let saved = crate::discord::saved_path(app);
+      let _ = fs::create_dir_all(home)
+         .and_then(|()| fs::write(home.join(DISCORD_FILE), saved.as_os_str().as_encoded_bytes()));
+   }
+
+   /// The folder holding Discord's executable: `--discord`'s, saved when this
+   /// run installs Sunbird, else `SUNBIRD_DISCORD`'s, else the saved one
+   /// unless this run installs, else the only Phoenix install found or the
+   /// one the user picks, which is saved. `None` when the user closed the
+   /// picker.
+   fn discord_app(
+      local: &Path,
+      home: &Path,
+      asked: Option<PathBuf>,
+      installing: bool,
+   ) -> Option<PathBuf> {
+      let var = env::var_os(DISCORD_VAR)
+         .filter(|dir| !dir.is_empty())
+         .map(PathBuf::from);
+      let app = if let Some(dir) = asked {
+         let app = crate::discord::app_in(&dir);
+         if installing && let Some(app) = &app {
+            save_app(home, app);
+         }
+         app.unwrap_or(dir)
+      } else if let Some(dir) = var {
+         crate::discord::app_in(&dir).unwrap_or(dir)
+      } else if let Some(app) = saved_app(home).filter(|_| !installing) {
+         app
+      } else {
+         let mut found = crate::discord::installs(local);
+         let picked = match found.len() {
+            0 => return Some(default_app(local)),
+            1 => 0,
+            _ => pick(&found, &default_app(local))?,
+         };
+         let app = found.swap_remove(picked);
+         save_app(home, &app);
+         app
+      };
+      // The channel install rather than its build, so a restart after
+      // Discord's updater added a build starts the newest.
+      // SAFETY: the launcher is single-threaded.
+      unsafe { env::set_var(DISCORD_VAR, crate::discord::saved_path(&app)) };
+      Some(app)
+   }
+
+   /// `TASKDIALOG_BUTTON`, which `commctrl.h` packs to 1 byte.
+   #[repr(C, packed)]
+   struct TaskButton {
+      id:   i32,
+      text: *const u16,
+   }
+
+   /// `TASKDIALOGCONFIG`, packed like its button.
+   #[repr(C, packed)]
+   struct TaskConfig {
+      size:              u32,
+      parent:            Handle,
+      instance:          Handle,
+      flags:             i32,
+      common_buttons:    i32,
+      title:             *const u16,
+      icon:              *const u16,
+      instruction:       *const u16,
+      content:           *const u16,
+      button_count:      u32,
+      buttons:           *const TaskButton,
+      default_button:    i32,
+      radio_count:       u32,
+      radios:            *const TaskButton,
+      default_radio:     i32,
+      verification:      *const u16,
+      expanded:          *const u16,
+      expanded_control:  *const u16,
+      collapsed_control: *const u16,
+      footer_icon:       *const u16,
+      footer:            *const u16,
+      callback:          *const c_void,
+      callback_data:     isize,
+      width:             u32,
+   }
+
+   /// Asks which of several Discord installs to start, by index. `None` when
+   /// the user cancels. Without the task dialog it takes `default`, the
+   /// official installer's, when found, else the first, and says so.
+   fn pick(apps: &[PathBuf], default: &Path) -> Option<usize> {
+      let labels: Vec<String> = apps
+         .iter()
+         .map(|app| {
+            let version = crate::discord::phoenix(app)
+               .and_then(|exe| crate::discord::version(&exe))
+               .unwrap_or_else(|| "of an unknown version".to_owned());
+            format!("Discord {version}\n{}", app.display())
+         })
+         .collect();
+      match command_links(&labels) {
+         Choice::Picked(index) => Some(index),
+         Choice::Declined => None,
+         Choice::NoDialog => {
+            let index = apps.iter().position(|app| app == default).unwrap_or(0);
+            alert(&format!(
+               "Sunbird found {} Discord Phoenix installs and starts the one in {}.\n\nRun the \
+                Sunbird installer with --discord <folder> to start another.",
+               apps.len(),
+               apps[index].display()
+            ));
+            Some(index)
+         },
+      }
+   }
+
+   /// What the user did with the picker.
+   enum Choice {
+      Picked(usize),
+      Declined,
+      NoDialog,
+   }
+
+   /// A task dialog with one command link per label and Cancel.
+   fn command_links(labels: &[String]) -> Choice {
+      type Show = unsafe extern "system" fn(*const TaskConfig, *mut i32, *mut i32, *mut i32) -> i32;
+      /// The first button's id; Cancel is 2.
+      const FIRST: i32 = 100;
+      // SAFETY: a NUL-terminated name.
+      let comctl = unsafe { LoadLibraryW(wide("comctl32.dll").as_ptr()) };
+      if comctl.is_null() {
+         return Choice::NoDialog;
+      }
+      // SAFETY: a loaded module and a NUL-terminated name.
+      let show = unsafe { GetProcAddress(comctl, c"TaskDialogIndirect".as_ptr().cast()) };
+      if show.is_null() {
+         return Choice::NoDialog;
+      }
+      // SAFETY: `TaskDialogIndirect`'s signature in `commctrl.h`.
+      let show: Show = unsafe { std::mem::transmute(show) };
+      let texts: Vec<Vec<u16>> = labels.iter().map(wide).collect();
+      let buttons: Vec<TaskButton> = texts
+         .iter()
+         .zip(FIRST..)
+         .map(|(text, id)| TaskButton { id, text: text.as_ptr() })
+         .collect();
+      let title = wide("Sunbird");
+      let instruction = wide("Which Discord should Sunbird start?");
+      let content = wide(
+         "Sunbird found more than one Discord Phoenix install and starts the one you pick from \
+          now on. Run the Sunbird installer again to switch.",
+      );
+      let config = TaskConfig {
+         size: size_of::<TaskConfig>().try_into().unwrap_or(u32::MAX),
+         parent: ptr::null_mut(),
+         instance: ptr::null_mut(),
+         // `TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS`.
+         flags: 0x18,
+         // `TDCBF_CANCEL_BUTTON`.
+         common_buttons: 0x8,
+         title: title.as_ptr(),
+         icon: ptr::null(),
+         instruction: instruction.as_ptr(),
+         content: content.as_ptr(),
+         button_count: buttons.len().try_into().unwrap_or(0),
+         buttons: buttons.as_ptr(),
+         default_button: FIRST,
+         radio_count: 0,
+         radios: ptr::null(),
+         default_radio: 0,
+         verification: ptr::null(),
+         expanded: ptr::null(),
+         expanded_control: ptr::null(),
+         collapsed_control: ptr::null(),
+         footer_icon: ptr::null(),
+         footer: ptr::null(),
+         callback: ptr::null(),
+         callback_data: 0,
+         width: 0,
+      };
+      let mut chosen = 0;
+      // SAFETY: the config's strings and buttons outlive the call, and the
+      // outputs left null are optional.
+      let result =
+         unsafe { show(&raw const config, &raw mut chosen, ptr::null_mut(), ptr::null_mut()) };
+      if result < 0 {
+         return Choice::NoDialog;
+      }
+      usize::try_from(chosen - FIRST)
+         .ok()
+         .filter(|&index| index < labels.len())
+         .map_or(Choice::Declined, Choice::Picked)
+   }
+
+   /// Whether a self-update started this launcher, and the channel
+   /// `SUNBIRD_CHANNEL` asks for. Both are removed, so Discord and the
+   /// launcher an in-app restart starts don't inherit them: that restart
+   /// follows a channel switched in Sunbird's settings since.
+   fn take_env() -> (bool, Option<String>) {
+      let self_updated = env::var_os(SELF_UPDATED).is_some();
+      let channel = env::var(CHANNEL_VAR).ok().filter(|name| !name.is_empty());
+      // SAFETY: the launcher is single-threaded.
+      unsafe {
+         env::remove_var(SELF_UPDATED);
+         env::remove_var(CHANNEL_VAR);
+      }
+      (self_updated, channel)
+   }
+
+   /// The channel `--channel`, or else `var`, asks for, if any.
+   fn asked_channel(
+      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
+      var: Option<&str>,
+   ) -> misstep::Result<Option<Channel>> {
+      if let Some(channel) = channel_arg(args)? {
+         return Ok(Some(channel));
+      }
+      var.map(named_channel).transpose()
+   }
+
+   fn named_channel(name: &str) -> misstep::Result<Channel> {
+      Channel::parse(name).with_context(|| {
+         format!("There is no Sunbird channel named {name:?}. Use stable or prerelease.")
+      })
+   }
+
+   /// `launcher.conf` in Sunbird's home beside `app`'s data, which its
+   /// settings write (`crates/runtime-desktop/src/config.rs`).
+   fn conf_path(local: &Path, app: &Path) -> PathBuf {
+      crate::discord::data_dir(local, app)
+         .join("sunbird")
+         .join("launcher.conf")
+   }
+
+   /// The channel to update from: the one asked for, saved first so
+   /// Sunbird's settings and later starts follow it, or the saved one.
+   fn channel(local: &Path, app: &Path, asked: Option<Channel>) -> misstep::Result<Channel> {
+      let path = conf_path(local, app);
+      let conf = match fs::read_to_string(&path) {
+         Ok(conf) => conf,
+         Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+         // Saving would drop the file's other settings unseen.
+         Err(err) if asked.is_some() => {
+            misstep::bail!("Sunbird couldn't read {}: {err}", path.display());
+         },
+         Err(_) => return Ok(Channel::default()),
+      };
+      let Some(asked) = asked else {
+         return Ok(Channel::from_conf(&conf));
+      };
+      // Without a line it is stable, so going back needs no file.
+      if Channel::from_conf(&conf) != asked {
+         let fresh = path.with_extension("conf.launcher");
+         fs::create_dir_all(path.parent().unwrap_or(local))
+            .and_then(|()| fs::write(&fresh, with_channel(&conf, asked)))
+            .and_then(|()| fs::rename(&fresh, &path))
+            .with_context(|| format!("Sunbird couldn't save its channel in {}.", path.display()))?;
+      }
+      Ok(asked)
+   }
+
+   /// `conf` with its `channel=` lines replaced by one for `channel`.
+   fn with_channel(conf: &str, channel: Channel) -> String {
+      let mut text = String::new();
+      for line in conf.lines() {
+         if line
+            .split_once('=')
+            .is_none_or(|(key, _)| key.trim() != "channel")
+         {
+            text.push_str(line);
+            text.push('\n');
+         }
+      }
+      text.push_str("channel=");
+      text.push_str(channel.name());
+      text.push('\n');
+      text
+   }
 
    pub fn run() -> misstep::Result<()> {
       let local = env::var_os("LOCALAPPDATA")
@@ -384,18 +814,24 @@ mod windows {
          .map(PathBuf::from)
          .context("Windows didn't say where your AppData folder is (LOCALAPPDATA is unset).")?;
       let home = local.join("Sunbird");
-      let self_updated = env::var_os(SELF_UPDATED).is_some();
-      // SAFETY: the launcher is single-threaded. Removed so Discord and the
-      // launcher an in-app restart starts don't inherit it.
-      unsafe { env::remove_var(SELF_UPDATED) };
+      let (self_updated, channel_var) = take_env();
       let mut args = env::args_os().skip(1).peekable();
       if let Some(pid) = wait_pid(&mut args)? {
          wait_for_exit(pid, Duration::from_secs(15));
       }
+      let asked = asked_channel(&mut args, channel_var.as_deref())?;
+      let asked_app = discord_arg(&mut args)?;
       if args.peek().is_some_and(|arg| arg == "--uninstall") {
-         uninstall(&local, &home);
+         uninstall(&local, &home, asked_app.as_deref());
          return Ok(());
       }
+      let args: Vec<OsString> = args.collect();
+      let installing =
+         !dev_run(&args) && !same_file(&env::current_exe()?, &home.join("sunbird.exe"));
+      let mut args = args.into_iter().peekable();
+      let Some(app) = discord_app(&local, &home, asked_app, installing) else {
+         return Ok(());
+      };
       let mut no_runtime = false;
       while args
          .next_if(|arg| arg == "--no-runtime" || arg == "--gate-only")
@@ -403,18 +839,8 @@ mod windows {
       {
          no_runtime = true;
       }
-      let app = local.join("DiscordPhoenix").join("app");
-      let Some(exe) = crate::discord::client(&app) else {
-         misstep::bail!(
-            "Discord Phoenix is not installed in {}. Install it first, then open Sunbird again.",
-            app.display()
-         );
-      };
-      let explicit = args.next_if(|arg| {
-         Path::new(arg)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
-      });
+      let exe = phoenix_exe(&app)?;
+      let explicit = args.next_if(|arg| is_dll(arg));
       while args
          .next_if(|arg| arg == "--no-runtime" || arg == "--gate-only")
          .is_some()
@@ -428,7 +854,7 @@ mod windows {
       };
       let dll = if let Some(path) = &explicit {
          PathBuf::from(path)
-      } else if let Some(dll) = install(&local, &home, self_updated)? {
+      } else if let Some(dll) = install(&local, &home, &app, self_updated, asked)? {
          dll
       } else {
          return Ok(());
@@ -490,6 +916,23 @@ mod windows {
          "Sunbird couldn't start Discord. If an antivirus blocked it, allow Sunbird and open it \
           again.",
       )
+   }
+
+   /// Phoenix's executable in `app`, or why there is none.
+   fn phoenix_exe(app: &Path) -> misstep::Result<PathBuf> {
+      if let Some(exe) = crate::discord::phoenix(app) {
+         return Ok(exe);
+      }
+      if crate::discord::client(app).is_some() {
+         misstep::bail!(
+            "{} holds the Electron Discord app. Sunbird runs on Discord Phoenix only.",
+            app.display()
+         );
+      }
+      misstep::bail!(
+         "Discord Phoenix is not installed in {}. Install it first, then open Sunbird again.",
+         app.display()
+      );
    }
 
    fn set_restart_env(launcher: &Path, explicit_dll: Option<&Path>, no_runtime: bool) {
@@ -615,8 +1058,19 @@ mod windows {
    /// Copies this launcher into `home`, adds its shortcuts once, and brings
    /// the launcher and `phoenix.dll` up to the site's versions. A failed
    /// update keeps what is already there, so Sunbird still starts offline.
-   /// `None` when a newer launcher took over the start.
-   fn install(local: &Path, home: &Path, self_updated: bool) -> misstep::Result<Option<PathBuf>> {
+   /// `None` when a newer launcher took over the start. A loader from another
+   /// channel than the one `asked` or saved is replaced even with updates off,
+   /// and a Discord build in `app` the newest loader no longer runs on gets
+   /// the one the site keeps for it. One older than the channel's pin keeps
+   /// a loader that downloads that pin until it is staged.
+   fn install(
+      local: &Path,
+      home: &Path,
+      app: &Path,
+      self_updated: bool,
+      asked: Option<Channel>,
+   ) -> misstep::Result<Option<PathBuf>> {
+      let channel = channel(local, app, asked)?;
       fs::create_dir_all(home)?;
       let launcher = home.join("sunbird.exe");
       // What the last self-update moved aside, once that launcher exited.
@@ -629,15 +1083,23 @@ mod windows {
          })?;
          // Missing shortcuts never stop Discord from starting, and a shortcut
          // the user deleted stays deleted until they run the installer again.
-         let _ = crate::shortcuts::sync(local, &launcher, false);
+         let _ = crate::shortcuts::sync(app, &launcher, false);
+      }
+      // Discord's own shortcuts start it at the access gate while this fails.
+      // Routed shortcuts start the saved install, so only its are routed.
+      if saved_app(home).as_deref() == Some(app) {
+         let _ = crate::shortcuts::route(app, &launcher);
       }
       let dll = home.join("phoenix.dll");
-      let auto = auto_update(local);
+      let auto = auto_update(local, app);
+      let installed = fs::read_to_string(home.join("version.txt")).unwrap_or_default();
+      let switching = Channel::of_version(installed.trim()) != channel;
       // A missing DLL is always downloaded, whatever the setting says.
-      if dll.is_file() && !auto {
+      if dll.is_file() && !auto && !switching {
          return Ok(Some(dll));
       }
-      let updated = site().and_then(|site| {
+      let updated = site().and_then(|root| {
+         let site = channel.base(&root);
          let manifest =
             crate::http::text(&format!("{site}/version.json"), Duration::from_secs(10))?;
          // A failed self-update never stops Discord from starting with this
@@ -649,7 +1111,35 @@ mod windows {
          {
             return Ok(false);
          }
-         update(&site, &manifest, home, &dll).map(|()| true)
+         let build = crate::discord::effective(home, app);
+         let mapped = build
+            .as_deref()
+            .and_then(|build| crate::loaders::mapped(&manifest, build, PLATFORM));
+         let source = if let Some(old) = mapped {
+            // Both channels' site keeps it at its root.
+            Source {
+               url:     format!("{root}/loaders/{}/{LOADER_ASSET}", old.release),
+               version: old.version,
+               crc:     old.crc,
+            }
+         } else {
+            let version = loader_version(&manifest).context("version.json has no loader")?;
+            if !switching
+               && installed.trim() != version
+               && fetches_discord(&dll)
+               && let Some(pin) = waiting_for(&site, build.as_deref())
+            {
+               println!("keeping {} until Discord {pin} is staged", installed.trim());
+               return Ok(true);
+            }
+            Source {
+               url: format!("{site}/plugins/{LOADER_ASSET}"),
+               version,
+               crc: listed_crc(&manifest, LOADER_ASSET)
+                  .context("version.json lists no CRC-32 for the loader")?,
+            }
+         };
+         update(&source, home, &dll).map(|()| true)
       });
       match updated {
          Ok(false) => Ok(None),
@@ -662,6 +1152,28 @@ mod windows {
          },
          _ => Ok(Some(dll)),
       }
+   }
+
+   /// The Discord build `site`'s newest loader is released with, when
+   /// `build`, the one this start runs, is older. Sunbird downloads that build
+   /// in the background (`runtime-desktop/src/discord_update.rs`), and the
+   /// start that installs it brings the loader too, so a new loader never runs
+   /// on the Discord its release replaced. `None` offline or without a pin,
+   /// which takes the newest loader as before.
+   fn waiting_for(site: &str, build: Option<&str>) -> Option<String> {
+      let build = build?;
+      let pins = crate::http::text(&format!("{site}/discord.json"), Duration::from_secs(10)).ok()?;
+      let pin = crate::loaders::pinned(&pins, PLATFORM)?;
+      crate::loaders::older(build, pin).then(|| pin.to_owned())
+   }
+
+   /// Whether `dll` is a loader that downloads the pinned Discord by itself
+   /// (`runtime-desktop/src/discord_update.rs`), and so may be kept until it
+   /// has. An older one asks only once, so keeping it after that answer would
+   /// never update Sunbird again.
+   fn fetches_discord(dll: &Path) -> bool {
+      const MARK: &[u8] = b"sunbird-fetches-discord;";
+      fs::read(dll).is_ok_and(|bytes| bytes.windows(MARK.len()).any(|window| window == MARK))
    }
 
    /// Replaces `launcher` with the site's when its CRC-32 is not `expected`,
@@ -738,12 +1250,8 @@ mod windows {
 
    /// Whether `launcher.conf`, which Sunbird's settings write into its home
    /// (`crates/runtime-desktop/src/config.rs`), leaves updates on.
-   fn auto_update(local: &Path) -> bool {
-      let conf = local
-         .join("DiscordPhoenix")
-         .join("sunbird")
-         .join("launcher.conf");
-      fs::read_to_string(conf).map_or(true, |text| auto_update_in(&text))
+   fn auto_update(local: &Path, app: &Path) -> bool {
+      fs::read_to_string(conf_path(local, app)).map_or(true, |text| auto_update_in(&text))
    }
 
    fn auto_update_in(conf: &str) -> bool {
@@ -761,30 +1269,37 @@ mod windows {
          .is_some_and(|(a, b)| a == b)
    }
 
-   /// Downloads `phoenix.dll` when the site's loader version differs from the
-   /// one recorded beside it. A running Discord keeps the old DLL mapped,
+   /// The loader this start wants: the site's newest, or the one it keeps for
+   /// a Discord build the newest no longer runs on.
+   struct Source<'a> {
+      url:     String,
+      version: &'a str,
+      crc:     u32,
+   }
+
+   /// Downloads `phoenix.dll` when the wanted loader's version differs from
+   /// the one recorded beside it. A running Discord keeps the old DLL mapped,
    /// which Windows lets us rename but not overwrite.
-   fn update(site: &str, manifest: &str, home: &Path, dll: &Path) -> misstep::Result<()> {
-      let version = loader_version(manifest).context("version.json has no loader")?;
+   fn update(source: &Source<'_>, home: &Path, dll: &Path) -> misstep::Result<()> {
+      let version = source.version;
       let stamp = home.join("version.txt");
       if dll.is_file() && fs::read_to_string(&stamp).is_ok_and(|have| have.trim() == version) {
          return Ok(());
       }
-      let expected = listed_crc(manifest, LOADER_ASSET)
-         .context("version.json lists no CRC-32 for the loader")?;
+      let expected = source.crc;
       // Per process, so a second launch mid-download writes its own file.
       let fresh = home.join(format!("phoenix.dll.{}.new", std::process::id()));
       // Discord waits on this download. With a DLL to fall back on, a slow one
       // gives up sooner; a first install has nothing else, so it keeps trying.
       let attempts = if dll.is_file() { 1 } else { 3 };
-      let url = format!("{site}/plugins/{LOADER_ASSET}");
-      let mut downloaded = crate::http::download(&url, &fresh, Duration::from_secs(60));
+      let url = &source.url;
+      let mut downloaded = crate::http::download(url, &fresh, Duration::from_secs(60));
       for _ in 1..attempts {
          if downloaded.is_ok() {
             break;
          }
          thread::sleep(Duration::from_secs(2));
-         downloaded = crate::http::download(&url, &fresh, Duration::from_secs(60));
+         downloaded = crate::http::download(url, &fresh, Duration::from_secs(60));
       }
       if let Err(err) = downloaded {
          let _ = fs::remove_file(&fresh);
@@ -827,11 +1342,17 @@ mod windows {
    }
 
    /// Removes the shortcuts and `home`. Files a running Discord or launcher
-   /// still holds stay until they exit, and the user is told so.
-   fn uninstall(local: &Path, home: &Path) {
+   /// still holds stay until they exit, and the user is told so. Discord's
+   /// shortcuts go back to the install `asked` names, else the saved one,
+   /// else the official installer's.
+   fn uninstall(local: &Path, home: &Path, asked: Option<&Path>) {
       /// `HKEY_CURRENT_USER`, a sign-extended predefined handle.
       const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
-      let _ = crate::shortcuts::sync(local, &home.join("sunbird.exe"), true);
+      let app = asked
+         .and_then(crate::discord::app_in)
+         .or_else(|| saved_app(home))
+         .unwrap_or_else(|| default_app(local));
+      let _ = crate::shortcuts::sync(&app, &home.join("sunbird.exe"), true);
       // SAFETY: both strings are NUL-terminated and outlive the call. A
       // value that isn't there is not an error worth reporting.
       unsafe {
@@ -947,6 +1468,62 @@ mod windows {
             "onboarded=true\nauto_start=true\nauto_update=false\n"
          ));
          assert!(!super::auto_update_in("auto_update = false\r\n"));
+      }
+
+      #[test]
+      fn reads_and_saves_the_channel() {
+         use super::Channel;
+
+         assert_eq!(Channel::from_conf(""), Channel::Stable);
+         assert_eq!(
+            Channel::from_conf("auto_update=true\r\nchannel = prerelease\r\n"),
+            Channel::Prerelease
+         );
+         assert_eq!(Channel::from_conf("channel=nightly\n"), Channel::Stable);
+         assert_eq!(
+            super::with_channel("onboarded=true\nchannel=stable\n", Channel::Prerelease),
+            "onboarded=true\nchannel=prerelease\n"
+         );
+         assert_eq!(Channel::Stable.base("https://a.test"), "https://a.test");
+         assert_eq!(
+            Channel::Prerelease.base("https://a.test"),
+            "https://a.test/prerelease"
+         );
+         assert_eq!(
+            Channel::of_version("2026.12.07.1200-abc1234-pre.3"),
+            Channel::Prerelease
+         );
+         assert_eq!(
+            Channel::of_version("2026.12.07.1200-abc1234"),
+            Channel::Stable
+         );
+         let args = |list: &[&str]| {
+            list
+               .iter()
+               .map(std::ffi::OsString::from)
+               .collect::<Vec<_>>()
+               .into_iter()
+               .peekable()
+         };
+         let mut given = args(&["--channel", "prerelease", "--uninstall"]);
+         assert_eq!(
+            super::channel_arg(&mut given).unwrap(),
+            Some(Channel::Prerelease)
+         );
+         assert_eq!(given.next().as_deref(), Some("--uninstall".as_ref()));
+         assert_eq!(super::channel_arg(&mut args(&["--", "x"])).unwrap(), None);
+         assert!(super::channel_arg(&mut args(&["--channel", "beta"])).is_err());
+         assert!(super::channel_arg(&mut args(&["--channel"])).is_err());
+
+         let mut given = args(&["--discord", "C:\\Canary", "--", "x"]);
+         assert_eq!(
+            super::discord_arg(&mut given).unwrap(),
+            Some("C:\\Canary".into())
+         );
+         assert_eq!(given.next().as_deref(), Some("--".as_ref()));
+         assert_eq!(super::discord_arg(&mut args(&["x.dll"])).unwrap(), None);
+         assert!(super::discord_arg(&mut args(&["--discord"])).is_err());
+         assert!(super::discord_arg(&mut args(&["--discord", ""])).is_err());
       }
 
       #[test]

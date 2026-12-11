@@ -1,12 +1,17 @@
 //! The Updater tab's Discord row: downloads the Discord build that
-//! `web/discord.json` pins for this Windows (`distros`), only when asked and
-//! with its progress. The package is Discord's own, checked against the
-//! pinned size and SHA-256 and unpacked into the launcher's home, and the
-//! launcher moves it into Discord's folder on the next start
-//! (`crates/inject/src/discord.rs`).
+//! `web/discord.json` pins for this OS (`distros`), with its progress. The
+//! package is Discord's own, checked against the pinned size and SHA-256 and
+//! unpacked beside Discord, and the launcher puts it in place on the next
+//! start: on Windows into Discord's folder (`crates/inject/src/discord.rs`), on
+//! Linux in place of the folder `scripts/install-discord.sh` made
+//! (`scripts/sunbird-linux.sh`), the only Linux install that can be updated in
+//! place. The launchers keep their loader while Discord is older than the pin,
+//! so with updates on a start downloads the pin by itself
+//! ([`offer_on_start`]), an in-app loader update stages it first
+//! ([`stage_for_loader`]), and the restart installs Discord and the new loader
+//! together.
 
 use std::{
-   collections::HashMap,
    fmt::Write as _,
    fs::{
       self,
@@ -40,20 +45,25 @@ use std::{
 
 use phoenix_runtime::{
    fetch,
-   update::DISCORD_BUILDS,
+   update::Channel,
 };
 use sha2::{
    Digest as _,
    Sha256,
 };
 
-/// This Windows' key in `distros`.
-const KEY: &str = if cfg!(target_arch = "aarch64") {
-   "windows-aarch64"
-} else {
-   "windows-x86_64"
+use crate::discord_pins::{
+   self,
+   parts,
 };
-/// Discord's Phoenix manifest arch parameter for this Windows.
+
+/// Discord's Phoenix manifest platform parameter for this OS.
+const PLATFORM: &str = if cfg!(windows) { "win" } else { "linux" };
+/// The marker `scripts/install-discord.sh` leaves in the folder it installed,
+/// holding the version. A staged Linux build carries one too.
+#[cfg(target_os = "linux")]
+const STAMP: &str = ".install-discord";
+/// Discord's Phoenix manifest arch parameter for this OS.
 const ARCH: &str = if cfg!(target_arch = "aarch64") {
    "arm64"
 } else {
@@ -71,20 +81,6 @@ const RETRY_WAIT: Duration = Duration::from_secs(2);
 /// Discord's packages are a few hundred MB, so a wrong `size` can't fill the
 /// disk.
 const MAX_SIZE: u64 = 1 << 30;
-
-#[derive(serde::Deserialize)]
-struct Builds {
-   #[serde(default)]
-   distros: HashMap<String, PinnedDistro>,
-}
-
-#[derive(serde::Deserialize)]
-struct PinnedDistro {
-   version: String,
-   url:     String,
-   sha256:  String,
-   size:    u64,
-}
 
 #[derive(serde::Deserialize)]
 struct ManifestResponse {
@@ -115,9 +111,38 @@ pub struct Distro {
    sha256:      Option<String>,
    pub size:    u64,
    manual:      bool,
+   /// The update channel this build is staged for, which is switched to only
+   /// once it is ready (`channel_gate`).
+   switch:      Option<Channel>,
 }
 
-/// A selectable Windows Discord build pulled from live manifests or
+impl Distro {
+   /// `pin` as a download, staged for switching to `switch` when given.
+   #[must_use]
+   pub fn pinned(pin: discord_pins::Pin, switch: Option<Channel>) -> Self {
+      Self {
+         label: format!("Discord {}", pin.version),
+         version: pin.version,
+         url: pin.url,
+         sha256: Some(pin.sha256),
+         size: pin.size,
+         manual: false,
+         switch,
+      }
+   }
+
+   /// `pin` staged in the launcher's `manual` slot, which installs it even
+   /// over a newer Discord.
+   #[must_use]
+   pub fn replacing(pin: discord_pins::Pin) -> Self {
+      Self {
+         manual: true,
+         ..Self::pinned(pin, None)
+      }
+   }
+}
+
+/// A selectable Discord build pulled from live manifests or
 /// `discord.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestEntry {
@@ -134,10 +159,9 @@ pub struct ManifestEntry {
 #[derive(Clone, Debug)]
 pub struct ManifestCatalog {
    pub entries: Vec<ManifestEntry>,
-   pub errors:  Vec<String>,
 }
 
-/// Cached state of the Windows manifest picker in Developer Mode.
+/// Cached state of the manifest picker in Developer Mode.
 #[derive(Clone, Default)]
 pub enum ManifestState {
    #[default]
@@ -156,6 +180,14 @@ pub enum State {
    Checking,
    /// Discord is the pinned build or newer, or nothing is pinned for it.
    Current,
+   /// Discord isn't in a folder `scripts/install-discord.sh` made, so it
+   /// can't be replaced (an `AppImage` is read-only).
+   #[cfg(target_os = "linux")]
+   Unmanaged,
+   /// Discord's own installer put this Discord in a channel folder, whose
+   /// builds its updater replaces and the launcher never installs into.
+   #[cfg(windows)]
+   ChannelInstall,
    Available(Distro),
    Downloading {
       distro:  Distro,
@@ -167,6 +199,13 @@ pub enum State {
    Ready(String),
    Failed(String),
 }
+
+/// Tells the launchers that this loader downloads the pin by itself
+/// ([`offer_on_start`]), so they may keep it while Discord is older than the
+/// pin. An older loader asks only once, so a launcher holding it after that
+/// answer would never update Sunbird again.
+#[used]
+static FETCHES_DISCORD: &str = "sunbird-fetches-discord;";
 
 static STATE: Mutex<State> = Mutex::new(State::Unchecked);
 static MANIFESTS: Mutex<ManifestState> = Mutex::new(ManifestState::Unchecked);
@@ -186,7 +225,7 @@ pub fn manifests() -> ManifestState {
    lock_manifests().clone()
 }
 
-/// Fetches live Windows manifests in the background and refreshes settings.
+/// Fetches live manifests in the background and refreshes settings.
 pub fn refresh_manifests() {
    let previous_url = {
       let mut state = lock_manifests();
@@ -254,6 +293,7 @@ pub fn known_manifests() -> Vec<ManifestEntry> {
 }
 
 fn set(state: State) {
+   crate::discord_prompt::changed(&state);
    *lock() = state;
    phoenix_runtime::refresh_settings();
 }
@@ -288,7 +328,59 @@ pub fn check() {
    thread::spawn(|| set(pinned().unwrap_or_else(State::Failed)));
 }
 
+/// Checks on this thread at startup. When Discord is older than the pin,
+/// downloads it with updates on, since the launcher holds the newer loader
+/// back until it is staged, and otherwise offers it once per pinned build.
+/// True when it is downloadable, so no other notice needs to point at it.
+pub fn offer_on_start() -> bool {
+   let Some(state) = check_here() else {
+      return true;
+   };
+   match state {
+      State::Available(distro) if crate::config::load().auto_update => {
+         crate::discord_prompt::fetch(distro);
+         true
+      },
+      State::Available(distro) => {
+         crate::discord_prompt::offer(&distro);
+         true
+      },
+      State::Ready(_) => true,
+      _ => false,
+   }
+}
+
+/// Checks on this thread, `None` when a check or download is running.
+pub fn check_here() -> Option<State> {
+   {
+      let mut state = lock();
+      if matches!(
+         *state,
+         State::Checking | State::Downloading { .. } | State::Unpacking(_)
+      ) {
+         return None;
+      }
+      *state = State::Checking;
+   }
+   let state = pinned().unwrap_or_else(State::Failed);
+   set(state.clone());
+   Some(state)
+}
+
 fn pinned() -> Result<State, String> {
+   #[cfg(target_os = "linux")]
+   if managed_root().is_none() {
+      return Ok(State::Unmanaged);
+   }
+   #[cfg(windows)]
+   if channel_install() {
+      // `describe` reads the pins this keeps to say whether the build is
+      // tested. Without them the row still says who updates Discord.
+      if let Err(err) = discord_pins::fetch() {
+         log::warn!("discord pins: {err}");
+      }
+      return Ok(State::ChannelInstall);
+   }
    let dir = staging()?;
    if dir.join(MANUAL).is_dir() {
       let label = fs::read_to_string(dir.join(MANUAL_LABEL))
@@ -298,10 +390,7 @@ fn pinned() -> Result<State, String> {
          .unwrap_or_else(|| "Custom Discord build".to_owned());
       return Ok(State::Ready(label));
    }
-   let body = fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
-   let mut builds =
-      serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
-   let Some(pinned_distro) = builds.distros.remove(KEY) else {
+   let Some(pinned_distro) = discord_pins::fetch()?.pin else {
       return Ok(State::Current);
    };
    let pinned = parts(&pinned_distro.version).ok_or("discord.json has no valid Discord version")?;
@@ -312,51 +401,139 @@ fn pinned() -> Result<State, String> {
    if dir.join(&pinned_distro.version).is_dir() {
       return Ok(State::Ready(format!("Discord {}", pinned_distro.version)));
    }
-   Ok(State::Available(Distro {
-      label:   format!("Discord {}", pinned_distro.version),
-      version: pinned_distro.version,
-      url:     pinned_distro.url,
-      sha256:  Some(pinned_distro.sha256),
-      size:    pinned_distro.size,
-      manual:  false,
-   }))
+   Ok(State::Available(Distro::pinned(pinned_distro, None)))
+}
+
+/// Whether Sunbird can download Discord here: on Linux only into a folder
+/// `scripts/install-discord.sh` made.
+#[must_use]
+pub fn can_download() -> bool {
+   staging().is_ok()
+}
+
+/// Whether `version` is unpacked and waiting for the launcher.
+#[must_use]
+pub fn is_staged(version: &str) -> bool {
+   parts(version).is_some() && staging().is_ok_and(|dir| dir.join(version).is_dir())
+}
+
+/// Removes the pinned builds waiting for the launcher, leaving a developer's
+/// `manual` one, so a channel switched away from doesn't install the build
+/// it needed. Rechecks the row afterwards.
+pub fn discard_staged() {
+   let Ok(dir) = staging() else {
+      return;
+   };
+   for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+      let path = entry.path();
+      if path
+         .file_name()
+         .and_then(|name| name.to_str())
+         .is_some_and(|name| parts(name).is_some())
+      {
+         log::info!("discord update: discarding {}", path.display());
+         let _ = fs::remove_dir_all(&path);
+      }
+   }
+   if !busy() {
+      *lock() = State::Unchecked;
+      phoenix_runtime::refresh_settings();
+   }
 }
 
 /// Downloads and unpacks the build the last check found.
 pub fn download() {
-   let distro = {
+   if let State::Available(distro) = state() {
+      download_distro(distro);
+   }
+}
+
+/// Downloads and unpacks `distro`, false when a check or download is
+/// running.
+pub fn download_distro(distro: Distro) -> bool {
+   if !claim(&distro) {
+      return false;
+   }
+   thread::spawn(move || {
+      let _ = run(distro);
+   });
+   true
+}
+
+/// Brings the pinned build in before an in-app loader update installs the
+/// loader that needs it, waiting for a download already running. The
+/// launcher would hold that loader back otherwise, but this one is installed
+/// in place. Blocks, so it runs on the update's thread.
+pub fn stage_for_loader(step: &dyn Fn(String)) -> Result<(), String> {
+   while busy() {
+      step("Waiting for the Discord download...".to_owned());
+      thread::sleep(Duration::from_millis(500));
+   }
+   let Some(State::Available(distro)) = check_here() else {
+      // Current, staged, or unknown, which the launcher doesn't hold for
+      // either.
+      return Ok(());
+   };
+   step(format!(
+      "Downloading Discord {} ({:.0} MB)...",
+      distro.version,
+      mb(distro.size)
+   ));
+   if !claim(&distro) {
+      return Err("a Discord download started meanwhile, try again once it's done".to_owned());
+   }
+   let version = distro.version.clone();
+   run(distro).map_err(|err| format!("downloading Discord {version}: {err}"))
+}
+
+/// Marks `distro` as downloading, false when a check or download is running.
+fn claim(distro: &Distro) -> bool {
+   {
       let mut state = lock();
-      let State::Available(distro) = &*state else {
-         return;
-      };
-      let distro = distro.clone();
+      if matches!(
+         *state,
+         State::Checking | State::Downloading { .. } | State::Unpacking(_)
+      ) {
+         return false;
+      }
       *state = State::Downloading {
          distro:  distro.clone(),
          done:    0,
          started: Instant::now(),
       };
-      distro
-   };
+   }
    CANCEL.store(false, Ordering::Relaxed);
    phoenix_runtime::refresh_settings();
-   thread::spawn(move || {
-      let result = stage(&distro);
-      set(match result {
-         Ok(()) => State::Ready(distro.label),
-         Err(_) if CANCEL.load(Ordering::Relaxed) => State::Available(distro),
-         Err(err) => {
-            log::warn!("discord update: {err}");
-            State::Failed(err)
-         },
-      });
-   });
+   true
 }
 
-/// Queries live Windows Phoenix manifests for all channels plus `discord.json`.
+/// Downloads and unpacks a claimed `distro` on this thread.
+fn run(distro: Distro) -> Result<(), String> {
+   let result = stage(&distro);
+   let canceled = CANCEL.load(Ordering::Relaxed);
+   if let Some(channel) = distro.switch {
+      crate::channel_gate::staged(channel, &distro.version, &result, canceled);
+   }
+   set(match result.clone() {
+      // A switch that couldn't be saved discarded the build.
+      Ok(()) if distro.switch.is_some() && !is_staged(&distro.version) => {
+         pinned().unwrap_or_else(State::Failed)
+      },
+      Ok(()) => State::Ready(distro.label),
+      Err(_) if canceled && distro.switch.is_some() => pinned().unwrap_or_else(State::Failed),
+      Err(_) if canceled => State::Available(distro),
+      Err(err) => {
+         log::warn!("discord update: {err}");
+         State::Failed(err)
+      },
+   });
+   result
+}
+
+/// Queries live Phoenix manifests for all channels plus `discord.json`.
 #[must_use]
 pub fn fetch_manifests() -> ManifestCatalog {
    let mut entries = Vec::new();
-   let mut errors = Vec::new();
 
    let (channel_results, pinned_result) = thread::scope(|scope| {
       let channel_handles = CHANNELS
@@ -381,21 +558,23 @@ pub fn fetch_manifests() -> ManifestCatalog {
    for (channel, result) in channel_results {
       match result {
          Ok(list) => entries.extend(list),
-         Err(err) => errors.push(format!("{channel}: {err}")),
+         // Discord serves only some channels at a time (ptb and stable
+         // answer 500 today), so a miss is logged rather than shown.
+         Err(err) => log::info!("discord manifest {channel}: {err}"),
       }
    }
    match pinned_result {
       Ok(Some(entry)) => entries.push(entry),
       Ok(None) => {},
-      Err(err) => errors.push(format!("discord.json: {err}")),
+      Err(err) => log::warn!("discord manifest discord.json: {err}"),
    }
 
-   ManifestCatalog { entries, errors }
+   ManifestCatalog { entries }
 }
 
 fn fetch_channel_manifest(channel: &str) -> Result<Vec<ManifestEntry>, String> {
    let url = format!(
-      "https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel={channel}&platform=win&arch={ARCH}"
+      "https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel={channel}&platform={PLATFORM}&arch={ARCH}"
    );
    let body = fetch::get(&url).map_err(|err| err.to_string())?;
    parse_manifest_entries(channel, &body)
@@ -442,9 +621,7 @@ fn parse_manifest_entries(channel: &str, body: &[u8]) -> Result<Vec<ManifestEntr
 }
 
 fn fetch_pinned_entry() -> Result<Option<ManifestEntry>, String> {
-   let body = fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
-   let mut builds = serde_json::from_slice::<Builds>(&body).map_err(|err| err.to_string())?;
-   let Some(distro) = builds.distros.remove(KEY) else {
+   let Some(distro) = discord_pins::fetch()?.pin else {
       return Ok(None);
    };
    Ok(Some(ManifestEntry {
@@ -543,6 +720,7 @@ pub fn install_manifest(entry: ManifestEntry) {
             sha256:  entry.sha256,
             size,
             manual:  true,
+            switch:  None,
          };
          set(State::Downloading {
             distro:  distro.clone(),
@@ -594,7 +772,7 @@ fn head_size(url: &str, label: &str) -> Result<u64, String> {
 
 fn distro_url(channel: &str, version: &str) -> String {
    format!(
-      "https://{channel}.dl2.discordapp.net/distro/phoenix/{channel}/win/{ARCH}/{version}/full.distro"
+      "https://{channel}.dl2.discordapp.net/distro/phoenix/{channel}/{PLATFORM}/{ARCH}/{version}/full.distro"
    )
 }
 
@@ -612,6 +790,12 @@ fn join_version(nums: &[u32]) -> Option<String> {
 }
 
 fn allowed_url(url: &str) -> bool {
+   // A test server `discord.json` was taken from serves its packages too.
+   if let Some(origin) = discord_pins::local_origin()
+      && let Some(path) = url.strip_prefix(&origin)
+   {
+      return path.starts_with("/distro/phoenix/");
+   }
    let Some(rest) = url.strip_prefix("https://") else {
       return false;
    };
@@ -635,17 +819,67 @@ pub fn restart() {
    }
 }
 
+/// Whether this Discord runs from a build of a Stable, PTB or Canary install,
+/// which the launcher starts but leaves to Discord's updater.
+#[cfg(windows)]
+#[must_use]
+pub fn channel_install() -> bool {
+   std::env::current_exe()
+      .is_ok_and(|exe| exe.parent().and_then(crate::channel::data_dir).is_some())
+}
+
 /// Where the launcher looks for staged builds.
+#[cfg(windows)]
 fn staging() -> Result<PathBuf, String> {
+   if channel_install() {
+      return Err("Discord's own updater picks this install's builds".to_owned());
+   }
    std::env::var_os("LOCALAPPDATA")
       .filter(|dir| !dir.is_empty())
       .map(|dir| PathBuf::from(dir).join("Sunbird").join("discord"))
       .ok_or_else(|| "LOCALAPPDATA is unset".to_owned())
 }
 
+/// Beside the folder `scripts/install-discord.sh` made, on its filesystem, so
+/// the launcher's swap is two renames.
+#[cfg(target_os = "linux")]
+fn staging() -> Result<PathBuf, String> {
+   let root = managed_root()
+      .ok_or("Sunbird can only update a Discord installed with install-discord.sh")?;
+   let mut dir = root.into_os_string();
+   dir.push(".update");
+   Ok(PathBuf::from(dir))
+}
+
+/// The folder `scripts/install-discord.sh` installed this Discord in, found by
+/// its marker above the running executable.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn managed_root() -> Option<PathBuf> {
+   let exe = std::env::current_exe().ok()?;
+   exe.ancestors()
+      .skip(1)
+      .take(3)
+      .find(|dir| dir.join(STAMP).is_file())
+      .map(Path::to_path_buf)
+}
+
+/// The version in the managed folder's marker.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn managed_version() -> Option<String> {
+   let text = fs::read_to_string(managed_root()?.join(STAMP)).ok()?;
+   Some(text.trim().to_owned()).filter(|version| !version.is_empty())
+}
+
 fn stage(distro: &Distro) -> Result<(), String> {
    if !allowed_url(&distro.url) || distro.size == 0 || distro.size > MAX_SIZE {
       return Err("Discord package URL or size is invalid".to_owned());
+   }
+   // Another OS's package unpacks fine and would replace this Discord with
+   // files it can't run.
+   if !distro.url.contains(&format!("/{PLATFORM}/{ARCH}/")) {
+      return Err(format!("{} isn't a build for this computer", distro.label));
    }
    let dir = staging()?;
    fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
@@ -675,6 +909,11 @@ fn stage(distro: &Distro) -> Result<(), String> {
       fetch_package(distro, &package)?;
       set(State::Unpacking(distro.clone()));
       unpack(&package, &partial)?;
+      // The launcher only swaps in a folder carrying the marker, and
+      // install-discord.sh reads the version from it.
+      #[cfg(target_os = "linux")]
+      fs::write(partial.join(STAMP), format!("{}\n", distro.version))
+         .map_err(|err| err.to_string())?;
       let _ = fs::remove_dir_all(&ready);
       fs::rename(&partial, &ready).map_err(|err| err.to_string())
    })();
@@ -775,20 +1014,14 @@ fn hex(bytes: &[u8]) -> String {
    })
 }
 
-fn parts(version: &str) -> Option<Vec<u32>> {
-   version.split('.').map(|part| part.parse().ok()).collect()
-}
-
 /// The row's line, and the fraction downloaded while it downloads.
 #[must_use]
 pub fn describe(state: &State) -> (String, Option<f32>) {
-   const MB: f64 = 1_048_576.0;
-   let installed = crate::discord_version::installed().unwrap_or_else(|| "?".to_owned());
-   #[expect(
-      clippy::cast_precision_loss,
-      reason = "a few hundred MB, shown rounded"
-   )]
-   let mb = |bytes: u64| bytes as f64 / MB;
+   let installed = crate::discord_version::installed();
+   let summary = discord_pins::last()
+      .unwrap_or_default()
+      .summary(installed.as_deref());
+   let installed = installed.unwrap_or_else(|| "?".to_owned());
    match state {
       State::Unchecked | State::Checking => {
          (
@@ -796,15 +1029,42 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
             None,
          )
       },
-      State::Current => (format!("Discord {installed} is up to date."), None),
+      State::Current if summary.is_empty() => (format!("Discord {installed} is up to date."), None),
+      State::Current => (summary, None),
+      #[cfg(target_os = "linux")]
+      State::Unmanaged => {
+         (
+            format!(
+               "{summary} Sunbird updates Discord when it was installed with `curl -fsSL \
+                https://assets.sunbird.tools/plugins/install-discord.sh | sh`. An AppImage \
+                can't be updated in place."
+            )
+            .trim_start()
+            .to_owned(),
+            None,
+         )
+      },
+      #[cfg(windows)]
+      State::ChannelInstall => {
+         (
+            format!(
+               "{summary} Discord's own updater picks this install's builds, so Sunbird can't \
+                keep it on one it has tested."
+            )
+               .trim_start()
+               .to_owned(),
+            None,
+         )
+      },
       State::Available(distro) => {
          (
             format!(
-               "Discord {} is the build Sunbird supports (this is {installed}). The download is \
-                {:.0} MB.",
+               "{summary} Discord {} is a {:.0} MB download.",
                distro.version,
                mb(distro.size)
-            ),
+            )
+            .trim_start()
+            .to_owned(),
             None,
          )
       },
@@ -841,6 +1101,17 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
       },
       State::Failed(err) => (format!("Discord update failed: {err}"), None),
    }
+}
+
+/// `bytes` in MB, for showing.
+#[must_use]
+pub fn mb(bytes: u64) -> f64 {
+   #[expect(
+      clippy::cast_precision_loss,
+      reason = "a few hundred MB, shown rounded"
+   )]
+   let bytes = bytes as f64;
+   bytes / 1_048_576.0
 }
 
 #[cfg(test)]

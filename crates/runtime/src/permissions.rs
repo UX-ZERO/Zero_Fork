@@ -30,8 +30,8 @@ use crate::banner;
 #[derive(Debug, flub::Error)]
 pub enum PermissionError {
    #[error(
-      "@permissions: {0} is not one of gateway, rewrite, discord, discord-read, discord-write, \
-       http, messages, hooks"
+      "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
+       discord-write, http, messages, hooks, native"
    )]
    Unknown(String),
 }
@@ -43,6 +43,9 @@ pub enum Permission {
    Gateway,
    /// Changing or dropping gateway events before Discord handles them.
    Rewrite,
+   /// Changing or dropping the gateway frames the client sends, like presence
+   /// and voice state.
+   GatewaySend,
    /// Discord API reads as the user, and seeing the client's own requests.
    DiscordRead,
    /// Discord API writes as the user, and changing the client's requests and
@@ -52,9 +55,11 @@ pub enum Permission {
    Http,
    /// Reading and rewriting message and composer text.
    Messages,
-   /// Host modules, the raw view tree and outgoing gateway frames. Implies the
-   /// rest.
+   /// Host modules and the raw view tree. Implies the rest but `Native`.
    Hooks,
+   /// `phoenix.native` and the plugin's own native library, which reaches
+   /// anything. Granted only once the user accepts it (`crate::native`).
+   Native,
 }
 
 impl Permission {
@@ -63,11 +68,13 @@ impl Permission {
       match self {
          Self::Gateway => "Gateway events",
          Self::Rewrite => "Event rewrites",
+         Self::GatewaySend => "Gateway sends",
          Self::DiscordRead => "Discord API reads",
          Self::DiscordWrite => "Discord API writes",
          Self::Http => "Web requests",
          Self::Messages => "Messages",
          Self::Hooks => "Hooks",
+         Self::Native => "Native code",
       }
    }
 
@@ -76,11 +83,13 @@ impl Permission {
       match self {
          Self::Gateway => "every event and the message cache",
          Self::Rewrite => "change or drop events",
+         Self::GatewaySend => "change or drop what Discord sends, like presence and voice",
          Self::DiscordRead => "read anything as you",
          Self::DiscordWrite => "change anything as you",
          Self::Http => "any host",
          Self::Messages => "read and rewrite",
          Self::Hooks => "full access",
+         Self::Native => "runs its own code, unchecked",
       }
    }
 }
@@ -90,11 +99,13 @@ impl fmt::Display for Permission {
       formatter.write_str(match self {
          Self::Gateway => "gateway",
          Self::Rewrite => "rewrite",
+         Self::GatewaySend => "gateway-send",
          Self::DiscordRead => "discord-read",
          Self::DiscordWrite => "discord-write",
          Self::Http => "http",
          Self::Messages => "messages",
          Self::Hooks => "hooks",
+         Self::Native => "native",
       })
    }
 }
@@ -106,11 +117,13 @@ impl FromStr for Permission {
       match name {
          "gateway" => Ok(Self::Gateway),
          "rewrite" => Ok(Self::Rewrite),
+         "gateway-send" => Ok(Self::GatewaySend),
          "discord-read" => Ok(Self::DiscordRead),
          "discord-write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
          "hooks" => Ok(Self::Hooks),
+         "native" => Ok(Self::Native),
          _ => Err(PermissionError::Unknown(name.to_owned())),
       }
    }
@@ -437,7 +450,8 @@ impl Permissions {
       match self {
          Self::Console => true,
          Self::Declared(declared) => {
-            declared.contains(&permission) || declared.contains(&Permission::Hooks)
+            declared.contains(&permission)
+               || (permission != Permission::Native && declared.contains(&Permission::Hooks))
          },
       }
    }
@@ -467,10 +481,12 @@ impl Permissions {
    /// `res://ic_mana_id` and inline SVG paths load nothing.
    #[must_use]
    pub fn image(&self, uri: &str) -> bool {
-      // URL parsers drop tabs and newlines anywhere in a URL, so
-      // `h\nttps://` is still a web image, and its hosts are read from the
-      // same cleaned string.
-      let cleaned = uri.trim_start().replace(['\t', '\n', '\r'], "");
+      // URL parsers drop leading C0 controls and spaces, and tabs and
+      // newlines anywhere in a URL, so `\u{1}h\nttps://` is still a web
+      // image, and its hosts are read from the same cleaned string.
+      let cleaned = uri
+         .trim_start_matches(|c: char| c <= ' ' || c.is_whitespace())
+         .replace(['\t', '\n', '\r'], "");
       let lower = cleaned.to_ascii_lowercase();
       if !["http:", "https:", "//"]
          .iter()
@@ -564,6 +580,9 @@ mod tests {
       assert!(!none.image("h\nttps://example.org/cover.png"));
       assert!(!none.image("ht\ttp://example.org/cover.png"));
       assert!(!none.image("/\r\n/example.org/cover.png"));
+      // They also drop leading C0 controls and spaces.
+      assert!(!none.image("\u{1}https://example.org/cover.png"));
+      assert!(!none.image("\u{1f} //example.org/cover.png"));
       // The hosts are read from the same string the scheme is, so a Discord
       // link later on doesn't vouch for a split one before it.
       assert!(!none.image("h\nttps://example.org/cover.png#https://discord.com/"));
@@ -588,6 +607,17 @@ mod tests {
          );
       }
       assert!(Permissions::Console.points_anywhere());
+   }
+
+   #[test]
+   fn hooks_do_not_imply_native_code() {
+      let hooks = Permissions::Declared(BTreeSet::from([Permission::Hooks]));
+      assert!(hooks.allows(Permission::Http));
+      assert!(!hooks.allows(Permission::Native));
+      assert_eq!(
+         hooks.widened(&"// @permissions hooks native".parse().unwrap()),
+         [Permission::Native]
+      );
    }
 
    #[test]

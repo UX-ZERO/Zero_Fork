@@ -32,11 +32,41 @@ A change submits once it has Code-Review +2, Verified +1 and no unresolved comme
 
 A rebase rewrites the commit, so a signed commit that Gerrit rebases lands unsigned (GitHub's "Rebase and merge" does the same). To keep a signature, rebase onto `main` yourself, sign, upload, and submit without pressing Rebase.
 
+## Prerelease
+
+Changes can be tested on the `prerelease` branch before they reach `main`. Maintainers push it straight to GitHub rather than through Gerrit. Each push is built, its site archive is attached to the rolling `prerelease-build` GitHub release, and the site then serves it on the prerelease update channel. Changes reach `main` through Gerrit as usual and ship in the next release.
+
+To try prereleases, turn on Prerelease Channel in Sunbird's Updater tab on desktop and restart Discord, or Update channel in Sunbird's settings on Android and tap Update. If a prerelease won't start, switch back without the app: run the installer again with `--channel stable` (`curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh -s -- --channel stable`, the same for `sunbird-macos.sh`), or on Windows run `%LOCALAPPDATA%\Sunbird\sunbird.exe --channel stable`.
+
 ## CI
 
-The `sunbird-ci` bot sets Verified. It pushes each change's current patchset to [sunbird-tools/sunbird-ci](https://github.com/sunbird-tools/sunbird-ci) as `review/<change>/<patchset>`, where `ci.yml` runs without the repository's secrets, and votes once `Required Checks` finishes.
+circus (https://ci.amaanq.com) builds the flake's `checks` on Linux and macOS for each change's current patchset and votes Verified. The Checks tab on the change shows each check with its log, and a change imported from a GitHub PR also reports to the PR as the `circus` status.
 
-CI runs on its own for changes owned by a `ci-trusted` member. For anyone else, it starts after a `ci-trusted` member gives the current patchset Code-Review +1, and a new patchset with different code needs that +1 again. Patchsets that touch `.github/` get a CI link but no vote, because they can rewrite their own checks, so a maintainer sets Verified by hand.
+CI runs on its own for patchsets that a `ci-trusted` member uploads. For anyone else, it starts after a `ci-trusted` member gives the current patchset Code-Review +1, and a new patchset with different code needs that +1 again.
+
+## Plugin tests
+
+A wasm plugin comes with tests in `crates/plugin-harness/tests/plugins/<name>.rs`, named after the plugin with `_` for `-`. They are plain Rust that never ends up in the plugin: circus starts the plugin you built, with no Discord running, and the tests do what a user would and check what the plugin did.
+
+```rust
+use plugin_harness::{Api, Message, scenario};
+
+const DELETE: Api = Api::DeleteMessage {
+   channel: 500,
+   message: 900,
+};
+
+scenario!(says_when_discord_refuses, |app| {
+   app.reply(DELETE, 403);
+   app.action()
+      .press(&Message::new(900).in_channel(500).by(app.me()));
+   assert_eq!(app.toasts(), ["Delete failed: Discord returned HTTP 403"]);
+});
+```
+
+Each `scenario!` runs once as every client the plugin supports (Android, Linux, macOS, Windows), on the Discord builds `web/discord.json` pins. Cover each thing the plugin offers once: a menu row gets pressed, a command gets run, an event it listens for arrives. Edge cases are up to you. Write fixtures by hand, never from a real account's messages.
+
+For a new plugin, add its module to `main.rs` in that folder. Run the tests with `nu scripts/test-plugins.nu --linux <path to discord-phoenix>` (`--help` lists the other clients), plus a module name like `quick_delete` to run one plugin's. `quick_delete.rs` and `message_latency.rs` there are the examples to copy, and `crates/plugin-harness/src/app.rs` is what a test can do. When a test needs something `App` lacks, add it there in the same change.
 
 ## Before uploading
 
