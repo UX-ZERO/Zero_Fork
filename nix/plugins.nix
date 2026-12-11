@@ -11,8 +11,6 @@
   version,
   # The site's other files, copied into web/plugins first so version.json lists them.
   natives ? null,
-  # web/external.json's files under <host>/<path>, from release.nix.
-  downloads ? null,
   # web/discord.json's mapped releases' desktop loaders, as scripts/old-loaders.sh unpacks them.
   loaders ? null,
 }:
@@ -46,7 +44,6 @@ stdenv.mkDerivation {
       ../wit
       ../web/plugins/platform-indicators
       ../web/tools/bundle-plugins.ts
-      ../web/external.json
       ../web/discord.json
       ../crates/runtime/src/fetch.rs
     ];
@@ -74,13 +71,6 @@ stdenv.mkDerivation {
   dontConfigure = true;
   # version.json lists the CRC-32 of every file as bundle-plugins.ts wrote it.
   dontFixup = true;
-  # The sandbox has no network for web/external.json's downloads, so without them this package ships only
-  # in-tree plugins.
-  postPatch = lib.optionalString (downloads == null) ''
-    echo '[]' > web/external.json
-  '';
-  DOWNLOADS = downloads;
-
   buildPhase = ''
     runHook preBuild
   ''
