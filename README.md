@@ -26,7 +26,7 @@ Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install
 - **Android (9+, arm64 and armv7):** the site builds a ready-to-install Sunbird APK in your browser, either as `com.discord` or side by side as `com.discord.phoenix`, with your catalog selections and an optional Frida gadget. To sign it with your own key instead, apply the Sunbird patch in [Morphe Manager](https://github.com/sunbird-tools/morphe-patches). On first launch, Sunbird downloads the selected plugins into app storage. Unfinished downloads retry on the next launch, and removed plugins stay removed across updates. Install custom plugins from a file in Sunbird settings.
 - **iOS:** the site patches a decrypted Discord IPA in your browser, either one you select or the one it fetches from a third-party mirror and checks against a known SHA-256. Sideload the result with a tool such as AltStore or Sideloadly, open Discord, switch it to the new native client, and relaunch it.
 - **Windows 10 or newer (x86-64 and arm64):** install Discord Phoenix first from the mirror the site links, and compare its SHA-256 with the one listed there. Then download the Sunbird launcher from the [latest GitHub release](https://github.com/sunbird-tools/sunbird/releases/latest), `sunbird-windows-x86_64.exe` or `sunbird-windows-aarch64.exe` on Arm, and run it once. It installs to `%LOCALAPPDATA%\Sunbird` and adds Sunbird shortcuts to the Start Menu and Desktop, plus a **Sunbird (access gate only)** shortcut that starts Discord without plugins. The launcher starts Discord with the mod loaded, updates itself on every launch, and checks that what it downloads is really a Sunbird launcher or loader, so a captive-portal page or a half-finished download is thrown away instead of installed. Downloads use Windows' own HTTP stack, so the system proxy and certificate store apply. SmartScreen may ask about the launcher, where "More info" then "Run anyway" starts it.
-- **Linux (x86-64 and arm64):** run the command below. It lists Discord Phoenix builds with the one Sunbird supports first, checks the download's SHA-256, installs Discord into `~/.local/opt/discord-phoenix`, and adds **Sunbird** and **Sunbird (access gate only)** to your app menu. Unpacking needs `brotli` or `node`. Run it again to switch builds.
+- **Linux (x86-64 and arm64):** run the command below. It lists Discord Phoenix builds with the one Sunbird supports first, checks the download's SHA-256, installs Discord into `~/.local/opt/discord-phoenix`, and adds **Sunbird** and **Sunbird (access gate only)** to your app menu. For terminal use, the installer prints the launcher path and adds `~/.local/bin/sunbird` if that name is available. Unpacking needs `brotli` or `node`. Run it again to switch builds.
 
   ```sh
   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh
@@ -66,15 +66,17 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 
 | Plugin | What it does |
 |---|---|
+| [`bigger-stream-preview`](plugins/bigger-stream-preview) | Opens the preview of someone's stream full size from the menu on them (Desktop) |
 | [`clear-urls`](plugins/clear-urls) | Removes tracking parameters from links you send and receive |
 | [`dearrow`](plugins/dearrow) | Replaces YouTube titles and thumbnails in embeds using DeArrow |
 | [`fakenitro`](https://github.com/sunbird-tools/plugins/tree/main/fakenitro) | Sends custom and animated emojis as links, and renders fake emojis, stickers, and GIFs as real ones |
 | [`fix-embeds`](plugins/fix-embeds) | Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds |
 | [`keyword-notify`](https://github.com/sunbird-tools/plugins/tree/main/keyword-notify) | Notifies you when someone says one of your keywords or regexes in the servers you pick |
-| [`message-latency`](plugins/message-latency) | Flags messages with high send latency |
+| [`message-latency`](plugins/message-latency) | Marks messages that took long to send with a clock in their header |
 | [`message-logger`](https://github.com/sunbird-tools/plugins/tree/main/message-logger) | Keeps deleted messages and edit history |
 | [`no-reply-mention`](plugins/no-reply-mention) | Stops your replies from pinging the person you reply to |
 | [`quick-delete`](plugins/quick-delete) | Adds a message action that deletes your message without asking to confirm |
+| [`send-timestamps`](plugins/send-timestamps) | Turns a time you send in backticks into a Discord timestamp |
 | [`silent-message-toggle`](plugins/silent-message-toggle) | Sends messages without notifying anyone, always or when they start with a prefix |
 | [`silent-typing`](plugins/silent-typing) | Prevents Discord from sending typing indicators |
 | [`spoiler-mode`](plugins/spoiler-mode) | Adds a toggle to automatically spoiler everything you send |
@@ -91,6 +93,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`member-count`](plugins/member-count) | Shows how many members a server has, and how many are online, in its tooltip in the server list (Desktop) |
 | [`permissions-viewer`](https://github.com/sunbird-tools/plugins/tree/main/permissions-viewer) | Shows someone's roles and permissions on a server and in a channel |
 | [`platform-indicators`](https://github.com/sunbird-tools/plugins/tree/main/platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
+| [`questify`](plugins/questify) | Notifies you of new and finished quests, and hides the ones you don't want |
 | [`read-all`](plugins/read-all) | Adds a button under Home in the server list that marks every server as read (Desktop) |
 | [`reviewdb`](https://github.com/sunbird-tools/plugins/tree/main/reviewdb) | Adds a ReviewDB tab to user profiles |
 | [`server-list-indicators`](plugins/server-list-indicators) | Shows online friend and server counts under Home in the desktop server list |
@@ -105,10 +108,13 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 |---|---|
 | [`always-expand-roles`](plugins/always-expand-roles) | Always expands the role list in profile popouts (Desktop) |
 | [`collapse-channels`](plugins/collapse-channels) | Collapses the channel list to the server rail and brings it back, from a header button or a shortcut |
+| [`ctrl-enter-send`](plugins/ctrl-enter-send) | Enter starts a new line and Ctrl+Enter sends (Desktop) |
 | [`desktop-themes`](plugins/desktop-themes) | Live `.theme.css` themes on Desktop Phoenix |
 | [`game-activity-toggle`](plugins/game-activity-toggle) | Adds a game activity button next to Mute button (Desktop) |
+| [`gif-paste`](plugins/gif-paste) | Puts a GIF chosen in the picker into the message box instead of sending it (Desktop) |
 | [`hide-composer-buttons`](plugins/hide-composer-buttons) | Hides extra buttons in the message bar (Gift, Voice Message, etc.) |
 | [`no-accidental-calls`](plugins/no-accidental-calls) | Hides the call buttons at the top of a DM, so a stray tap can't ring someone |
+| [`no-ads`](plugins/no-ads) | Hides Nitro, Shop and Quests in the DM list and the Gift button in the message box |
 | [`no-animations`](plugins/no-animations) | Turns off various Discord animations (Desktop) |
 | [`no-blocked-messages`](plugins/no-blocked-messages) | Hides messages from blocked (and optionally ignored) users completely |
 | [`no-f1`](plugins/no-f1) | Stops F1 from opening Discord's help page (Desktop) |
@@ -217,7 +223,8 @@ Declare only what a plugin uses. Settings, storage, logging, commands, and high-
 - `discord`: Discord API requests made as you, and request and response interceptors
 - `http`: `fetch` to any host, and images and links from any host
 - `messages`: reading and rewriting message and composer text through `messages`
-- `hooks`: host modules through `bridge`, the raw view tree, and outgoing gateway frames through `gateway.onSend`. It includes everything above.
+- `gateway-send`: changing or dropping the gateway frames the client sends, like presence and voice state, through `gateway.onSend`
+- `hooks`: host modules through `bridge` and the raw view tree. It includes everything above.
 
 Each plugin page in Settings lists what the plugin can reach. An update that asks for more than the copy you have is refused until you remove the plugin and install it again.
 
@@ -286,7 +293,7 @@ Use `nix run .#patcher` or `nix run .#sigscan` to run either CLI.
 - **Windows desktop:** `.\scripts\dev.ps1 -Desktop` for the dev loop, or `cargo build --release -p phoenix-loader -p phoenix-inject` for `phoenix.dll` and the launcher. CI lints and tests the desktop crates on `windows-latest` (x86-64, MSVC) on every pull request, and builds both binaries with `-C target-feature=+crt-static`.
 - **Linux desktop:** `cargo build --release -p phoenix-loader` (`target/release/libphoenix.so`).
 - **macOS desktop:** `cargo build --release -p phoenix-loader` (`target/release/libphoenix.dylib`).
-- **iOS:** built on macOS with Xcode for `aarch64-apple-ios` (see [`.github/workflows/ios.yml`](.github/workflows/ios.yml)).
+- **iOS:** built on macOS with Xcode for `aarch64-apple-ios` (see [`nix/darwin-checks.nix`](nix/darwin-checks.nix)).
 - **Plugins and site assets:** `node web/tools/bundle-plugins.ts` and `nu scripts/site.nu web`.
 
 The site itself lives in [sunbird-tools/site](https://github.com/sunbird-tools/site).

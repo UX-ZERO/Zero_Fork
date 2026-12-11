@@ -1,7 +1,9 @@
 //! `web/discord.json`'s pin for this OS (`distros["<os>-<arch>"]`): the
 //! Discord build this Sunbird release is tested with, and `previous`, the
 //! build that pin replaced. The check workflow runs `sigscan check` on both,
-//! so on any other build some features may be off.
+//! so on any other build some features may be off. Each update channel's
+//! build publishes its own copy beside its `version.json`
+//! ([`phoenix_runtime::update::discord_builds`]).
 
 use std::{
    collections::HashMap,
@@ -11,7 +13,7 @@ use std::{
    },
 };
 
-use phoenix_runtime::update::DISCORD_BUILDS;
+use phoenix_runtime::update::Channel;
 
 /// This OS's key in `distros`.
 pub const KEY: &str = match (
@@ -37,7 +39,9 @@ const OS: &str = if cfg!(windows) {
 /// This Sunbird's release.
 pub const SUNBIRD: &str = env!("CARGO_PKG_VERSION");
 /// Points the pins at a server on this machine for testing, as `SUNBIRD_SITE`
-/// does for the launchers.
+/// does for the launchers. A `{channel}` in it is replaced by the channel's
+/// name, so a test can serve each channel its own pins; without one, every
+/// channel reads the same file.
 const LOCAL_BUILDS: &str = "SUNBIRD_DISCORD_BUILDS";
 
 #[derive(serde::Deserialize)]
@@ -58,6 +62,19 @@ pub struct Pin {
    /// The build this pin replaced, still tested.
    #[serde(default)]
    pub previous: Option<Previous>,
+}
+
+impl Pin {
+   /// The package's size in MB, for showing.
+   #[must_use]
+   pub fn mb(&self) -> f64 {
+      #[expect(
+         clippy::cast_precision_loss,
+         reason = "a few hundred MB, shown rounded"
+      )]
+      let bytes = self.size as f64;
+      bytes / 1_048_576.0
+   }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -146,24 +163,68 @@ impl Pins {
 
 static LAST: Mutex<Option<Pins>> = Mutex::new(None);
 
-/// Reads `discord.json`, a few hundred bytes. Blocks on the network.
+/// Reads the running channel's `discord.json`, a few hundred bytes. Blocks on
+/// the network.
 pub fn fetch() -> Result<Pins, String> {
-   let body = phoenix_runtime::fetch::get(&builds_url()).map_err(|err| err.to_string())?;
-   let pins = Pins::parse(&body)?;
+   let pins = fetch_for(phoenix_runtime::update::channel())?;
    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(pins.clone());
    Ok(pins)
+}
+
+/// Reads `channel`'s `discord.json`, which [`last`] doesn't keep. Blocks on
+/// the network.
+pub fn fetch_for(channel: Channel) -> Result<Pins, String> {
+   let body = match local_origin() {
+      Some(_) => {
+         let url = std::env::var(LOCAL_BUILDS).unwrap_or_default();
+         phoenix_runtime::fetch::get(&local_url(&url, channel))
+      },
+      None => phoenix_runtime::update::discord_builds_of(channel),
+   }
+   .map_err(|err| err.to_string())?;
+   Pins::parse(&body)
+}
+
+/// What a [`LOCAL_BUILDS`] URL has in place of the channel's name.
+const CHANNEL_SLOT: &str = "{channel}";
+
+/// A [`LOCAL_BUILDS`] URL for `channel`.
+fn local_url(url: &str, channel: Channel) -> String {
+   url.replace(CHANNEL_SLOT, channel.name())
+}
+
+/// Whether to offer `pinned` to someone last offered `last`: the first time,
+/// and after that only for a newer pin, so neither a restart nor a pin that
+/// went back asks again.
+#[must_use]
+pub fn should_prompt(last: Option<&str>, pinned: &str) -> bool {
+   let Some(pinned) = parts(pinned) else {
+      return false;
+   };
+   last.and_then(parts).is_none_or(|last| pinned > last)
+}
+
+/// True once per pinned build for `record`, a file in Sunbird's home holding
+/// the last pin shown. It is written first, so a failure past this never
+/// asks on every start.
+pub fn once_per_pin(record: &str, pinned: &str) -> bool {
+   let Some(path) = phoenix_runtime::state().map(|state| state.home.join(record)) else {
+      return false;
+   };
+   let last = std::fs::read_to_string(&path).ok();
+   if !should_prompt(last.as_deref().map(str::trim), pinned) {
+      return false;
+   }
+   if let Err(err) = std::fs::write(&path, pinned) {
+      log::warn!("discord pins: {}: {err}", path.display());
+      return false;
+   }
+   true
 }
 
 /// The pins from the last [`fetch`].
 pub fn last() -> Option<Pins> {
    LAST.lock().unwrap_or_else(PoisonError::into_inner).clone()
-}
-
-fn builds_url() -> String {
-   local_origin().map_or_else(
-      || DISCORD_BUILDS.to_owned(),
-      |_| std::env::var(LOCAL_BUILDS).unwrap_or_default(),
-   )
 }
 
 /// The origin of a [`LOCAL_BUILDS`] server on this machine, whose packages
@@ -256,6 +317,41 @@ mod tests {
          format!("Sunbird {SUNBIRD} is tested with Discord 2.0.100825 and 0.1.0.2498.")
       );
       assert_eq!(Pins::default().summary(None), "");
+   }
+
+   #[test]
+   fn prompts_once_per_pinned_build() {
+      assert!(should_prompt(None, "2.0.100825"));
+      // Prompted for this build already, on this start or an earlier one.
+      assert!(!should_prompt(Some("2.0.100825"), "2.0.100825"));
+      // A pin that went back to an older build doesn't ask again.
+      assert!(!should_prompt(Some("2.0.100825"), "0.1.0.2498"));
+      // A newer pin does.
+      assert!(should_prompt(Some("0.1.0.2498"), "2.0.100825"));
+      assert!(should_prompt(Some("2.0.100825"), "2.0.100900"));
+      // A record that doesn't read is no record; a pin that doesn't read is
+      // never offered.
+      assert!(should_prompt(Some("garbage"), "2.0.100825"));
+      assert!(!should_prompt(None, "2.0.x"));
+   }
+
+   #[test]
+   fn serves_each_channel_its_own_local_pins() {
+      assert_eq!(
+         local_url(
+            &format!("http://127.0.0.1:8123/{CHANNEL_SLOT}/discord.json"),
+            Channel::Prerelease
+         ),
+         "http://127.0.0.1:8123/prerelease/discord.json"
+      );
+      assert_eq!(
+         local_url("http://127.0.0.1:8123/discord.json", Channel::Prerelease),
+         "http://127.0.0.1:8123/discord.json"
+      );
+      assert_eq!(
+         origin_of(&format!("http://127.0.0.1:8123/{CHANNEL_SLOT}.json")).as_deref(),
+         Some("http://127.0.0.1:8123")
+      );
    }
 
    #[test]

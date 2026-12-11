@@ -40,11 +40,13 @@ use phoenix_sigs::{
 
 use crate::permissions::Permissions;
 
+pub mod account;
 pub mod arguments;
 mod atomic_file;
 pub mod console;
 pub mod debug;
 pub mod discord;
+pub mod favorites;
 pub mod fetch;
 pub mod gateway;
 pub mod highlight;
@@ -53,6 +55,7 @@ pub mod installer;
 pub mod js;
 pub mod local;
 pub mod located;
+pub mod markup;
 pub mod native;
 pub mod permissions;
 mod platform;
@@ -74,6 +77,8 @@ pub use platform::{
    CommandRefusal,
    Completion,
    Decoration,
+   DialogSize,
+   DialogSpec,
    Face,
    Gesture,
    Glyph,
@@ -88,6 +93,7 @@ pub use platform::{
    Notice,
    PageEvent,
    PageKind,
+   PageControl,
    PageNode,
    PageSpec,
    PanelButtonSpec,
@@ -98,7 +104,9 @@ pub use platform::{
    Platform,
    ProgressSpec,
    Rendered,
+   SelectEntry,
    ShortcutSpec,
+   SliderMark,
    Space,
    TapModifiers,
    TextStyle,
@@ -488,7 +496,9 @@ fn after_js_hooks(
 ) -> discord::RequestAction {
    if !wasm.is_empty() {
       return match js {
-         discord::RequestAction::Drop => discord::RequestAction::Drop,
+         answered @ (discord::RequestAction::Drop | discord::RequestAction::Respond { .. }) => {
+            answered
+         },
          discord::RequestAction::Pass => wasm::imports::intercept_request(wasm, method, path, body),
          discord::RequestAction::Replace(body) => {
             match wasm::imports::intercept_request(wasm, method, path, &body) {
@@ -685,6 +695,19 @@ pub fn wasm_tab_opened(tab: u64, user: u64) {
 /// Sends a press to the wasm button or shortcut the platform holds as `id`.
 pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
+}
+
+/// The mount slots wasm plugin `plugin` has a button in.
+#[must_use]
+pub fn wasm_slots(plugin: &str) -> Vec<MountSlot> {
+   wasm::imports::slots(plugin)
+}
+
+/// Presses the button wasm plugin `plugin` has in `slot`, and whether it has
+/// one.
+#[must_use]
+pub fn wasm_slot_press(plugin: &str, slot: MountSlot) -> bool {
+   wasm::imports::press_slot(plugin, slot)
 }
 
 /// Runs wasm action `action` on `message`, or its submenu row `child`.

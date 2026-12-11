@@ -4,6 +4,12 @@
 # prerelease-build release's under prerelease/, each beside its archive,
 # which sunbird-tools/site builds from.
 #
+# Each archive's discord.json (the Discord builds that channel's release is
+# tested with) goes beside its version.json. Archives built before they held
+# one (v0.7.1) serve none, and the runtime then reads stable's pins from
+# update.sunbird.tools: a copy of a branch's web/discord.json taken now could
+# pin builds the archived loader was never tested with.
+#
 #   sh scripts/assemble-site.sh <dist>
 #
 # The latest release must be a published v* release holding an archive, or
@@ -70,6 +76,15 @@ fetch() {
       echo "$1's site.tar.gz has no loader in its version.json" >&2
       exit 1
    }
+   if tar tzf "$work/$1/site.tar.gz" | grep -qx discord.json; then
+      tar xzf "$work/$1/site.tar.gz" -C "$work/$1" discord.json
+      jq -e .distros "$work/$1/discord.json" >/dev/null || {
+         echo "$1's site.tar.gz has a discord.json without distros" >&2
+         exit 1
+      }
+   else
+      echo "$1's site.tar.gz has no discord.json, so its channel serves none."
+   fi
 }
 fetch "$latest"
 stable=$work/$latest
@@ -82,11 +97,15 @@ fi
 rm -rf "$dist"
 mkdir -p "$dist"
 touch "$dist/.nojekyll"
-cp -R "$stable/pkg" "$stable/plugins" "$stable/version.json" "$stable/site.tar.gz" "$dist/"
+# Copies a channel's files from its unpacked archive $1 into $2.
+place() {
+   cp -R "$1/pkg" "$1/plugins" "$1/version.json" "$1/site.tar.gz" "$2/"
+   [ ! -f "$1/discord.json" ] || cp "$1/discord.json" "$2/"
+}
+place "$stable" "$dist"
 if [ -n "$prerelease" ]; then
    mkdir "$dist/prerelease"
-   cp -R "$prerelease/pkg" "$prerelease/plugins" "$prerelease/version.json" \
-      "$prerelease/site.tar.gz" "$dist/prerelease/"
+   place "$prerelease" "$dist/prerelease"
 fi
 # Loaders older builds of Discord still need, for both channels.
 maps="$dist/version.json${prerelease:+ $dist/prerelease/version.json}"
