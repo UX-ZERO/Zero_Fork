@@ -19,8 +19,8 @@ use super::{
    matches_query,
 };
 
-/// Settings' gear, for a card whose plugin has settings.
-const GEAR_SVG: &str =
+/// Settings' gear, for a card whose plugin or theme has settings.
+pub(super) const GEAR_SVG: &str =
    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill-rule=\"evenodd\" \
     d=\"M19.90 9.81 L22.64 10.17 L22.64 13.83 L19.90 14.19 L19.13 16.04 L20.82 18.23 L18.23 20.82 \
     L16.04 19.13 L14.19 19.90 L13.83 22.64 L10.17 22.64 L9.81 19.90 L7.96 19.13 L5.77 20.82 L3.18 \
@@ -81,7 +81,17 @@ pub(super) fn render_tab(
    b.push_div(root, grid(b, "Plugins", cards, empty))
 }
 
-/// The install buttons and the bulk switches beside the filter.
+/// Shows Sunbird's plugins folder in the file manager. The opener waits for
+/// its child, so it runs off Discord's UI thread.
+pub(super) fn open_folder() {
+   let Some(dir) = phoenix_runtime::state().map(phoenix_runtime::State::plugins_dir) else {
+      return;
+   };
+   std::thread::spawn(move || crate::gpui_theme::open_dir(&dir));
+}
+
+/// The install buttons, the folder button and the bulk switches beside the
+/// filter.
 fn toolbar_actions(b: &Builder) -> RawDiv {
    let mut actions = b.h_row(6.0, false);
    actions = b.push_button(
@@ -99,6 +109,14 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
       BtnVariant::Secondary,
       BtnSize::Small,
       Action::InstallFromFile,
+   );
+   actions = b.push_button(
+      actions,
+      "sunbird-plugins-folder",
+      "Open Folder",
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::OpenPluginsFolder,
    );
 
    actions = b.push_button(
@@ -120,6 +138,9 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
    actions
 }
 
+/// HSLA red for a plugin whose patch this Discord build lacks.
+const BROKEN: [f32; 4] = [0.0, 0.85, 0.68, 1.0];
+
 /// A plugin's card: its name, description and desktop support on the left,
 /// the gear or info icon and its switch on the right.
 fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
@@ -132,7 +153,12 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
       desc.push_str("Error: ");
       desc.push_str(err);
    }
-   let badge = b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform));
+   let broken = plugin.state.is_on() && !crate::holds::missing(&plugin.name).is_empty();
+   let badge = if broken {
+      b.chip("Broken on this Discord build", BROKEN, 0.14)
+   } else {
+      b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform))
+   };
    let text = card_text(b, &plugin.name, &desc, badge);
 
    let mut controls = b.h_row(8.0, false);

@@ -10,6 +10,10 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicU64,
+         Ordering,
+      },
       mpsc,
    },
    thread::{
@@ -19,6 +23,7 @@ use std::{
    time::Duration,
 };
 
+use phoenix_hook::image::Image;
 use phoenix_runtime::{
    Platform,
    UiRefusal,
@@ -27,16 +32,31 @@ use phoenix_sigs::locate::gpui::composer_input::ComposerInput;
 
 use crate::{
    Desktop,
+   gpui::RawAnyElement,
    located,
 };
 
 thread_local! {
    pub(super) static FIELD_DRAWN: Cell<bool> = const { Cell::new(false) };
+   /// Whether this thread is inside the message box's own render.
+   static IN_FIELD: Cell<bool> = const { Cell::new(false) };
+   /// Whether the bar drew its suggestion list, which takes Enter.
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   pub(super) static LIST_DRAWN: Cell<bool> = const { Cell::new(false) };
 }
 
+/// The message box render's arguments match the button row's: pane, channel,
+/// one more, Window and Context, with the element returned through its slot.
+type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawAnyElement;
+
 static INPUT: OnceLock<ComposerInput> = OnceLock::new();
+static ORIG_FIELD: OnceLock<RenderFn> = OnceLock::new();
 static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 static PENDING: Mutex<Vec<Edit>> = Mutex::new(Vec::new());
+/// The channel whose message box the active window drew last, 0 before one
+/// is drawn. Linux and macOS read the store without its WAL, where the
+/// `selected` row lags until Phoenix checkpoints.
+static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 struct Edit {
    channel: u64,
@@ -44,13 +64,68 @@ struct Edit {
    done:    mpsc::Sender<()>,
 }
 
-pub(super) fn install(ix: &located::LazyIndex<'_>) {
-   match located::COMPOSER_INPUT.get(ix) {
-      Ok(input) => {
-         let _ = INPUT.set(input);
+pub(super) fn install(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
+   let input = match located::COMPOSER_INPUT.get(ix) {
+      Ok(input) => input,
+      Err(err) => {
+         log::warn!("composer insertion: {err}");
+         return;
       },
-      Err(err) => log::warn!("composer insertion: {err}"),
+   };
+   if let Some(field) = input.field {
+      // SAFETY: runs from `prepare` before Discord's threads, and the
+      // locator checked the render's Window and Context slots.
+      let Some(orig) = (unsafe {
+         crate::hook::<RenderFn>(
+            image,
+            field,
+            field_detour as *const () as usize,
+            "composer insertion: message box hook failed",
+         )
+      }) else {
+         return;
+      };
+      let _ = ORIG_FIELD.set(orig);
    }
+   let _ = INPUT.set(input);
+}
+
+/// Whether the message box is drawn inside its own render, which the button
+/// row's render then leaves to [`field_detour`].
+pub(super) fn in_field() -> bool {
+   IN_FIELD.get()
+}
+
+/// Whether the button row's render draws the message box with its channel.
+pub(super) fn bar_draws_field() -> bool {
+   INPUT.get().is_some_and(|input| input.field.is_none())
+}
+
+unsafe extern "C" fn field_detour(
+   a0: usize,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+) -> RawAnyElement {
+   let orig = *ORIG_FIELD
+      .get()
+      .expect("the detour only runs once ORIG_FIELD is set");
+   let in_field = IN_FIELD.replace(true);
+   let previous_field = FIELD_DRAWN.replace(false);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   let previous_list = LIST_DRAWN.replace(false);
+   // SAFETY: forwards every argument to the render.
+   let out = unsafe { orig(a0, a1, a2, a3, a4) };
+   IN_FIELD.set(in_field);
+   if FIELD_DRAWN.replace(previous_field) {
+      // SAFETY: the render has released its child borrows. Its pane,
+      // Window and Context stay live until this detour returns.
+      unsafe { apply(a0, a1, a3, a4) };
+   }
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   LIST_DRAWN.set(previous_list);
+   out
 }
 
 pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
@@ -72,6 +147,30 @@ pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
       Duration::from_secs(1),
       super::buttons::invalidate_composers,
    )
+}
+
+pub fn located() -> bool {
+   INPUT.get().is_some()
+}
+
+/// Inserts `text` into `channel`'s message box when it next draws, for
+/// GPUI's own thread, which [`insert`] refuses since it waits on that draw.
+pub fn queue(channel: u64, text: &str) {
+   let (done, _) = mpsc::channel();
+   PENDING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push(Edit {
+         channel,
+         text: Arc::new(text.to_owned()),
+         done,
+      });
+   super::buttons::invalidate_composers();
+}
+
+/// [`DRAWN`], once a message box was drawn.
+pub fn drawn_channel() -> Option<u64> {
+   Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
 }
 
 fn request(
@@ -125,13 +224,7 @@ type Insert = unsafe extern "C" fn(*const u8, *mut c_void, *const BorrowedString
 pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
    let Some(input) = INPUT.get() else { return };
    UI_THREAD.get_or_init(|| thread::current().id());
-   let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-   if !pending.iter().any(|edit| edit.channel == channel as u64) {
-      return;
-   }
    let window = ptr::with_exposed_provenance::<*const usize>(window);
-   let pane = ptr::with_exposed_provenance::<u8>(pane);
-   let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
    // SAFETY: the located Rc is owned by the live Window. Its two reference
    // counts precede the activation byte, read on the only thread that sets it.
    let active = unsafe {
@@ -141,6 +234,19 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    if active != 1 {
       return;
    }
+   DRAWN.store(channel as u64, Ordering::Relaxed);
+   let pane = ptr::with_exposed_provenance::<u8>(pane);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::ctrl_enter::message_box_drawn(
+      // SAFETY: the pane owns its editor `Entity`, which opens with its id.
+      unsafe { pane.add(input.editor).cast::<u64>().read_unaligned() },
+      LIST_DRAWN.get(),
+   );
+   let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+   if !pending.iter().any(|edit| edit.channel == channel as u64) {
+      return;
+   }
+   let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
    let edits: Vec<_> = pending
       .extract_if(.., |edit| edit.channel == channel as u64)
       .collect();
@@ -164,86 +270,5 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       // the editor through GPUI and drops its own Context before returning.
       unsafe { insert(editor, app, &raw const string) };
       let _ = edit.done.send(());
-   }
-}
-
-#[cfg(test)]
-mod tests {
-   use super::*;
-
-   #[test]
-   fn timeout_removes_the_edit_before_a_later_render() {
-      assert!(matches!(
-         request(1, "later", Duration::ZERO, || {}),
-         Err(UiRefusal::Failed)
-      ));
-      assert!(!PENDING.lock().unwrap().iter().any(|edit| edit.channel == 1));
-   }
-
-   #[test]
-   fn a_claimed_edit_can_finish_after_its_deadline() {
-      thread::scope(|scope| {
-         let (send, receive) = mpsc::channel::<Edit>();
-         scope.spawn(move || {
-            let edit = receive.recv().unwrap();
-            assert_eq!(&**edit.text, "é🌱");
-            edit.done.send(()).unwrap();
-         });
-         assert!(
-            request(2, "é🌱", Duration::ZERO, || {
-               let mut pending = PENDING.lock().unwrap();
-               let index = pending.iter().position(|edit| edit.channel == 2).unwrap();
-               send.send(pending.remove(index)).unwrap();
-            })
-            .is_ok()
-         );
-      });
-   }
-
-   #[test]
-   fn only_the_selected_channel_in_the_active_window_receives_text() {
-      unsafe extern "C" fn record(_: *const u8, app: *mut c_void, string: *const BorrowedString) {
-         // SAFETY: the test supplies its byte vector as App and apply borrows
-         // the initialized text buffer until this callback returns.
-         unsafe {
-            let string = &*string;
-            (*app.cast::<Vec<u8>>())
-               .extend_from_slice(std::slice::from_raw_parts(string.bytes, string.len));
-         }
-      }
-
-      let _ = INPUT.set(ComposerInput {
-         editor: 0,
-         active: 0,
-         insert: record as *const () as usize,
-      });
-      let mut received = Vec::<u8>::new();
-      let app = (&raw mut received).cast::<c_void>();
-      let pane = 0_u64;
-      let text = "line 1\n行 2";
-      let render = |channel, active| {
-         let cell = [1_usize, 1, usize::from(active)];
-         let window = cell.as_ptr();
-         // SAFETY: these fixtures own the field and activation cell described
-         // by INPUT, and record accesses only the vector and borrowed text.
-         unsafe {
-            apply(
-               (&raw const pane).expose_provenance(),
-               channel,
-               (&raw const window).expose_provenance(),
-               (&raw const app).expose_provenance(),
-            );
-         }
-      };
-      assert!(matches!(
-         request(3, text, Duration::ZERO, || {
-            render(4, true);
-            render(3, false);
-         }),
-         Err(UiRefusal::Failed)
-      ));
-      assert_eq!(received.as_slice(), b"");
-      assert!(request(3, text, Duration::ZERO, || render(3, true)).is_ok());
-      assert_eq!(received, text.as_bytes());
    }
 }

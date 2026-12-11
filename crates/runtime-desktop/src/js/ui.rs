@@ -22,6 +22,7 @@ use phoenix_runtime::{
    ChoiceSpec,
    IconSpec,
    MenuTarget,
+   arguments::Input,
    discord::RequestAction,
    js::{
       Engine,
@@ -59,6 +60,7 @@ use crate::{
    accessories::{
       self,
       RenderedAccessory,
+      Side,
    },
    call_idle::Timer,
    composer,
@@ -122,8 +124,8 @@ pub struct DesktopMember<'js> {
    pub plugin:   String,
    pub priority: i32,
    pub render:   Function<'js>,
-   /// A channel decoration drawn at the end of the row.
-   pub end:      bool,
+   /// Where a channel decoration draws in its row.
+   pub side:     Side,
 }
 
 #[derive(Clone)]
@@ -168,7 +170,31 @@ fn noop_handle<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
    Ok(remove)
 }
 
-fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory> {
+/// Whether a render's icon may draw the image at a `uri`, checked against its
+/// plugin's permissions.
+type MayLoad<'a> = &'a dyn Fn(&str) -> bool;
+
+/// For results drawn where images are not, which keep only their SVGs.
+const NO_IMAGES: MayLoad<'static> = &|_| false;
+
+/// Whether an icon of `plugin` may draw the `http(s)` image at `uri`. GPUI
+/// hands any other string to Discord's asset loader, so those keep the SVG.
+fn web_image(ctx: &Ctx<'_>, plugin: &str, uri: &str) -> bool {
+   let web = ["https://", "http://"].iter().any(|scheme| {
+      uri.get(..scheme.len())
+         .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+   });
+   web && phoenix_runtime::js::image_allowed(ctx, plugin, uri)
+}
+
+/// What a render returned. Under message `message`, an object with `markup:
+/// true` has its text drawn as Discord markup.
+fn parse_rendered(
+   value: &Value<'_>,
+   priority: i32,
+   may_load: MayLoad<'_>,
+   message: Option<u64>,
+) -> Option<RenderedAccessory> {
    if value.is_null() || value.is_undefined() || value.as_bool() == Some(false) {
       return None;
    }
@@ -182,8 +208,11 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          text,
          color: None,
          tint: None,
+         text_color: None,
          icons: Vec::new(),
-         end: false,
+         side: Side::Start,
+         header: false,
+         markup: None,
       });
    }
    if let Some(obj) = value.as_object() {
@@ -202,25 +231,37 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          .ok()
          .flatten()
          .map(to_argb);
-      let icons = parse_icons(obj);
-      if text.is_empty() && tint.is_none() && icons.is_empty() {
+      let text_color = obj
+         .get::<_, Option<f64>>("textColor")
+         .ok()
+         .flatten()
+         .map(to_argb);
+      let icons = parse_icons(obj, may_load);
+      if text.is_empty() && tint.is_none() && text_color.is_none() && icons.is_empty() {
          return None;
       }
+      let markup = message
+         .filter(|_| obj.get::<_, Option<bool>>("markup").ok().flatten() == Some(true))
+         .and_then(|message| crate::markup::prepare(&text, message));
       return Some(RenderedAccessory {
          priority,
          text,
          color,
          tint,
+         text_color,
          icons,
-         end: false,
+         side: Side::Start,
+         header: false,
+         markup,
       });
    }
    None
 }
 
-/// `icons: [{ svg | frames, frameMs, color }]`, registered for drawing. Empty
-/// where icons cannot be drawn, which leaves the text.
-fn parse_icons(obj: &Object<'_>) -> Vec<crate::gpui::Icon> {
+/// `icons: [{ svg | frames, frameMs, color, uri }]`, registered for drawing,
+/// with each `uri` kept where `may_load` allows it. Empty where icons cannot
+/// be drawn, which leaves the text.
+fn parse_icons(obj: &Object<'_>, may_load: MayLoad<'_>) -> Vec<crate::gpui::Icon> {
    /// Frames an animated icon keeps, so one plugin cannot fill the icon store.
    const MAX_FRAMES: usize = 60;
    let Ok(Some(list)) = obj.get::<_, Option<Array<'_>>>("icons") else {
@@ -256,10 +297,29 @@ fn parse_icons(obj: &Object<'_>) -> Vec<crate::gpui::Icon> {
             .ok()
             .flatten()
             .map_or(100, |ms| ms.clamp(16.0, 10_000.0) as u32);
+         let uri = icon
+            .get::<_, Option<String>>("uri")
+            .ok()
+            .flatten()
+            .filter(|uri| may_load(uri))
+            .map(std::sync::Arc::from);
+         #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=64 px first"
+         )]
+         let radius = icon
+            .get::<_, Option<f64>>("radius")
+            .ok()
+            .flatten()
+            .filter(|radius| radius.is_finite())
+            .map_or(0, |radius| radius.clamp(0.0, 64.0) as u8);
          Some(crate::gpui::Icon {
             frames,
             frame_ms,
             color,
+            uri,
+            radius,
          })
       })
       .collect()
@@ -302,7 +362,7 @@ fn evaluate_accessories_in_ctx<'js>(
                if let Ok(on_resolve) =
                   Function::new(ctx.clone(), move |ctx: Ctx<'js>, resolved: Value<'js>| {
                      if accessories::is_current(mid, revision)
-                        && let Some(item) = parse_rendered(&resolved, prio)
+                        && let Some(item) = parse_rendered(&resolved, prio, NO_IMAGES, Some(mid))
                      {
                         accessories::add_resolved(mid, item, revision, || {
                            evaluate_sync_only(&ctx, mid)
@@ -315,7 +375,9 @@ fn evaluate_accessories_in_ctx<'js>(
             }
          },
          Ok(val) => {
-            if let Some(rendered) = parse_rendered(&val, acc.priority) {
+            if let Some(rendered) =
+               parse_rendered(&val, acc.priority, NO_IMAGES, Some(message_id))
+            {
                out.push(rendered);
             }
          },
@@ -346,7 +408,7 @@ fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAcces
    for acc in snapshot {
       if let Ok(val) = acc.render.call::<_, Value<'_>>((arg.clone(),)).catch(ctx)
          && !val.is_promise()
-         && let Some(rendered) = parse_rendered(&val, acc.priority)
+         && let Some(rendered) = parse_rendered(&val, acc.priority, NO_IMAGES, Some(message_id))
          && !out.contains(&rendered)
       {
          out.push(rendered);
@@ -399,9 +461,12 @@ fn evaluate_decorations_in_ctx<'js>(
          .catch(ctx)
       {
          Ok(val) => {
-            out.extend(parse_rendered(&val, decoration.priority).map(|rendered| {
+            // Member and message header rows draw only the SVG.
+            let web: MayLoad<'_> = &|uri| web_image(ctx, &decoration.plugin, uri);
+            let may_load = if place == Place::Channels { web } else { NO_IMAGES };
+            out.extend(parse_rendered(&val, decoration.priority, may_load, None).map(|rendered| {
                RenderedAccessory {
-                  end: decoration.end,
+                  side: decoration.side,
                   ..rendered
                }
             }));
@@ -440,9 +505,10 @@ fn evaluate_server_tooltips_in_ctx(ctx: &Ctx<'_>, guild_id: u64) -> Vec<Vec<crat
             continue;
          },
       };
+      let may_load = &|uri: &str| web_image(ctx, &tooltip.plugin, uri);
       let pieces = val.as_array().map_or_else(
          || {
-            parse_rendered(&val, tooltip.priority)
+            parse_rendered(&val, tooltip.priority, may_load, None)
                .map(|item| item.piece())
                .into_iter()
                .collect::<Vec<_>>()
@@ -451,7 +517,7 @@ fn evaluate_server_tooltips_in_ctx(ctx: &Ctx<'_>, guild_id: u64) -> Vec<Vec<crat
             list
                .iter::<Value<'_>>()
                .filter_map(Result::ok)
-               .filter_map(|item| parse_rendered(&item, tooltip.priority))
+               .filter_map(|item| parse_rendered(&item, tooltip.priority, may_load, None))
                .map(|item| item.piece())
                .collect::<Vec<_>>()
          },
@@ -490,7 +556,7 @@ fn add_server_tooltip<'js>(
          plugin: plugin.to_owned(),
          priority,
          render,
-         end: false,
+         side: Side::Start,
       });
       list.len()
    };
@@ -538,13 +604,17 @@ fn add_decoration<'js>(
 
    let render = options.get::<_, Function<'js>>("render")?;
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
-   let end = match options.get::<_, Option<String>>("side")?.as_deref() {
-      None | Some("start") => false,
-      Some("end") if place == Place::Channels => true,
+   let side = match options.get::<_, Option<String>>("side")?.as_deref() {
+      None | Some("start") => Side::Start,
+      Some("leading") if place == Place::Channels => Side::Leading,
+      Some("end") if place == Place::Channels => Side::End,
       Some(other) => {
          return Err(Exception::throw_type(
             ctx,
-            &format!("{}: side {other:?} is not \"start\" or \"end\"", api_name(place)),
+            &format!(
+               "{}: side {other:?} is not \"start\", \"leading\" or \"end\"",
+               api_name(place)
+            ),
          ));
       },
    };
@@ -560,7 +630,7 @@ fn add_decoration<'js>(
          plugin: plugin.to_owned(),
          priority,
          render,
-         end,
+         side,
       });
       list.len()
    };
@@ -1534,7 +1604,12 @@ fn hide<'js>(ctx: &Ctx<'js>, plugin: &str, id: &str) -> rquickjs::Result<Functio
    match id {
       "composer.gift" => hold_handle(ctx, plugin, Hold::HiddenGift),
       "dm.call" => hold_handle(ctx, plugin, Hold::HiddenCalls),
-      _ => noop_handle(ctx),
+      _ => {
+         let Some(row) = crate::composer::Row::named(id) else {
+            return noop_handle(ctx);
+         };
+         hold_handle(ctx, plugin, Hold::HiddenRow(row))
+      },
    }
 }
 
@@ -1713,6 +1788,7 @@ fn add_composer_button<'js>(
       id,
       label,
       tint,
+      background: None,
       icon,
    });
 
@@ -1757,7 +1833,7 @@ fn add_composer_button<'js>(
             if !live {
                return Ok(());
             }
-            let button = {
+            buttons::set(place, {
                let mut state = state.borrow_mut();
                if let Some(label) = label {
                   state.0 = label;
@@ -1774,10 +1850,10 @@ fn add_composer_button<'js>(
                   id,
                   label: state.0.clone(),
                   tint: state.1,
+                  background: None,
                   icon: state.2,
                }
-            };
-            buttons::set(place, button);
+            });
             Ok(())
          },
       )?,
@@ -1911,7 +1987,7 @@ fn view_spec(patch: &Object<'_>) -> crate::views::Spec {
       patch
          .get::<_, Value<'_>>(key)
          .ok()
-         .and_then(|value| parse_rendered(&value, 0))
+         .and_then(|value| parse_rendered(&value, 0, NO_IMAGES, None))
          .map_or_default(|rendered| vec![rendered.piece()])
    };
    crate::views::Spec {
@@ -2376,6 +2452,7 @@ fn notify<'js>(
       duration,
       pressable: on_press.is_some(),
       picture,
+      actions: Vec::new(),
    }) else {
       phoenix_ui_desktop::notify(&title, body.as_deref());
       return noop_handle(ctx);
@@ -2831,7 +2908,7 @@ pub fn intercept_send_body(
       if !hooked
          && !commanded
          && !phoenix_runtime::wasm_intercepts_sends()
-         && !phoenix_runtime::wasm_has_commands()
+         && !phoenix_runtime::wasm::commands::has_commands()
       {
          return RequestAction::Pass;
       }
@@ -2846,37 +2923,7 @@ pub fn intercept_send_body(
          return RequestAction::Pass;
       };
       let typed = match commands::typed(&original) {
-         Some((name, args)) => {
-            let js = ctx.map_or(Outcome::Unknown, |ctx| {
-               commands::run(ctx, name, args, channel_id)
-            });
-            match js {
-               Outcome::Unknown => {
-                  match phoenix_runtime::wasm_run_command(
-                     name,
-                     args,
-                     channel_id.parse().ok(),
-                     None,
-                  ) {
-                     Some(phoenix_runtime::CommandOutcome::Send(text)) if !text.is_empty() => {
-                        Outcome::Send(text)
-                     },
-                     Some(phoenix_runtime::CommandOutcome::Reply(reply)) => {
-                        if !reply.is_empty() {
-                           phoenix_runtime::toast(&reply);
-                        }
-                        Outcome::Nothing
-                     },
-                     Some(
-                        phoenix_runtime::CommandOutcome::None
-                        | phoenix_runtime::CommandOutcome::Send(_),
-                     ) => Outcome::Nothing,
-                     None => Outcome::Unknown,
-                  }
-               },
-               other => other,
-            }
-         },
+         Some((name, args)) => commands::run_any(ctx, name, Input::Typed(args), channel_id),
          None => Outcome::Unknown,
       };
       let value = match typed {
@@ -2908,7 +2955,11 @@ pub fn send_context<'js>(ctx: &Ctx<'js>, channel_id: &str) -> rquickjs::Result<O
    let argument = Object::new(ctx.clone())?;
    argument.set("channelId", channel_id)?;
    argument.set("currentUserId", Value::new_null(ctx.clone()))?;
-   argument.set("reply", Function::new(ctx.clone(), String::new)?)?;
+   // Desktop shows a wasm command's reply the same way.
+   argument.set(
+      "reply",
+      Function::new(ctx.clone(), |text: String| phoenix_runtime::toast(&text))?,
+   )?;
    Ok(argument)
 }
 

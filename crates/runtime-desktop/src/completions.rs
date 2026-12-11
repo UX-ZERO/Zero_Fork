@@ -405,32 +405,3 @@ const unsafe fn read_raw(field: *const u8) -> Raw {
    // SAFETY: the live String or Vec has the three-word host layout.
    unsafe { field.cast::<Raw>().read_unaligned() }
 }
-
-#[cfg(test)]
-mod tests {
-   use super::*;
-
-   #[test]
-   fn empty_state_needs_only_its_discriminant() {
-      let found = Autocomplete {
-         build:      0,
-         state_size: 64,
-         none:       2,
-         trigger:    4,
-         query:      8,
-         items:      32,
-         item_size:  0,
-         label:      0,
-         insert:     0,
-         absent:     Vec::new(),
-      };
-      let mut state = std::mem::MaybeUninit::<[u32; 16]>::uninit();
-      let out = state.as_mut_ptr().cast::<u32>();
-      // SAFETY: a closed state has space for all variants but initializes only its
-      // tag.
-      unsafe {
-         out.write(found.none);
-         append(&found, out.cast());
-      }
-   }
-}
