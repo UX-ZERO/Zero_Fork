@@ -752,7 +752,7 @@ fn window_proc<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
 /// `PlatformInput::KeyDown` as each platform's synthetic keystroke builds it:
 /// its tag, `keystroke.key` and `keystroke.key_char` as `(cap, ptr, len)`,
 /// the modifier bytes, and `is_held`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeyDown {
    pub tag:      u32,
    pub key:      usize,
@@ -766,7 +766,7 @@ pub struct KeyDown {
 
 /// The translated keyboard dispatcher, its owned `PlatformInput` destructor,
 /// and the key-down layout the locators matched.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeystrokeDispatch {
    pub dispatch:   usize,
    pub drop_event: usize,
