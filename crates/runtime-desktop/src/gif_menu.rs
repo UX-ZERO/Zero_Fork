@@ -5,12 +5,8 @@
 //! draws fill a small cache the press reads the picture and its size from.
 
 use std::{
+   collections::HashMap,
    ffi::c_void,
-   hash::{
-      DefaultHasher,
-      Hash,
-      Hasher,
-   },
    ptr,
    sync::{
       Arc,
@@ -43,7 +39,6 @@ use phoenix_sigs::locate::gif_menu::{
 };
 
 use crate::{
-   cache::BoundedCache,
    context_menu,
    gpui::{
       self,
@@ -89,8 +84,7 @@ static CLONE: OnceLock<CloneFn> = OnceLock::new();
 static ITEM: OnceLock<GifItem> = OnceLock::new();
 static ROWS: RwLock<Vec<Row>> = RwLock::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static SEEN: LazyLock<Mutex<BoundedCache<PickedGif>>> =
-   LazyLock::new(|| Mutex::new(BoundedCache::new(256)));
+static SEEN: LazyLock<Mutex<HashMap<Vec<u8>, PickedGif>>> = LazyLock::new(Mutex::default);
 
 static CLICK_VTBL: RcFnVtbl = RcFnVtbl {
    drop_in_place: drop_click as *const c_void,
@@ -104,6 +98,9 @@ static CLICK_VTBL: RcFnVtbl = RcFnVtbl {
 
 /// The longest url or picture address read off a GIF.
 const MAX_TEXT: usize = 8 * 1024;
+/// The most GIFs [`SEEN`] holds before starting over. The picker clones each
+/// GIF it draws every frame, so the ones on screen come straight back.
+const MAX_SEEN: usize = 256;
 
 /// Locates and hooks the GIF picker's menu builder, and the GIF clone that
 /// fills [`SEEN`].
@@ -174,7 +171,7 @@ fn install_item(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 
 /// Registers a row while the menu and its host allocator are available.
 pub fn added(action: &WasmGifAction) -> Result<(), UiRefusal> {
-   if BUILD.get().is_none() || !gpui::supports_rc() {
+   if BUILD.get().is_none() || !gpui::located() {
       return Err(UiRefusal::NotFoundInThisBuild);
    }
    let icon = match &action.row.icon {
@@ -262,12 +259,6 @@ fn append(menu: &Menu, out: *mut u8, url: &str) {
    }
 }
 
-fn url_key(url: &[u8]) -> u64 {
-   let mut hasher = DefaultHasher::new();
-   url.hash(&mut hasher);
-   hasher.finish()
-}
-
 unsafe extern "C" fn drop_click(data: *mut *mut Click) {
    // SAFETY: the last GPUI Rc drops the Box transferred to it in append.
    drop(unsafe { Box::from_raw(data.read()) });
@@ -286,7 +277,15 @@ unsafe extern "C" fn pressed(
    // so it closes first through Discord's own Ctrl+G (`nav::GifPicker`),
    // which toggles it; Escape only leaves its current page.
    // SAFETY: a menu click listener, with GPUI's live window and app.
-   if !unsafe { crate::gpui_shortcuts::press(window, app, b"g") } {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   let closed = unsafe { crate::gpui_shortcuts::press(window, app, b"g") };
+   // No GPUI shortcut hook on arm64 Linux and Windows, so the picker stays.
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   let closed = {
+      let _ = (window, app);
+      false
+   };
+   if !closed {
       phoenix_runtime::wasm_gif_press(action, gif);
       return;
    }
@@ -305,8 +304,7 @@ fn picked(url: &str) -> PickedGif {
    SEEN
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .get(url_key(url.as_bytes()))
-      .filter(|gif| gif.url == url)
+      .get(url.as_bytes())
       .cloned()
       .unwrap_or_else(|| {
          PickedGif {
@@ -341,10 +339,12 @@ unsafe fn remember(layout: &GifItem, item: *const u8) {
    let Some(url) = (unsafe { bytes_at(item.add(layout.url)) }) else {
       return;
    };
-   let key = url_key(url);
    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-   if seen.get(key).is_some_and(|seen| seen.url.as_bytes() == url) {
+   if seen.contains_key(url) {
       return;
+   }
+   if seen.len() >= MAX_SEEN {
+      seen.clear();
    }
    // SAFETY: as above; `gif_src` is an animated GIF where `src` may be a video.
    let (src, width, height) = unsafe {
@@ -354,7 +354,7 @@ unsafe fn remember(layout: &GifItem, item: *const u8) {
          item.add(layout.height).cast::<u32>().read_unaligned(),
       )
    };
-   seen.insert(key, PickedGif {
+   seen.insert(url.to_vec(), PickedGif {
       url: String::from_utf8_lossy(url).into_owned(),
       src,
       width,

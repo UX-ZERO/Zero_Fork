@@ -48,6 +48,8 @@ pub struct ThemeFile {
    pub name:        String,
    pub description: Option<String>,
    pub author:      Option<String>,
+   /// Whether it gives settings with `@param` tags.
+   pub settings:    bool,
 }
 
 /// `*.theme.css` and `*.theme.json` files in `dir`, named by their metadata.
@@ -61,11 +63,15 @@ pub fn list(dir: &Path) -> Vec<ThemeFile> {
             name:        entry.meta.name,
             description: entry.meta.description,
             author:      entry.meta.author,
+            settings:    !entry.meta.params.is_empty(),
          }
       })
       .collect()
 }
 
+/// Opens `dir` in the file manager. It waits for the opener, which exits once
+/// the file manager starts, so the opener is reaped instead of staying a
+/// zombie until Discord exits; every caller runs it on its own thread.
 pub fn open_dir(dir: &Path) {
    let _ = std::fs::create_dir_all(dir);
    let opener = if cfg!(windows) {
@@ -77,5 +83,5 @@ pub fn open_dir(dir: &Path) {
    };
    let _ = std::process::Command::new(opener)
       .arg(PathBuf::from(dir))
-      .spawn();
+      .status();
 }

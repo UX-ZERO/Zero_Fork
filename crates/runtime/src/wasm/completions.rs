@@ -1,10 +1,5 @@
 //! `ui.add-completions`: plugins' rows in the message box's `:` autocomplete.
 
-use std::sync::atomic::{
-   AtomicU64,
-   Ordering,
-};
-
 use wasmtime::component::Resource;
 
 use crate::{
@@ -13,7 +8,10 @@ use crate::{
    wasm::{
       Guest,
       bindings::sunbird::plugin::ui,
-      imports::refusal,
+      imports::{
+         next_id,
+         refusal,
+      },
    },
 };
 
@@ -40,7 +38,6 @@ impl Guest {
       &mut self,
       rows: Vec<ui::Completion>,
    ) -> Result<Resource<Completions>, ui::UiError> {
-      static NEXT: AtomicU64 = AtomicU64::new(1);
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       if rows.is_empty()
          || rows.len() > 1024
@@ -50,7 +47,7 @@ impl Guest {
       {
          return Err(ui::UiError::Refused);
       }
-      let id = NEXT.fetch_add(1, Ordering::Relaxed);
+      let id = next_id();
       let completions = WasmCompletions {
          id,
          plugin: self.plugin.name.clone(),
