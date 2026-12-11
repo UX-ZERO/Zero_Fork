@@ -33,7 +33,7 @@ interface Listed {
 // One line per plugin from crates/plugin-pack.
 interface Packed {
   name: string;
-  manifest: { description: string; warning?: string; unlisted?: boolean; platform?: Phoenix.Manifest['platform'] };
+  manifest: { description: string; version?: string; warning?: string; unlisted?: boolean; platform?: Phoenix.Manifest['platform'] };
 }
 
 // web/discord.json's `loaders`, a Discord build that this Sunbird no longer runs on mapped to the last release
@@ -108,6 +108,7 @@ const bannerManifest = (source: string): Packed['manifest'] => {
   }
   return {
     description: fields.get('description') ?? '',
+    version: fields.get('version'),
     warning: fields.get('warning'),
     unlisted: fields.has('unlisted'),
     platform: fields.get('platform')?.split(',').map((target) => target.trim()) as Phoenix.Manifest['platform'],
@@ -147,6 +148,8 @@ const wasmManifest = (bytes: Buffer): Packed['manifest'] | undefined => {
 
 const index: Listed[] = [];
 const wasm: string[] = [];
+// Each plugin's version, which crates/runtime/src/update.rs compares to decide whether it updates.
+const versions: Record<string, string> = {};
 for (const name of readdirSync(`${root}plugins`).sort()) {
   const entry = `${root}plugins/${name}/src/index.ts`;
   if (!existsSync(entry) || (only.length > 0 && !only.includes(name))) continue;
@@ -156,6 +159,7 @@ for (const name of readdirSync(`${root}plugins`).sort()) {
   const r = spawnSync(esbuild, [entry, '--bundle', '--format=iife', '--target=es2023', '--log-level=warning', `--banner:js=${banner(manifest)}`, `--outfile=${out}${name}.js`],
     { stdio: 'inherit' });
   if (r.status !== 0) process.exit(r.status ?? 1);
+  versions[name] = manifest.version;
   index.push({
     name,
     description: manifest.description,
@@ -221,6 +225,7 @@ for (const { name, url, sha256 } of externals) {
   if (manifest.unlisted && !dev) continue;
   writeFileSync(`${out}${name}.${isWasm ? 'wasm' : 'js'}`, bytes);
   if (isWasm) wasm.push(name);
+  if (manifest.version) versions[name] = manifest.version;
   index.push({
     name,
     description: manifest.description,
@@ -245,6 +250,7 @@ if (crates.length > 0) {
     const { name, manifest }: Packed = JSON.parse(line);
     if (manifest.unlisted && !dev) continue;
     wasm.push(name);
+    if (manifest.version) versions[name] = manifest.version;
     index.push({
       name,
       description: manifest.description,
@@ -304,9 +310,11 @@ if (existsSync(so)) {
   // Last, and keyed by platform rather than file name: older launchers take the first `"loader"` and every
   // `"<loader file>": <crc>` line of this file, so the map must never repeat either.
   const discord_loaders = discordLoaders();
+  const plugin_versions = Object.fromEntries(Object.entries(versions).sort(([a], [b]) => a.localeCompare(b)));
   writeFileSync(
     fileURLToPath(new URL('../version.json', import.meta.url)),
-    JSON.stringify({ loader, loader_crcs, launcher_crcs, plugins, wasm_plugins, discord_loaders }, null, 2) + '\n',
+    JSON.stringify({ loader, loader_crcs, launcher_crcs, plugins, wasm_plugins, plugin_versions, discord_loaders }, null, 2)
+      + '\n',
   );
 } else {
   console.log('no libphoenix-android-arm64.so, leaving web/version.json as it is');

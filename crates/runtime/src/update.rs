@@ -345,6 +345,9 @@ pub(crate) struct Site {
    plugins:       BTreeMap<String, u32>,
    #[serde(default)]
    wasm_plugins:  BTreeMap<String, u32>,
+   /// Each plugin's `version`, which decides whether it updates.
+   #[serde(default)]
+   plugin_versions: BTreeMap<String, String>,
    /// Discord builds this loader no longer runs on, and the older release
    /// the launchers install for each (`web/tools/bundle-plugins.ts`).
    #[serde(default)]
@@ -388,7 +391,8 @@ pub struct Update {
    pub loader:      Option<String>,
    /// Expected CRC-32 for each loader binary listed in `version.json`.
    pub loader_crcs: BTreeMap<String, u32>,
-   /// Installed plugins whose code differs from the site's.
+   /// Installed plugins the site has a newer version of, or other code for
+   /// when either side has no version [`newer_version`] reads.
    pub plugins:     Vec<String>,
    /// Expected CRC-32 for each plugin in [`Self::plugins`].
    pub plugin_crcs: BTreeMap<String, u32>,
@@ -684,6 +688,12 @@ fn query() -> Result<Option<Update>, String> {
       if crate::code_crc(&plugin.name).is_none_or(|running| running == crc) {
          continue;
       }
+      if let Some(listed) = site.plugin_versions.get(&plugin.name)
+         && let Some(running) = plugin.header.version.as_deref()
+         && newer_version(listed, running) == Some(false)
+      {
+         continue;
+      }
       if screen && needs_newer_loader(&plugin.name, component.is_some(), crc) {
          continue;
       }
@@ -717,6 +727,26 @@ fn query() -> Result<Option<Update>, String> {
       .clone_from(&update);
    crate::refresh_settings();
    Ok(update)
+}
+
+/// Older manifests also use a leading v or omit trailing zero components.
+fn plugin_version(version: &str) -> Option<semver::Version> {
+   let version = version.trim();
+   let version = version.strip_prefix('v').unwrap_or(version);
+   semver::Version::parse(version).ok().or_else(|| {
+      if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+         return None;
+      }
+      let suffix = if version.contains('.') { ".0" } else { ".0.0" };
+      semver::Version::parse(&format!("{version}{suffix}")).ok()
+   })
+}
+
+/// Unparseable versions leave legacy site and repository updates to the CRC.
+pub(crate) fn newer_version(listed: &str, running: &str) -> Option<bool> {
+   let listed = plugin_version(listed)?;
+   let running = plugin_version(running)?;
+   Some(listed.cmp_precedence(&running).is_gt())
 }
 
 /// Whether the site's copy of plugin `name` declares a `min-sunbird` newer
@@ -1339,6 +1369,25 @@ pub fn adopt_staged(home: &Path, plugins: &Path) {
 
 #[cfg(test)]
 mod tests {
+   #[test]
+   fn compares_plugin_versions() {
+      use super::newer_version;
+      assert_eq!(newer_version("1.2.1", "1.2.0"), Some(true));
+      assert_eq!(newer_version("1.10.0", "1.9.3"), Some(true));
+      assert_eq!(newer_version("1.2", "1.2.0"), Some(false));
+      assert_eq!(newer_version("v2.0.0", "1.9"), Some(true));
+      assert_eq!(newer_version("1.2.0", "1.3.0"), Some(false));
+      assert_eq!(newer_version("2", "2.0.0"), Some(false));
+      assert_eq!(newer_version("1.2.0-beta", "1.1.0"), Some(true));
+      assert_eq!(newer_version("1.2.0-rc.10", "1.2.0-rc.2"), Some(true));
+      assert_eq!(newer_version("1.2.0-rc.1", "1.2.0"), Some(false));
+      assert_eq!(newer_version("1.2.0", "1.2.0-rc.1"), Some(true));
+      assert_eq!(newer_version("1.2.0+build.2", "1.2.0+build.1"), Some(false));
+      assert_eq!(newer_version("1.02.0", "1.1.0"), None);
+      assert_eq!(newer_version("1.2.3.4", "1.2.3"), None);
+      assert_eq!(newer_version("1.2.0", ""), None);
+   }
+
    use std::sync::atomic::{
       AtomicUsize,
       Ordering,
