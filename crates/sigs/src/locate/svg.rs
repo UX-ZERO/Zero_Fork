@@ -49,7 +49,9 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
       .collect::<Vec<_>>();
    draws.dedup_by_key(|(func, _)| func.start);
    let (func, load) = one("bundled SVG draw", &draws)?;
-   let steps = func.steps();
+   // macOS arm64 sets up a call's return slot and arguments in outlined stubs,
+   // so a stub can be the first call after the path load.
+   let steps = func.flat_steps();
    let at = steps
       .iter()
       .position(|step| step.at == load)
@@ -66,12 +68,18 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
       .ok_or("svg() call not found")?;
    let after = (at..steps.len()).filter_map(callee).collect::<Vec<_>>();
    let path = *after.first().ok_or("Svg::path call not found")?;
+   if [new, path]
+      .into_iter()
+      .any(|builder| ix.outlined(builder, 12).is_some())
+   {
+      return Err(format!("Svg builders resolved to an outlined stub: {new:#x}, {path:#x}"));
+   }
    let style_box = after
       .iter()
       .skip(1)
       .take(SETTERS)
       .find_map(|&setter| {
-         ix.func(setter).ok()?.head(HEAD).iter().find_map(|step| {
+         ix.func(setter).ok()?.flat_steps().iter().take(HEAD).find_map(|step| {
             match step.op {
                Op::Load {
                   base,
