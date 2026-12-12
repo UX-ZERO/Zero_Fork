@@ -120,16 +120,12 @@ for which in pin previous; do
       continue
    fi
    echo "checking ${exe#"$work/app/files/"}"
-   if ! "$sigscan" "$exe" check; then
+   [ -z "$events" ] || mkdir -p "$events"
+   if ! "$sigscan" "$exe" check ${events:+"$events/$version"}; then
       echo "::endgroup::"
       echo "::error::$platform $which $version: a locator missed"
       missed=1
       continue
-   fi
-   if [ -n "$events" ]; then
-      mkdir -p "$events"
-      "$sigscan" "$exe" events >"$events/$version.events"
-      "$sigscan" "$exe" commands >"$events/$version.commands"
    fi
    echo "::endgroup::"
 done

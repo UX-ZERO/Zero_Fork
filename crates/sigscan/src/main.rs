@@ -10,9 +10,10 @@
 //! - `scan <pattern>`: where a byte pattern like `48 8D ?? 05` matches in code.
 //! - `refs <addr> [end]`: the code and pointers that reference `addr`, or any
 //!   of `addr..end`.
-//! - `check`: runs every locator the runtime uses on this file's platform and
-//!   exits 1 if any misses, so a new Discord build can be vetted before
-//!   shipping against it.
+//! - `check [out]`: runs every locator the runtime uses on this file's platform
+//!   and exits 1 if any misses, so a new Discord build can be vetted before
+//!   shipping against it. With `out`, it also writes `events` to `out.events`
+//!   and, on desktop builds, `commands` to `out.commands`.
 //! - `dis <addr> [count]`: the bounds of the function holding `addr`, and
 //!   `count` instructions from `addr` to that function's end.
 //! - `colors`: a mobile library's color tables for `scripts/mobile-colors.py`.
@@ -25,6 +26,10 @@ use std::{
    collections::HashMap,
    env,
    fs,
+   io::{
+      self,
+      Write,
+   },
 };
 
 use misstep::{
@@ -66,9 +71,9 @@ use phoenix_sigs::{
 use phoenix_themes::mobile::SlotMap;
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
-                     main.jsbundle> [check | events | commands | strings <text> | refs <addr> \
-                     [end] | dis <addr> [count] | explain <addr> | ops <addr> [count] | source \
-                     <path suffix> | colors]";
+                     main.jsbundle> [check [out] | events | commands | strings <text> | refs \
+                     <addr> [end] | dis <addr> [count] | explain <addr> | ops <addr> [count] | \
+                     source <path suffix> | colors]";
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
@@ -99,20 +104,14 @@ fn main() -> misstep::Result<()> {
    };
    match args.get(1).map(String::as_str) {
       None => dump(image, isa_of(image, parsed.machine())),
-      Some("events") => events(image),
-      Some("commands") => commands(&Index::new(image, isa_of(image, parsed.machine()))),
-      Some("check") => {
-         let macho = matches!(parsed, BinaryFile::MachO(_));
-         let family = if parsed.machine() == Machine::X86_64
-            || parsed.machine() == Machine::Aarch64 && !image.find_data(DESKTOP_GATE).is_empty()
-         {
-            Family::Desktop
-         } else {
-            Family::Mobile
-         };
-         let ix = Index::new(image, isa_of(image, parsed.machine()));
-         check(image, &ix, family, parsed.machine(), macho)
+      Some("events") => events(image, &mut io::stdout().lock()),
+      Some("commands") => {
+         commands(
+            &Index::new(image, isa_of(image, parsed.machine())),
+            &mut io::stdout().lock(),
+         )
       },
+      Some("check") => check_build(&parsed, args.get(2).map(String::as_str)),
       Some("ops") => {
          let ix = Index::new(image, isa_of(image, parsed.machine()));
          let at = addr(2)?;
@@ -659,18 +658,52 @@ fn ops(image: &Image<'_>, ix: &Index<'_>, at: usize, count: usize) {
    }
 }
 
-/// Prints the gateway registry's event names, one per line, for
-/// `plugin-harness`.
-fn events(image: &Image<'_>) -> misstep::Result<()> {
-   for (_, entry) in GatewayRegistry::locate(image)?.iter() {
-      println!("{}", entry.name);
+/// Runs [`check`], then with `out` writes `events` to `out.events` and, on
+/// desktop builds, `commands` to `out.commands` from the same index.
+fn check_build(parsed: &BinaryFile<'_>, out: Option<&str>) -> misstep::Result<()> {
+   let image = parsed.image();
+   let machine = parsed.machine();
+   let family = if machine == Machine::X86_64
+      || machine == Machine::Aarch64 && !image.find_data(DESKTOP_GATE).is_empty()
+   {
+      Family::Desktop
+   } else {
+      Family::Mobile
+   };
+   let ix = Index::new(image, isa_of(image, machine));
+   check(
+      image,
+      &ix,
+      family,
+      machine,
+      matches!(parsed, BinaryFile::MachO(_)),
+   )?;
+   let Some(out) = out else {
+      return Ok(());
+   };
+   let mut buffer = Vec::new();
+   events(image, &mut buffer)?;
+   fs::write(format!("{out}.events"), &buffer)?;
+   if family == Family::Desktop {
+      buffer.clear();
+      commands(&ix, &mut buffer)?;
+      fs::write(format!("{out}.commands"), &buffer)?;
    }
    Ok(())
 }
 
-fn commands(ix: &Index<'_>) -> misstep::Result<()> {
+/// Prints the gateway registry's event names, one per line, for
+/// `plugin-harness`.
+fn events(image: &Image<'_>, out: &mut impl Write) -> misstep::Result<()> {
+   for (_, entry) in GatewayRegistry::locate(image)?.iter() {
+      writeln!(out, "{}", entry.name)?;
+   }
+   Ok(())
+}
+
+fn commands(ix: &Index<'_>, out: &mut impl Write) -> misstep::Result<()> {
    for name in locate::commands::names(ix).map_err(misstep::Report::msg)? {
-      println!("{name}");
+      writeln!(out, "{name}")?;
    }
    Ok(())
 }

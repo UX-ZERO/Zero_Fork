@@ -132,9 +132,8 @@ let
             ''
               unzip -p "$apk" lib/${dir}/libapp.so > host.so || true
               [ -s host.so ] || unzip -p "$apk" lib/${dir}/liblibdiscord_wasm_host.so > host.so
-              ${lib.getExe' sigscan "sigscan"} host.so check
               mkdir "$out"
-              ${lib.getExe' sigscan "sigscan"} host.so events > "$out/${toString pins.android.versionCode}.events"
+              ${lib.getExe' sigscan "sigscan"} host.so check "$out/${toString pins.android.versionCode}"
             ''
         )
       )
