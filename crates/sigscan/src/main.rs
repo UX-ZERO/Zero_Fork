@@ -568,10 +568,6 @@ fn check(
                .map(|dismiss| format!("{dismiss:x?}")),
          );
          report(
-            "message json",
-            locate::message::message_writer(ix).map(|found| format!("{found:x?}")),
-         );
-         report(
             "access enforced",
             phoenix_sigs::locate::access_enforced(ix).map(|func| at(func.start)),
          );

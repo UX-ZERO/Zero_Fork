@@ -211,34 +211,6 @@ let
     ''}
   '';
 
-  # web/external.json pins each release's external.json, which pins its plugin files.
-  downloads = pkgs.linkFarm "sunbird-external-plugins" (
-    lib.concatMap (
-      {
-        repo,
-        tag,
-        sha256,
-      }:
-      let
-        assets = "github.com/${repo}/releases/download/${tag}/";
-        list = builtins.fetchurl {
-          url = "https://${assets}external.json";
-          inherit sha256;
-        };
-      in
-      [
-        {
-          name = "${assets}external.json";
-          path = list;
-        }
-      ]
-      ++ map (plugin: {
-        name = lib.removePrefix "https://" plugin.url;
-        path = pkgs.fetchurl { inherit (plugin) url sha256; };
-      }) (lib.importJSON list)
-    ) (lib.importJSON ../web/external.json)
-  );
-
   # web/discord.json's `loaders`, unpacked like scripts/old-loaders.sh does from each release's
   # site.tar.gz, whose sha256 the map pins.
   loaders =
@@ -268,7 +240,7 @@ let
       "mkdir $out\n" + lib.concatStrings (lib.mapAttrsToList unpack releases)
     );
 
-  site = packages.plugins.override { inherit natives downloads loaders; };
+  site = packages.plugins.override { inherit natives loaders; };
 in
 pkgs.runCommand "sunbird-site${lib.optionalString prerelease "-prerelease"}"
   {
@@ -277,7 +249,6 @@ pkgs.runCommand "sunbird-site${lib.optionalString prerelease "-prerelease"}"
       inherit
         parts
         natives
-        downloads
         loaders
         site
         ;

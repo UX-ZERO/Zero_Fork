@@ -493,7 +493,6 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("channels", || channels::install(&image, &ix));
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
-      feature("message", || message::install(&ix));
    } else {
       #[cfg(arm64_desktop)]
       feature("headers", || headers::arm64::install(&image, &ix));
@@ -579,8 +578,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       });
       feature("pending_delete", || pending_delete::install(&image, &ix));
    }
-   #[cfg(arm64_desktop)]
-   feature("message_writer", || message::writer::install(&ix));
+   feature("message", || message::install(&ix));
    health::log_summary();
    located::save();
    // The indexes are tens of MB and nothing reads them after startup.
