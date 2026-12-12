@@ -32,6 +32,13 @@ use crate::{
    },
    layout,
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       clear_winner,
       selectable::holders,
       x86_memory,
@@ -58,6 +65,29 @@ pub struct TextFields {
    pub text_area_new:       usize,
    pub text_area_into_any:  usize,
    pub layout:              FieldLayout,
+}
+
+impl TextFields {
+   /// `self`, once each function the runtime calls still takes what it
+   /// passes.
+   fn checked(self, ix: &Index<'_>) -> Found<Self> {
+      let set_value = match self.set_value_arg {
+         ValueArg::Borrowed => Abi::plain(&[Ptr, Ptr, Ptr, Ptr]),
+         ValueArg::Windowless => Abi::plain(&[Ptr, Ptr, Ptr]),
+         ValueArg::Promoted => Abi::plain(&[Ptr, Ptr, Scalar, Ptr, Ptr]),
+      };
+      Abi::sret(&[Ptr, Ptr]).check(ix, "cx.new(single line)", self.cx_new_single)?;
+      Abi::sret(&[Ptr, Ptr]).check(ix, "cx.new(multiline)", self.cx_new_multiline)?;
+      Abi::plain(&[Ptr, Scalar, Scalar]).check(ix, "EntityMap::get", self.entity_map_get)?;
+      Abi::sret(&[Ptr]).check(ix, "Entity::downgrade", self.entity_downgrade)?;
+      Abi::sret(&[Ptr, Ptr]).check(ix, "text get", self.text_get)?;
+      set_value.check(ix, "FieldState::set_value", self.set_value)?;
+      Abi::sret(&[Ptr]).check(ix, "TextInput::new", self.text_input_new)?;
+      Abi::sret(&[Ptr]).check(ix, "TextInput::into_any", self.text_input_into_any)?;
+      Abi::sret(&[Ptr]).check(ix, "TextArea::new", self.text_area_new)?;
+      Abi::sret(&[Ptr]).check(ix, "TextArea::into_any", self.text_area_into_any)?;
+      Ok(self)
+   }
 }
 
 /// How `FieldState::set_value` takes the `&String` it sets.
@@ -195,7 +225,7 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
       .filter(|&rows| zeroed.contains(&(rows + 2)) && rows + 4 <= text_area_size)
       .collect::<Vec<_>>();
 
-   Ok(TextFields {
+   TextFields {
       cx_new_single: single.func,
       cx_new_multiline: multi.func,
       entity_map_get,
@@ -221,7 +251,8 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
          app_entities,
          weak_ptr: single.weak_ptr,
       },
-   })
+   }
+   .checked(ix)
 }
 
 /// `FieldState::new(out, a, b)` and `new_multiline`, thunks forwarding to

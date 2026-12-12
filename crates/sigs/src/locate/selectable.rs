@@ -34,6 +34,13 @@ use crate::{
       },
    },
    layout,
+   locate::abi::{
+      Abi,
+      Arg::{
+         Ptr,
+         Scalar,
+      },
+   },
 };
 
 const TYPE_NAME: &[u8] = b"mana_gpui::components::selectable::SelectableText";
@@ -178,6 +185,8 @@ pub fn selectable(ix: &Index<'_>) -> Found<Selectable> {
       .ok_or("no Location in selectable.rs")?
       .file
       .slot;
+   Abi::plain(&[Ptr, Ptr, Scalar]).check(ix, "SelectableText::into_any", into_any.start)?;
+   Abi::plain(&[Ptr, Ptr, Ptr]).check(ix, "SelectableRegion::new", region_new.start)?;
    Ok(Selectable {
       text_into_any: into_any.start,
       text,

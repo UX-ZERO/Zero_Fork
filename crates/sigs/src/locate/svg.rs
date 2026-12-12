@@ -8,6 +8,13 @@ use crate::{
       Op,
       flow,
    },
+   locate::abi::{
+      Abi,
+      Arg::{
+         Ptr,
+         Scalar,
+      },
+   },
    one,
 };
 
@@ -122,6 +129,9 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
       })
       .filter(|&size| style_box + 8 <= size && size < 0x1000)
       .ok_or("Svg size not found")?;
+   Abi::sret(&[Ptr]).check(ix, "Svg::new", new)?;
+   Abi::sret(&[Ptr, Ptr, Scalar]).check(ix, "Svg::path", path)?;
+   Abi::sret(&[Ptr]).check(ix, "Svg::into_any", into_any)?;
    Ok(SvgBuilders {
       new,
       path,

@@ -19,6 +19,13 @@ use crate::{
       },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       arg_offset,
       copies,
       regs_of,
@@ -237,6 +244,9 @@ pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
           {entry:#x}+{entry_size:#x}"
       ));
    }
+   Abi::plain(&[Ptr, Ptr]).check(ix, "GIF menu build", build)?;
+   Abi::plain(&[Ptr, Ptr, Scalar, Ptr]).check(ix, "MenuItem::new", item_new)?;
+   Abi::plain(&[Ptr, Ptr, Ptr]).check(ix, "MenuItem::with_icon", with_icon)?;
    Ok(GifMenu {
       build,
       item_new,

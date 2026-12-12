@@ -19,6 +19,10 @@ use crate::{
       flow,
    },
    locate::{
+      abi::{
+         Abi,
+         Arg,
+      },
       channel,
       gpui,
       gpui_layout,
@@ -67,6 +71,9 @@ pub enum IdArg {
 
 const TYPE_NAME: &[u8] = b"mana_gpui::components::clickable::Clickable";
 
+/// `into_any(out, clickable) -> out`.
+const INTO_ANY: Abi = Abi::sret(&[Arg::Ptr]);
+
 /// The channel toolbar's button builder makes a `Clickable` and sets its
 /// tooltip placement with struct update syntax right after:
 ///
@@ -96,9 +103,16 @@ pub fn clickable(ix: &Index<'_>) -> Found<Clickable> {
    let new_func = ix.func(new)?;
    let (inner, inner_size) = inner_block(ix, &new_func)
       .ok_or_else(|| format!("Clickable::new {new:#x} copies no inner Div"))?;
+   let id = id_arg(ix, &new_func)?;
+   let args: &[Arg] = match id {
+      IdArg::Str => &[Arg::Ptr, Arg::Scalar, Arg::Ptr],
+      IdArg::Element(_) => &[Arg::Ptr, Arg::Ptr],
+   };
+   Abi::sret(args).check(ix, "Clickable::new", new)?;
+   INTO_ANY.check(ix, "Clickable::into_any", into_any)?;
    Ok(Clickable {
       new,
-      id: id_arg(ix, &new_func)?,
+      id,
       into_any,
       size,
       inner,
