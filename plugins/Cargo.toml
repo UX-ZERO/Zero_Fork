@@ -29,6 +29,7 @@ members  = [
   "member-count",
   "message-latency",
   "more-quick-reactions",
+  "more-slash-commands",
   "native-titlebar",
   "new-guild-settings",
   "no-accidental-calls",
