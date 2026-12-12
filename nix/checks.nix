@@ -280,6 +280,15 @@ androidChecks
     }
   );
 
+  windows-harness = craneStable.buildPackage (
+    windowsTest
+    // {
+      cargoArtifacts = windowsTestDeps;
+      cargoExtraArgs = "--locked -p plugin-harness";
+      doCheck = false;
+    }
+  );
+
   windows-build = craneStable.buildPackage (
     windowsTest
     // {
