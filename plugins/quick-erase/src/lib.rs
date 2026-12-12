@@ -55,7 +55,7 @@ const DEFAULT_COUNT: usize = 100;
 const MAX_COUNT_F64: f64 = 15000.0;
 const PAGE_SIZE: usize = 100;
 const SCAN_DELAY_MS: u32 = 250;
-const DELETE_DELAY_MS: u32 = 550;
+const DELETE_DELAY_MS: u32 = 600;
 const RATE_LIMIT_RETRY_DELAY_MS: u32 = 7000;
 const MAX_RATE_LIMIT_RETRIES: usize = 10;
 
@@ -146,9 +146,9 @@ fn configured_count() -> usize {
 fn header_component(running: bool) -> Component {
     Component::Button(Button {
         label: if running {
-            "Stop Quick Erase Za Hando".to_owned()
+            "Stop Quick Erase".to_owned()
         } else {
-            "Quick Erase Za Hando".to_owned()
+            "Quick Erase".to_owned()
         },
         icon: Some(Icon::Mana("Trash".to_owned())),
         style: ButtonStyle::Icon,
@@ -271,7 +271,7 @@ fn show_dialog(
 
     open_ui_dialog(
         &Dialog {
-            title: "Quick Erase Za Hando".to_owned(),
+            title: "Quick Erase".to_owned(),
             subtitle: Some(format!("Chat ID: {channel_id}")),
             size: DialogSize::Medium,
         },
@@ -284,7 +284,7 @@ fn show_dialog(
 fn handle_header_press(place: Place) {
     if BUSY.get() {
         CANCELLED.set(true);
-        toast("Quick Erase Za Hando will stop after the current request.");
+        toast("Quick Erase will stop after the current request.");
         return;
     }
 
@@ -654,7 +654,7 @@ async fn start_selected(mode: EraseMode) {
 
     CANCELLED.set(false);
     update_header_button(true);
-    toast("Quick Erase Za Hando: scanning your messages...");
+    toast("Quick Erase: scanning your messages...");
 
     let result = erase_messages(
         channel_id,
