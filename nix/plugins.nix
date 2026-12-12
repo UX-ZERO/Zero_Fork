@@ -39,7 +39,8 @@ stdenv.mkDerivation {
     root = ../.;
     fileset = lib.fileset.unions [
       ../Cargo.toml
-      ../crates
+      ../crates/sdk
+      ../crates/sdk-macros
       ../plugins
       ../wit
       ../web/plugins/platform-indicators
