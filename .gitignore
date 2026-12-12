@@ -99,7 +99,6 @@
 
 !web/
 !web/discord.json
-!web/external.json
 !web/tools/
 !web/tools/*.ts
 !web/plugins/
