@@ -27,6 +27,13 @@ use crate::{
          Val,
       },
    },
+   locate::abi::{
+      Abi,
+      Arg::{
+         Ptr,
+         Scalar,
+      },
+   },
 };
 
 /// Drop glue and clone thunks run this short. The builders run 88 bytes
@@ -480,6 +487,26 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       _ => None,
    };
 
+   Abi::sret(&[Ptr]).check(ix, "Div::new", div_new)?;
+   Abi::sret(&[Ptr]).check(ix, "Div::flex", div_flex)?;
+   Abi::sret(&[Ptr]).check(ix, "Div::flex_col", div_flex_col)?;
+   Abi::plain(&[Ptr]).check(ix, "Div::style_mut", div_style_mut)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Div::child<Div>", div_child_div)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Div::child<Button>", div_child_button)?;
+   Abi::sret(&[Ptr]).check(ix, "Div::into_any", div_into_any)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "text block", text_block)?;
+   Abi::sret(&[Ptr, Scalar, Scalar]).check(ix, "Switch::new", switch_new)?;
+   Abi::sret(&[Ptr]).check(ix, "Switch into Div", switch_into_div)?;
+   Abi::sret(&[Ptr, Scalar, Ptr]).check(ix, "Button::new", button_new)?;
+   Abi::sret(&[Ptr, Ptr, Ptr]).check(ix, "action row", action_row)?;
+   Abi::plain(&[Scalar, Scalar]).check(ix, "alloc_or_oom", alloc_or_oom)?;
+   if let Some(func) = div_push_any {
+      Abi::plain(&[Ptr, Ptr]).check(ix, "Vec<AnyElement>::push", func)?;
+   }
+   if let Some(func) = str_into_any {
+      Abi::sret(&[Ptr]).check(ix, "SharedString::into_any", func)?;
+   }
+
    Ok(Gpui {
       caller_loc,
       div_new,
@@ -752,7 +779,7 @@ fn window_proc<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
 /// `PlatformInput::KeyDown` as each platform's synthetic keystroke builds it:
 /// its tag, `keystroke.key` and `keystroke.key_char` as `(cap, ptr, len)`,
 /// the modifier bytes, and `is_held`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeyDown {
    pub tag:      u32,
    pub key:      usize,
@@ -766,7 +793,7 @@ pub struct KeyDown {
 
 /// The translated keyboard dispatcher, its owned `PlatformInput` destructor,
 /// and the key-down layout the locators matched.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeystrokeDispatch {
    pub dispatch:   usize,
    pub drop_event: usize,

@@ -30,6 +30,13 @@ use crate::{
    },
    layout,
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       arg_offset,
       clears,
       copies,
@@ -706,6 +713,12 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    if overflows || layout.size > layout::SCRATCH_CAP {
       return Err(format!("MenuItem layout doesn't fit: {layout:x?}"));
    }
+   Abi::plain(&[Ptr, Ptr, Scalar, Scalar]).check(ix, "MenuItem props", props_new)?;
+   Abi::plain(&[Ptr, Ptr, Ptr, Scalar]).check(ix, "MenuItem::with_id", with_id)?;
+   Abi::plain(&[Ptr, Ptr, Scalar]).check(ix, "MenuItem::with_icon", with_icon)?;
+   if let Some(func) = with_color {
+      Abi::plain(&[Ptr, Ptr, Scalar]).check(ix, "MenuItem::with_color", func)?;
+   }
    Ok(MessageMenu {
       build_fn: build.start,
       message: usize::try_from(message).map_err(|err| err.to_string())?,
@@ -1191,6 +1204,8 @@ fn item_menu(ix: &Index<'_>, build: usize) -> Found<TargetMenu> {
    let id_arg = id_arg(ix, &func.head(MENU_HEAD))
       .ok_or_else(|| format!("the server menu {build:#x} takes no id"))?;
    let (select, action_tag) = item_select(ix, &func)?;
+   Abi::plain(&[Ptr, Ptr, Scalar, Ptr]).check(ix, "server menu item new", new)?;
+   Abi::plain(&[Ptr, Ptr, Scalar]).check(ix, "server menu text", text)?;
    Ok(TargetMenu {
       build,
       rows,

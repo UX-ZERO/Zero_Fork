@@ -44,7 +44,15 @@ let
   windowsTestDeps = craneStable.buildDepsOnly (windowsTest // { doCheck = false; });
   windowsClippy = common // windows [ ];
 
+  members = import ./members.nix { inherit lib; };
   sigscanArgs = common // {
+    src = members.source [ ../.cargo ../crates/platform.rs ] [
+      "sigscan"
+      "sigs"
+      "hook"
+      "themes"
+    ];
+    postPatch = members.stub;
     CARGO_PROFILE = "dev-fast";
     cargoExtraArgs = "--locked -p sigscan";
     doCheck = false;

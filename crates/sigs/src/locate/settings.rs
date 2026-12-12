@@ -22,6 +22,10 @@ use crate::{
       },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg,
+      },
       stack_arity,
       x86_frame,
    },
@@ -560,6 +564,7 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
       })
       .collect::<Vec<_>>();
    let (selected, selected_via, selected_call) = one("sidebar selected-page map", &selected)?;
+   ROW.check(ix, "settings row", row)?;
    Ok(SidebarRows {
       sidebar: sidebar.start,
       sidebar_args: stack_arity(ix, &sidebar),
@@ -600,6 +605,22 @@ pub struct SettingsTitle {
    pub takes_page: bool,
 }
 
+/// `row(out, id, id_len, label, icon, selected, danger, closure) -> out`, as
+/// the runtime's `RowFn` calls it.
+const ROW: Abi = Abi::sret(&[
+   Arg::Ptr,
+   Arg::Scalar,
+   Arg::Ptr,
+   Arg::Scalar,
+   Arg::Scalar,
+   Arg::Scalar,
+   Arg::Ptr,
+]);
+
+/// `translate(out, key, key_len, hash, default) -> out`, as the runtime's
+/// `TranslateFn` calls it.
+const TRANSLATE: Abi = Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Scalar, Arg::Ptr]);
+
 /// The page-name function, the translate call each page's case shares (right
 /// after the key's hash is loaded), and the header that names the active
 /// page.
@@ -637,6 +658,7 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
    if ix.outlined(translate, 12).is_some() {
       return Err(format!("the page-name function's translate {translate:#x} is a stub"));
    }
+   TRANSLATE.check(ix, "translate", translate)?;
 
    let sidebar = sidebar_render(ix)?.0.start;
    let page = isize::try_from(page_offset).map_err(|err| err.to_string())?;
