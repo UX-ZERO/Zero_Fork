@@ -443,6 +443,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-erase"
+version = "1.0.4"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
