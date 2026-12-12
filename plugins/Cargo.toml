@@ -44,6 +44,7 @@ members  = [
   "notification-volume",
   "questify",
   "quick-delete",
+  "quick-erase",
   "read-all",
   "reverse-image-search",
   "scroll-speed-fix",
