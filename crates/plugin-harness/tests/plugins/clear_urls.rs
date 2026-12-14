@@ -82,3 +82,19 @@ scenario!(strips_trackers_from_an_edited_message, |app| {
 
    assert_eq!(shown.content(), "https://example.com/post?id=3");
 });
+
+scenario!(cuts_the_ref_segment_off_an_amazon_link, |app| {
+   assert_eq!(
+      app.send("https://www.amazon.de/dp/B000000000/ref=sr_1_1?keywords=cable&qid=7")
+         .as_deref(),
+      Some("https://www.amazon.de/dp/B000000000?keywords=cable")
+   );
+});
+
+scenario!(strips_a_tracker_from_a_link_in_parentheses, |app| {
+   assert_eq!(
+      app.send("(https://en.wikipedia.org/wiki/Rust_(language)?utm_source=x)")
+         .as_deref(),
+      Some("(https://en.wikipedia.org/wiki/Rust_(language))")
+   );
+});

@@ -87,3 +87,10 @@ scenario!(rewrites_every_link_but_not_a_lookalike, |app| {
       Some("(https://notx.com/1) HTTPS://fixupx.com/2 https://fixupx.com/3")
    );
 });
+
+scenario!(rewrites_a_tiktok_link_with_no_prefix, |app| {
+   assert_eq!(
+      app.send("https://tiktok.com/@sunbird/video/1").as_deref(),
+      Some("https://tnktok.com/@sunbird/video/1")
+   );
+});

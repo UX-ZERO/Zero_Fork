@@ -47,3 +47,18 @@ scenario!(toggles_from_the_chat_bar_button, |app| {
    assert_eq!(button().label(), "Silent typing (on)");
    assert!(!app.reports(Routine::Typing));
 });
+
+scenario!(stays_off_after_a_restart_once_pressed_off, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.button(MountSlot::ComposerActions).press();
+
+   app.restart();
+
+   assert_eq!(
+      app.button(MountSlot::ComposerActions).label(),
+      "Silent typing (off)"
+   );
+   assert!(app.reports(Routine::Typing));
+});

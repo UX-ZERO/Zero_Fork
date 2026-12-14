@@ -68,3 +68,18 @@ scenario!(says_once_that_it_needs_nitro, |app| {
 
    assert_eq!(app.toasts(), [NO_NITRO]);
 });
+
+scenario!(stays_off_after_a_restart_once_pressed_off, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.button(MountSlot::ComposerActions).press();
+
+   app.restart();
+
+   assert_eq!(
+      app.button(MountSlot::ComposerActions).label(),
+      "Always super (off)"
+   );
+   assert_eq!(app.tweaks(), []);
+});

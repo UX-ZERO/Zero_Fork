@@ -132,3 +132,9 @@ scenario!(retitles_a_video_in_an_edited_message, |app| {
       "A Song From 1987"
    ]);
 });
+
+scenario!(keeps_the_spacing_and_letters_around_an_arrow, |app| {
+   crowd_says(app, "Café tips: Give >You more", 5);
+
+   assert_eq!(titles(app), ["Café tips: Give You more"]);
+});
