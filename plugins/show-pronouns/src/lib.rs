@@ -38,25 +38,24 @@ use sunbird::plugin::{
       Rendered,
    },
 };
+
 use sunbird_sdk::{
    Api,
    Decoration,
    Event,
 };
 
-const CACHE_PREFIX: &str = "show-pronouns-cache:";
+const CACHE_KEY: &str = "show-pronouns-cache:global-v1";
 const CACHE_LIMIT: usize = 5_000;
 const POSITIVE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const EMPTY_TTL_MS: u64 = 12 * 60 * 60 * 1_000;
-const DEFAULT_429_BACKOFF_MS: u64 = 30_000;
-const MIN_429_BACKOFF_MS: u64 = 1_000;
-const MAX_429_BACKOFF_MS: u64 = 60_000;
 const PRONOUN_COLOR: u32 = 0xFF949BA4;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
 enum PronounFormat {
    #[choice(value = "written", label = "As written")]
    Written,
+
    #[choice(value = "lowercase", label = "lowercase")]
    Lowercase,
 }
@@ -70,6 +69,7 @@ struct Options {
       default = PronounFormat::Written
    )]
    format: PronounFormat,
+
    #[setting(
       key = "showSelf",
       title = "Show my own pronouns",
@@ -77,6 +77,7 @@ struct Options {
       default = true
    )]
    show_self: bool,
+
    #[setting(
       key = "fetchProfiles",
       title = "Observe profiles Discord loads",
@@ -113,11 +114,9 @@ struct State {
    account_id: Option<u64>,
    cache: HashMap<u64, Entry>,
 
-   observation_backoff_until: u64,
-
    decorator: Option<Decorator>,
-   subscriptions: Vec<Subscription>,
-   observers: Vec<Interceptor>,
+   _subscriptions: Vec<Subscription>,
+   _observers: Vec<Interceptor>,
 }
 
 thread_local! {
@@ -136,14 +135,8 @@ fn invalidate(user_id: Option<u64>) {
    });
 }
 
-fn cache_key(account_id: u64) -> String {
-   format!("{CACHE_PREFIX}{account_id}")
-}
-
-fn rate_limit_key(account_id: u64) -> String {
-   format!("{CACHE_PREFIX}{account_id}:rate-limit-until")
-}
-
+// Pronouns belong to the profile owner, not the account viewing the profile.
+// This avoids assigning a delayed response to the wrong account after a switch.
 fn normalize(text: &str) -> String {
    text.chars()
       .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -173,8 +166,7 @@ fn trim_cache(state: &mut State) {
 }
 
 fn save_cache() {
-   let Some((key, json)) = STATE.with_borrow(|state| {
-      let account_id = state.account_id?;
+   let json = STATE.with_borrow(|state| {
       let time = now();
 
       let rows = state
@@ -189,12 +181,10 @@ fn save_cache() {
          })
          .collect::<Vec<_>>();
 
-      Some((cache_key(account_id), rows.to_json()))
-   }) else {
-      return;
-   };
+      rows.to_json()
+   });
 
-   if let Err(error) = storage::set(&key, &json) {
+   if let Err(error) = storage::set(CACHE_KEY, &json) {
       log(
          Level::Warn,
          &format!("could not save the pronoun cache: {}", error.name()),
@@ -202,8 +192,8 @@ fn save_cache() {
    }
 }
 
-fn load_cache(account_id: u64) {
-   let Some(json) = storage::get(&cache_key(account_id)) else {
+fn load_cache() {
+   let Some(json) = storage::get(CACHE_KEY) else {
       return;
    };
 
@@ -218,11 +208,6 @@ fn load_cache(account_id: u64) {
    let time = now();
 
    STATE.with_borrow_mut(|state| {
-
-      if state.account_id != Some(account_id) {
-         return;
-      }
-
       for row in rows {
          let Ok(user_id) = row.user_id.parse::<u64>() else {
             continue;
@@ -246,47 +231,21 @@ fn load_cache(account_id: u64) {
    });
 }
 
-fn load_rate_limit(account_id: u64) {
-   let Some(value) = storage::get(&rate_limit_key(account_id)) else {
-      return;
-   };
-
-   let Ok(until) = value.parse::<u64>() else {
-      log(
-         Level::Warn,
-         "saved profile observation backoff could not be parsed",
-      );
-      return;
-   };
-
-   STATE.with_borrow_mut(|state| {
-      if state.account_id == Some(account_id) && until > now() {
-         state.observation_backoff_until = until;
-      }
-   });
-}
-
 fn set_account(account_id: Option<u64>) {
-   let unchanged = STATE.with_borrow(|state| state.account_id == account_id);
+   let changed = STATE.with_borrow_mut(|state| {
+      if state.account_id == account_id {
+         return false;
+      }
 
-   if unchanged {
-      return;
-   }
-
-   save_cache();
-
-   STATE.with_borrow_mut(|state| {
       state.account_id = account_id;
-      state.cache.clear();
-      state.observation_backoff_until = 0;
+      true
    });
 
-   if let Some(account_id) = account_id {
-      load_cache(account_id);
-      load_rate_limit(account_id);
+   if changed {
+      // The global profile cache is deliberately preserved.
+      // Only author decorations need to be redrawn.
+      invalidate(None);
    }
-
-   invalidate(None);
 }
 
 fn cached(user_id: u64) -> Option<Entry> {
@@ -318,7 +277,9 @@ fn pronouns_from_json(profile: &Value) -> Option<String> {
 
          Some(value) => match value.kind() {
             JsonKind::Null => Some(String::new()),
+
             JsonKind::Text => value.text().map(|text| text.to_owned()),
+
             _ => None,
          },
       },
@@ -327,8 +288,15 @@ fn pronouns_from_json(profile: &Value) -> Option<String> {
    }
 }
 
-fn profile_id_from_request(request: &Request, active_account_id: u64) -> Option<u64> {
-   let path = request.path.split(['?', '#']).next().unwrap_or(&request.path);
+// Resolve the profile owner directly from the observed request.
+// The SDK resolves Request.user for an @me endpoint to the signed-in
+// user's ID associated with that request.
+fn profile_id_from_request(request: &Request) -> Option<u64> {
+   let path = request.path
+      .split(['?', '#'])
+      .next()
+      .unwrap_or(&request.path);
+
    let rest = path.strip_prefix("/users/")?;
    let (id, suffix) = rest.split_once('/')?;
 
@@ -337,14 +305,13 @@ fn profile_id_from_request(request: &Request, active_account_id: u64) -> Option<
    }
 
    if id == "@me" {
-      let resolved_id = request.user?;
-      return (resolved_id == active_account_id).then_some(resolved_id);
+      return request.user;
    }
 
    id.parse::<u64>().ok()
 }
 
-fn store_pronouns(account_id: u64, user_id: u64, raw_text: &str) {
+fn store_pronouns(user_id: u64, raw_text: &str) {
    let text = normalize(raw_text);
    let time = now();
 
@@ -355,28 +322,23 @@ fn store_pronouns(account_id: u64, user_id: u64, raw_text: &str) {
    };
 
    let changed = STATE.with_borrow_mut(|state| {
-      if state.account_id != Some(account_id) {
-         return false;
-      }
-
       let changed = state
          .cache
          .get(&user_id)
          .is_none_or(|entry| entry.text != text);
 
-      if state.cache.len() >= CACHE_LIMIT && !state.cache.contains_key(&user_id) {
-         trim_cache(state);
+      // Make room before adding a new entry.
+      if !state.cache.contains_key(&user_id)
+         && state.cache.len() >= CACHE_LIMIT
+      {
+         let oldest_id = state
+            .cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.fetched_at)
+            .map(|(id, _)| *id);
 
-         if state.cache.len() >= CACHE_LIMIT {
-            let oldest_id = state
-               .cache
-               .iter()
-               .min_by_key(|(_, entry)| entry.fetched_at)
-               .map(|(id, _)| *id);
-
-            if let Some(oldest_id) = oldest_id {
-               state.cache.remove(&oldest_id);
-            }
+         if let Some(oldest_id) = oldest_id {
+            state.cache.remove(&oldest_id);
          }
       }
 
@@ -387,6 +349,7 @@ fn store_pronouns(account_id: u64, user_id: u64, raw_text: &str) {
       });
 
       trim_cache(state);
+
       changed
    });
 
@@ -397,78 +360,10 @@ fn store_pronouns(account_id: u64, user_id: u64, raw_text: &str) {
    save_cache();
 }
 
-fn retry_after_ms(body: &Body) -> u64 {
-   let seconds = body
-      .json()
-      .and_then(|json| json.get("retry_after"))
-      .and_then(|value| match value.kind() {
-         JsonKind::Number => value.number(),
-         JsonKind::Text => value.text().and_then(|text| text.parse::<f64>().ok()),
-         _ => None,
-      })
-      .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
-
-   seconds
-      .map(|seconds| (seconds * 1_000.0).ceil() as u64)
-      .unwrap_or(DEFAULT_429_BACKOFF_MS)
-      .clamp(MIN_429_BACKOFF_MS, MAX_429_BACKOFF_MS)
-}
-
-fn record_observed_429(account_id: u64, body: &Body) {
-   let until = now().saturating_add(retry_after_ms(body));
-
-   let result = STATE.with_borrow_mut(|state| {
-      if state.account_id != Some(account_id) {
-         return None;
-      }
-
-      state.observation_backoff_until =
-         state.observation_backoff_until.max(until);
-
-      Some(state.observation_backoff_until)
-   });
-
-   let Some(until) = result else {
-      return;
-   };
-
-   if let Err(error) = storage::set(
-      &rate_limit_key(account_id),
-      &until.to_string(),
-   ) {
-      log(
-         Level::Warn,
-         &format!(
-            "could not save the observed profile rate limit: {}",
-            error.name()
-         ),
-      );
-   }
-
-   log(
-      Level::Debug,
-      &format!(
-         "Discord returned HTTP 429 for a profile request; profile caching is paused until {until}"
-      ),
-   );
-}
-
-fn active_account_for_observation() -> Option<(u64, bool)> {
-   let time = now();
-
-   STATE.with_borrow(|state| {
-      state.account_id.map(|account_id| {
-         (
-            account_id,
-            state.observation_backoff_until <= time,
-         )
-      })
-   })
-}
-
 fn render_author(user_id: u64) -> Option<Rendered> {
    let options = Options::load();
 
+   // Respect the option that hides the signed-in user's pronouns.
    if !options.show_self
       && STATE.with_borrow(|state| state.account_id == Some(user_id))
    {
@@ -485,6 +380,7 @@ fn render_author(user_id: u64) -> Option<Rendered> {
 
    let pronouns = match options.format {
       PronounFormat::Written => entry.text,
+
       PronounFormat::Lowercase => entry.text.to_lowercase(),
    };
 
@@ -510,16 +406,22 @@ struct ShowPronouns;
 )]
 impl Plugin for ShowPronouns {
    async fn init() -> Result<(), String> {
+      // Restore cached profiles.
+      load_cache();
+
       let all = Filter {
          channel: None,
          guild: None,
          author: None,
       };
-     
+
+      // Only READY is needed to track the active account.
       let subscriptions = vec![
          subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
       ];
 
+      // Observe Discord's own GET profile requests.
+      // This does not send any requests or modify their responses.
       let profile_observer = observe(
          Hook::Profile.into(),
          &Route {
@@ -528,6 +430,7 @@ impl Plugin for ShowPronouns {
          },
       );
 
+      // Add pronouns next to message author names.
       let decorator = decorate(
          Hook::AuthorName.into(),
          Decoration::AuthorName.name(),
@@ -536,11 +439,12 @@ impl Plugin for ShowPronouns {
       .map_err(|error| error.name().to_owned())?;
 
       STATE.with_borrow_mut(|state| {
-         state.subscriptions = subscriptions;
-         state.observers = vec![profile_observer];
+         state._subscriptions = subscriptions;
+         state._observers = vec![profile_observer];
          state.decorator = Some(decorator);
       });
 
+      // Initialize the active account.
       set_account(current_user());
 
       Ok(())
@@ -581,31 +485,26 @@ impl Plugin for ShowPronouns {
          return;
       }
 
-      let Some((account_id, outside_backoff)) =
-         active_account_for_observation()
-      else {
-         return;
-      };
-
+      // A 429 is not cached, but it must not prevent later successful
+      // responses from being stored. The plugin never sends requests.
       if status == 429 {
-
-         record_observed_429(account_id, body);
-         return;
-      }
-
-      if !(200..300).contains(&status) {
-         return;
-      }
-
-      if !outside_backoff {
          log(
             Level::Debug,
-            "ignored a profile response during the observed 429 cooldown",
+            "Discord returned HTTP 429 for an observed profile request",
          );
          return;
       }
 
-      let Some(user_id) = profile_id_from_request(&request, account_id) else {
+      // Only successful profile responses can populate the cache.
+      if !(200..300).contains(&status) {
+         return;
+      }
+
+      let Some(user_id) = profile_id_from_request(&request) else {
+         log(
+            Level::Debug,
+            "could not identify the owner of an observed profile response",
+         );
          return;
       };
 
@@ -627,10 +526,14 @@ impl Plugin for ShowPronouns {
          return;
       };
 
-      store_pronouns(account_id, user_id, &pronouns);
+      // Store by profile owner ID, not by the currently active account.
+      // This remains correct when an account switch happens while a
+      // profile request is in flight.
+      store_pronouns(user_id, &pronouns);
    }
 
    async fn setting_changed(_key: OptionsKey, _options: Options) {
+      // Redraw author names when display settings change.
       invalidate(None);
    }
 }
