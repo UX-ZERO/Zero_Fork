@@ -94,6 +94,80 @@ function Get-DebugHeaders {
    @{ "X-Sunbird-Token" = (Get-Content $tokenFile -Raw).Trim() }
 }
 
+# Whether $dir holds Phoenix's executable. Electron Discord shares its names
+# but keeps its media engine under modules, and Squirrel's stub sits beside
+# Update.exe.
+function Test-Phoenix([string]$dir) {
+   ((Test-Path (Join-Path $dir "discord_media.exe")) -or (Test-Path (Join-Path $dir "discord-packaging.json"))) -and
+      -not (Test-Path (Join-Path $dir "Update.exe"))
+}
+
+# The Discord Phoenix the injector starts, picked as it does: SUNBIRD_DISCORD,
+# else the install the launcher saved, else the official installer's, else the
+# newest build of a Discord Stable, PTB or Canary install. A channel install
+# keeps its data, and with it Sunbird's home, in <channel>\phoenix.
+function Get-Phoenix {
+   $local = $env:LOCALAPPDATA
+   $saved = Join-Path $local "Sunbird\discord.txt"
+   $dirs = if ($env:SUNBIRD_DISCORD) {
+      @($env:SUNBIRD_DISCORD)
+   } else {
+      @(if (Test-Path $saved) { (Get-Content $saved -Raw).Trim() }) +
+         @("DiscordPhoenix", "Discord", "DiscordPTB", "DiscordCanary" | ForEach-Object { Join-Path $local $_ })
+   }
+   foreach ($dir in $dirs | Where-Object { $_ }) {
+      $app = @((Join-Path $dir "app"), $dir) | Where-Object { Test-Phoenix $_ } | Select-Object -First 1
+      if (-not $app -and (Test-Path (Join-Path $dir "Update.exe"))) {
+         $app = Get-ChildItem $dir -Directory -Filter "phoenix-*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^phoenix-\d+(\.\d+){1,3}$' -and (Test-Phoenix $_.FullName) } |
+            Sort-Object { [version]$_.Name.Substring(8) } |
+            Select-Object -Last 1 -ExpandProperty FullName
+      }
+      if (-not $app) { continue }
+      $root = Split-Path $app -Parent
+      $channel = (Split-Path $app -Leaf) -like "phoenix-*" -and (Test-Path (Join-Path $root "Update.exe"))
+
+      $exe = $null
+      $packaging = Join-Path $app "discord-packaging.json"
+      if (Test-Path $packaging) {
+         $named = (Get-Content $packaging -Raw | ConvertFrom-Json).runtime_executable
+         if ($named -and (Test-Path (Join-Path $app $named))) { $exe = Join-Path $app $named }
+      }
+      if (-not $exe) {
+         # Package 2.0.2 renamed the executable and Canary packages name it
+         # DiscordCanary; the newest one wins when several are there.
+         # FileVersionRaw has 16-bit parts (2.0.100825 reads 2.0.35289.0), so
+         # the FileVersion string decides when it parses.
+         $exe = Get-Item (Join-Path $app "*") -Include Discord.exe, DiscordDevelopment.exe, DiscordCanary.exe, DiscordPTB.exe |
+            Sort-Object {
+               $parsed = $null
+               $text = "$($_.VersionInfo.FileVersion)".Trim() -split '\s+' | Select-Object -First 1
+               if ([version]::TryParse($text, [ref]$parsed)) { $parsed } else { $_.VersionInfo.FileVersionRaw }
+            }, Name | Select-Object -Last 1 -ExpandProperty FullName
+      }
+      return [pscustomobject]@{
+         App     = $app
+         Exe     = $exe
+         Home    = if ($channel) { Join-Path $root "phoenix\sunbird" } else { Join-Path $local "DiscordPhoenix\sunbird" }
+         # Any build of a channel install, so a Discord still running an
+         # older build stops too, and Electron Discord beside it keeps running.
+         Under   = if ($channel) { Join-Path $root "phoenix-" } else { "$app\" }
+         # The channel install rather than its build, so the injector starts
+         # the newest. None for the official install, which injectors from
+         # before --discord (an older -Change) start anyway.
+         Discord = if ($channel) { $root } elseif ($app -ne (Join-Path $local "DiscordPhoenix\app")) { $app }
+      }
+   }
+   throw "No Discord Phoenix install found$(if ($env:SUNBIRD_DISCORD) { " in $env:SUNBIRD_DISCORD" }). Set SUNBIRD_DISCORD to the folder it is installed in."
+}
+
+function Stop-Phoenix($phoenix) {
+   Get-Process Discord, DiscordDevelopment, DiscordCanary, DiscordPTB -ErrorAction SilentlyContinue |
+      Where-Object { $_.Path -and $_.Path.StartsWith($phoenix.Under, [StringComparison]::OrdinalIgnoreCase) } |
+      Stop-Process -Force
+   Start-Sleep -Milliseconds 500
+}
+
 function Invoke-DebugGet([string]$Path) {
    Forward-DebugShell
    Invoke-RestMethod -Uri "http://127.0.0.1:4242$Path" -Headers (Get-DebugHeaders)
@@ -130,7 +204,7 @@ if ($Health) {
    exit 0
 }
 if ($ResetOnboarding) {
-   $conf = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\sunbird\launcher.conf"
+   $conf = Join-Path (Get-Phoenix).Home "launcher.conf"
    Remove-Item $conf -ErrorAction SilentlyContinue
    Write-Host "Removed $conf"
    if (-not $Desktop) { exit 0 }
@@ -141,17 +215,7 @@ if ($Sigscan) {
    $env:CARGO_TARGET_DIR = $TargetDir
    & cargo +stable-x86_64-pc-windows-gnu build -q --release -p sigscan
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-   # Package 2.0.2 renamed the executable and Canary packages name it DiscordCanary;
-   # the newest one wins when several are there.
-   # FileVersionRaw has 16-bit parts (2.0.100825 reads 2.0.35289.0), so the
-   # FileVersion string decides when it parses.
-   $exe = Get-Item (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\*") -Include Discord.exe, DiscordDevelopment.exe, DiscordCanary.exe |
-      Sort-Object {
-         $parsed = $null
-         $text = "$($_.VersionInfo.FileVersion)".Trim() -split '\s+' | Select-Object -First 1
-         if ([version]::TryParse($text, [ref]$parsed)) { $parsed } else { $_.VersionInfo.FileVersionRaw }
-      }, Name | Select-Object -Last 1 -ExpandProperty FullName
-   $sigscanArgs = @($exe)
+   $sigscanArgs = @((Get-Phoenix).Exe)
    if ($Arg) { $sigscanArgs += $Arg }
    if ($Rest) { $sigscanArgs += $Rest }
    & (Join-Path $TargetDir "release\sigscan.exe") @sigscanArgs
@@ -223,12 +287,12 @@ if ($Change) {
       }
    }
    Write-Host "Change $Change at $($sha.Substring(0, 8))"
-   Get-Process Discord, DiscordDevelopment, DiscordCanary -ErrorAction SilentlyContinue |
-      Where-Object { $_.Path -like "*DiscordPhoenix*" } |
-      Stop-Process -Force
-   Start-Sleep -Milliseconds 500
+   $phoenix = Get-Phoenix
+   Stop-Phoenix $phoenix
    $env:SUNBIRD_DEVTOOLS = "1"
-   & (Join-Path $outDir "phoenix-inject.exe") (Join-Path $outDir "phoenix.dll")
+   $injectArgs = @()
+   if ($phoenix.Discord) { $injectArgs += "--discord", $phoenix.Discord }
+   & (Join-Path $outDir "phoenix-inject.exe") @injectArgs (Join-Path $outDir "phoenix.dll")
    exit $LASTEXITCODE
 }
 
@@ -278,19 +342,18 @@ if ($Desktop) {
       $env:ESBUILD = Find-Esbuild
       node web/tools/bundle-plugins.ts
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      $pluginDir = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\sunbird\plugins"
+      $phoenix = Get-Phoenix
+      $pluginDir = Join-Path $phoenix.Home "plugins"
       New-Item -ItemType Directory -Force $pluginDir | Out-Null
       (Get-Content (Join-Path $RepoRoot "web\plugins\index.json") -Raw | ConvertFrom-Json) |
          Where-Object { $_.name -ne "example" } |
          ForEach-Object { Copy-Item (Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' }) $pluginDir -Force }
 
       if (-not $NoLaunch) {
-         Get-Process Discord, DiscordDevelopment, DiscordCanary -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -like "*DiscordPhoenix*" } |
-            Stop-Process -Force
-         Start-Sleep -Milliseconds 500
+         Stop-Phoenix $phoenix
          $outDir = Join-Path $TargetDir $profileName
          $injectArgs = @()
+         if ($phoenix.Discord) { $injectArgs += "--discord", $phoenix.Discord }
          if ($NoRuntime) { $injectArgs += "--no-runtime" }
          # The debug shell otherwise waits for DevTools to open; -Eval and friends need it.
          $env:SUNBIRD_DEVTOOLS = "1"

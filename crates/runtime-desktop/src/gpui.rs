@@ -143,6 +143,15 @@ pub fn intern_str(s: &str) -> &'static str {
    intern(s)
 }
 
+/// Whether `len` bytes at `ptr` are a string [`intern_str`] gave out.
+pub fn interned(ptr: *const u8, len: usize) -> bool {
+   INTERNED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .any(|text| text.as_ptr() == ptr && text.len() == len)
+}
+
 fn intern(s: &str) -> &'static str {
    let mut set = INTERNED.lock().unwrap_or_else(PoisonError::into_inner);
    if let Some(&existing) = set.get(s) {
@@ -290,6 +299,13 @@ pub type RawButton = Scratch<{ layout::SCRATCH_CAP }>;
 
 #[repr(C, align(8))]
 pub struct RawAnyElement([u8; layout::ANY_ELEMENT]);
+
+#[cfg(arm64_desktop)]
+impl RawAnyElement {
+   pub const fn zeroed() -> Self {
+      Self([0; layout::ANY_ELEMENT])
+   }
+}
 
 #[repr(C)]
 pub struct RcInner {
@@ -1947,6 +1963,17 @@ pub fn svg_any(path: &'static str, size: u64, color: [f32; 4]) -> Option<RawAnyE
 /// Mana's `TextBlock`: `title` in its heading weight over `subtitle`.
 pub fn text_block(title: &str, subtitle: &str) -> Option<RawDiv> {
    Some(Builder::new(SYMBOLS.get()?).text_block(title, subtitle))
+}
+
+/// One line of styled text, as tall as its own line height. `weight` is a
+/// font weight like 600 for semibold, where the build's style has the field.
+pub fn text_line(
+   text: &str,
+   color_hsla: [f32; 4],
+   font_px: f32,
+   weight: Option<f32>,
+) -> Option<RawDiv> {
+   Builder::new(SYMBOLS.get()?).text_line_weighted(text, color_hsla, font_px, weight)
 }
 
 pub fn write_any(div: RawDiv, sret: *mut RawAnyElement) {
