@@ -135,9 +135,7 @@ fn invalidate(user_id: Option<u64>) {
     });
 }
 
-/// Pronouns belong to the profile owner, not the account viewing the profile.
-///
-/// This prevents profile data from being associated with the wrong account.
+/// Normalizes whitespace and control characters, capping the result at 80 chars.
 fn normalize(text: &str) -> String {
     text.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -391,9 +389,7 @@ fn render_author(user_id: u64) -> Option<Rendered> {
         return None;
     }
 
-    let Some(entry) = cached(user_id) else {
-        return None;
-    };
+    let entry = cached(user_id)?;
 
     if entry.text.is_empty() {
         return None;
