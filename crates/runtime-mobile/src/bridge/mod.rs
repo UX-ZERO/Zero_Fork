@@ -11,6 +11,7 @@
 
 #[cfg(target_os = "ios")] pub mod ios;
 #[cfg(target_os = "android")] pub mod jni;
+#[cfg(target_os = "android")] pub mod youtube;
 use std::{
    panic::{
       AssertUnwindSafe,
@@ -27,18 +28,40 @@ use std::{
          Ordering,
       },
    },
+   time::Instant,
 };
 
 #[cfg(target_os = "ios")] use ios as backend;
 #[cfg(target_os = "android")] use jni as backend;
+use phoenix_ui_mobile::{
+   DecodeError,
+   Op,
+   decode,
+   encode,
+   scale_radii,
+};
 
-use crate::discord;
+use crate::{
+   discord,
+   socket,
+};
 
 /// What to do with an observed frame.
 pub enum Action {
    Pass,
    Drop,
    Replace(Vec<u8>),
+}
+
+/// Logs why a batch passes unread, and which Discord sent it: a new op shows
+/// up here first.
+pub fn undecodable(part: &str, err: &DecodeError) {
+   #[cfg(target_os = "android")]
+   if let Some(discord) = crate::discord_update::running() {
+      log::warn!("{part}: undecodable batch from Discord {discord}: {err}");
+      return;
+   }
+   log::warn!("{part}: undecodable batch: {err}");
 }
 
 /// Receives every UI-op batch Rust sends and every view event the host
@@ -62,8 +85,8 @@ static HAPTICS_LOCKS: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
 /// parents.
 static UI_LOCK: Mutex<()> = Mutex::new(());
 /// Dispatch frames queued from other threads, such as async
-/// `phoenix.discord.onResponse` replies, delivered on the guest thread.
-static DEFERRED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// `phoenix.discord.onResponse` replies. Gateway wake-ups have a deadline.
+static DEFERRED: Mutex<Vec<(Vec<u8>, Option<Instant>)>> = Mutex::new(Vec::new());
 
 pub fn install(sink: Box<dyn Sink>) {
    SINKS
@@ -134,41 +157,84 @@ fn haptics_locks(change: impl FnOnce(&mut Vec<(u64, String)>)) {
    HAPTICS_DISABLED.store(!locks.is_empty(), Ordering::Release);
 }
 
-/// A guest-to-host call that is not a UI batch. `frame` reads the whole frame,
-/// which only Discord's requests and theme need.
+/// Read the full frame only for a host call we handle.
 fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
    if phoenix_runtime::remote::enabled()
       && let Some((module, method)) = phoenix_wire::HostCall::target(head)
    {
       phoenix_runtime::remote::record(&crate::debug::Trace::HostCall { module, method });
    }
-   if haptics_disabled() && crate::host::is_module(head, crate::host::Module::Haptics) {
-      return Action::Drop;
+   if crate::host::is_module(head, crate::host::Module::Haptics) {
+      crate::settings::observe_haptic(head, frame);
+      return if haptics_disabled() {
+         Action::Drop
+      } else {
+         Action::Pass
+      };
    }
    if crate::settings::theme::wants(head) {
-      crate::settings::theme::set_theme(&frame());
-      return Action::Pass;
+      let frame = frame();
+      return match crate::themes::set_theme(&frame) {
+         Action::Drop => Action::Drop,
+         Action::Pass => {
+            crate::settings::theme::set_theme(&frame);
+            Action::Pass
+         },
+         Action::Replace(rewritten) => {
+            crate::settings::theme::set_theme(&rewritten);
+            Action::Replace(rewritten)
+         },
+      };
+   }
+   #[cfg(target_os = "android")]
+   if youtube::wants(head) {
+      return youtube::filter(&frame()).map_or(Action::Pass, Action::Replace);
    }
    if discord::wants(head) {
-      discord::intercept_call(&frame())
-   } else {
-      Action::Pass
+      return discord::intercept_call(&frame());
    }
+   socket::observe_call(head, frame);
+   Action::Pass
 }
 
 /// A guest-to-host UI batch without its 4 zero bytes, and the lock to hold
 /// until the host has taken it.
 fn ops(batch: &[u8]) -> (Action, MutexGuard<'static, ()>) {
+   crate::themes::rendered();
    let guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-   if !watching() {
-      return (Action::Pass, guard);
+   let action = if watching() {
+      consult(batch, |sink, batch| sink.ops(batch))
+   } else {
+      Action::Pass
+   };
+   let percent = crate::themes::radius();
+   let tracking = crate::icons::tracking();
+   if percent != 100 || tracking {
+      let bytes = match &action {
+         Action::Drop => return (action, guard),
+         Action::Pass => batch,
+         Action::Replace(bytes) => bytes,
+      };
+      if let Ok(mut ops) = decode(bytes) {
+         let mut changed = false;
+         if percent != 100 {
+            changed |= scale_radii(&mut ops, percent);
+         }
+         if tracking {
+            changed |= crate::icons::swap_icons(&mut ops);
+         }
+         if changed {
+            return (Action::Replace(encode(&ops)), guard);
+         }
+      }
    }
-   (consult(batch, |sink, batch| sink.ops(batch)), guard)
+   (action, guard)
 }
 
 /// A host-to-guest dispatch frame, through Discord's replies, host events and
 /// the sinks.
 fn dispatched(payload: &[u8]) -> Action {
+   crate::themes::observe(payload);
    let mut replaced = match discord::filter(payload) {
       Action::Drop => return Action::Drop,
       Action::Pass => None,
@@ -191,8 +257,21 @@ fn dispatched(payload: &[u8]) -> Action {
    replaced.map_or(Action::Pass, Action::Replace)
 }
 
-fn take_deferred() -> Vec<Vec<u8>> {
-   std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(PoisonError::into_inner))
+fn take_deferred() -> impl Iterator<Item = Vec<u8>> {
+   let queued = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(PoisonError::into_inner));
+   in_time(queued, Instant::now)
+}
+
+/// The frames of `queued` that are not too late when their turn comes, as the
+/// guest may take long over the ones before.
+fn in_time(
+   queued: Vec<(Vec<u8>, Option<Instant>)>,
+   now: impl Fn() -> Instant,
+) -> impl Iterator<Item = Vec<u8>> {
+   queued
+      .into_iter()
+      .filter(move |(_, expires)| expires.is_none_or(|expires| now() < expires))
+      .map(|(frame, _)| frame)
 }
 
 /// Whether the guest has called the host yet, which [`invoke`] needs.
@@ -205,10 +284,25 @@ pub fn ready() -> bool {
 /// Returns false until the guest has called the host once. Never call it on
 /// the main thread, the guest may hold the UI lock while it waits on that
 /// thread.
-pub fn apply_ops(batch: &[u8]) -> bool {
-   let mut frame = vec![0; 4];
-   frame.extend_from_slice(batch);
+pub fn apply_ops(ops: Vec<Op>) -> bool {
    let _guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+   send_ops(ops)
+}
+
+/// Sends UI ops built while holding the UI lock, so the ids they name cannot
+/// change between building and sending.
+pub fn apply_ops_with(build: impl FnOnce() -> Vec<Op>) -> bool {
+   let _guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+   send_ops(build())
+}
+
+fn send_ops(mut ops: Vec<Op>) -> bool {
+   scale_radii(&mut ops, crate::themes::radius());
+   if crate::icons::tracking() {
+      crate::icons::swap_icons(&mut ops);
+   }
+   let mut frame = vec![0; 4];
+   frame.extend(encode(&ops));
    invoke(&frame)
 }
 
@@ -227,9 +321,61 @@ pub fn inject(frame: &[u8]) -> bool {
 /// Queues a raw dispatch frame, such as a rewritten `@http` reply, for the
 /// guest thread.
 pub fn dispatch_deferred(frame: Vec<u8>) {
+   defer_here(frame);
+   backend::wake();
+}
+
+/// Queues `frame` for the guest without waking it, from the guest thread
+/// before the dispatch it runs in delivers what waits.
+pub fn defer_here(frame: Vec<u8>) {
+   defer(frame, None);
+}
+
+pub fn defer(frame: Vec<u8>, expires: Option<Instant>) {
    DEFERRED
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .push(frame);
+      .push((frame, expires));
+}
+
+/// Has the guest thread dispatch soon, which delivers queued frames and
+/// advances a theme change.
+pub fn wake() {
    backend::wake();
+}
+
+#[cfg(test)]
+mod tests {
+   use std::{
+      cell::Cell,
+      time::{
+         Duration,
+         Instant,
+      },
+   };
+
+   use super::in_time;
+
+   #[test]
+   fn a_frame_is_given_to_the_guest_until_its_time() {
+      let now = Cell::new(Instant::now());
+      let after = |seconds| Some(now.get() + Duration::from_secs(seconds));
+      let queued = vec![
+         (vec![1], None),
+         (vec![2], after(0)),
+         (vec![3], after(5)),
+         (vec![4], after(5)),
+         (vec![5], after(9)),
+         (vec![6], None),
+      ];
+      let mut given = Vec::new();
+      for frame in in_time(queued, || now.get()) {
+         // The guest takes six seconds over the third.
+         if frame == [3] {
+            now.set(now.get() + Duration::from_secs(6));
+         }
+         given.extend(frame);
+      }
+      assert_eq!(given, [1, 3, 5, 6]);
+   }
 }
