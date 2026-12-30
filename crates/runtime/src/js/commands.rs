@@ -303,6 +303,18 @@ pub fn fill_context<'js>(
    context.set("subcommand", parsed.path.clone())
 }
 
+/// Files picked through a command or through the phone's document picker.
+pub(crate) fn file_object<'js>(
+   ctx: &Ctx<'js>,
+   file: &arguments::Attachment,
+) -> rquickjs::Result<Value<'js>> {
+   let object = Object::new(ctx.clone())?;
+   object.set("filename", file.filename.as_str())?;
+   object.set("contentType", file.content_type.as_str())?;
+   object.set("data", rquickjs::TypedArray::<u8>::new_copy(ctx.clone(), &file.bytes)?)?;
+   Ok(object.into_value())
+}
+
 /// `arguments` as `ctx.options`, by name: numbers and booleans as themselves,
 /// ids as strings, files as `{ filename, contentType, data }`.
 pub fn options_object<'js>(
@@ -319,16 +331,7 @@ pub fn options_object<'js>(
          arguments::Value::Integer(number) => Value::new_number(ctx.clone(), *number as f64),
          arguments::Value::Number(number) => Value::new_number(ctx.clone(), *number),
          arguments::Value::Boolean(flag) => Value::new_bool(ctx.clone(), *flag),
-         arguments::Value::Attachment(file) => {
-            let object = Object::new(ctx.clone())?;
-            object.set("filename", file.filename.as_str())?;
-            object.set("contentType", file.content_type.as_str())?;
-            object.set(
-               "data",
-               rquickjs::TypedArray::<u8>::new(ctx.clone(), file.bytes.clone())?,
-            )?;
-            object.into_value()
-         },
+         arguments::Value::Attachment(file) => file_object(ctx, file)?,
          arguments::Value::User(id)
          | arguments::Value::Channel(id)
          | arguments::Value::Role(id)
@@ -418,9 +421,11 @@ mod tests {
    fn with<R>(work: impl FnOnce(Ctx<'_>) -> R) -> R {
       let runtime = Runtime::new().unwrap();
       let context = Context::full(&runtime).unwrap();
-      let result = context.with(work);
-      while runtime.execute_pending_job().unwrap_or(false) {}
-      result
+      context.with(|ctx| {
+         let result = work(ctx.clone());
+         ctx.drain_jobs().unwrap();
+         result
+      })
    }
 
    #[test]

@@ -2,16 +2,20 @@
 //! box.
 
 use std::{
-   cell::Cell,
+   cell::{
+      Cell,
+      RefCell,
+   },
    ffi::c_void,
    ptr,
    sync::{
-      Arc,
       Mutex,
+      Once,
       OnceLock,
       PoisonError,
       atomic::{
          AtomicU64,
+         AtomicUsize,
          Ordering,
       },
       mpsc,
@@ -40,6 +44,8 @@ use crate::{
 };
 
 thread_local! {
+   /// Message boxes by pane, most recently drawn first. Presses run on this same UI thread.
+   static BOXES: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
    pub(super) static FIELD_DRAWN: Cell<bool> = const { Cell::new(false) };
    /// Whether this thread is inside the message box's own render.
    static IN_FIELD: Cell<bool> = const { Cell::new(false) };
@@ -55,16 +61,37 @@ type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawAn
 static INPUT: OnceLock<ComposerInput> = OnceLock::new();
 static ORIG_FIELD: OnceLock<RenderFn> = OnceLock::new();
 static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
-static PENDING: Mutex<Vec<Edit>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+static NEXT: AtomicU64 = AtomicU64::new(0);
 /// The channel whose message box the active window drew last, 0 before one
 /// is drawn. Linux and macOS read the store without its WAL, where the
 /// `selected` row lags until Phoenix checkpoints.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// The pane that message box is in, by address.
+static PANE: AtomicUsize = AtomicUsize::new(0);
 
-struct Edit {
+struct Request {
+   id:      u64,
    channel: u64,
-   text:    Arc<String>,
-   done:    mpsc::Sender<()>,
+   action:  Action,
+}
+
+enum Action {
+   /// Answered only when the box may be taken for the account in front's.
+   Read {
+      front: Option<u64>,
+      done:  mpsc::Sender<String>,
+   },
+   Visible {
+      front: Option<u64>,
+      done:  mpsc::Sender<()>,
+   },
+   Insert {
+      front: Option<u64>,
+      text:  String,
+      focus: bool,
+      done:  mpsc::Sender<()>,
+   },
 }
 
 pub(super) fn install(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
@@ -104,6 +131,36 @@ pub(super) fn bar_draws_field() -> bool {
    INPUT.get().is_some_and(|input| input.field.is_none())
 }
 
+/// Has [`super::room`] place the message box of `pane` in the render about to
+/// run, while plugins have buttons beside it.
+///
+/// # Safety
+///
+/// Called on GPUI's thread ahead of the render that draws the box, with its
+/// live pane and Context.
+pub(super) unsafe fn make_room(pane: usize, cx: usize) -> Option<super::room::Drawing> {
+   static UNREAD: Once = Once::new();
+   if !super::room::active() || !crate::elements::supported() {
+      return None;
+   }
+   let input = INPUT.get()?;
+   let editor = ptr::with_exposed_provenance::<u8>(pane).wrapping_add(input.editor);
+   // SAFETY: the pane owns this editor entity, which no lease holds before
+   // its render, and the Context borrows the App, all on GPUI's thread.
+   let text = unsafe {
+      let app = ptr::with_exposed_provenance::<*mut c_void>(cx).read();
+      crate::modal::editor_text(app, editor)
+   };
+   // Text that cannot be read is no empty box, which would move back.
+   let Some(text) = text else {
+      UNREAD.call_once(|| {
+         log::warn!("composer room: the message box's text cannot be read, it stays in place");
+      });
+      return None;
+   };
+   Some(super::room::begin(pane, &text))
+}
+
 unsafe extern "C" fn field_detour(
    a0: usize,
    a1: usize,
@@ -118,8 +175,11 @@ unsafe extern "C" fn field_detour(
    let previous_field = FIELD_DRAWN.replace(false);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    let previous_list = LIST_DRAWN.replace(false);
+   // SAFETY: the render's own pane and Context, before it runs.
+   let drawing = super::room::DRAWING.replace(unsafe { make_room(a0, a4) });
    // SAFETY: forwards every argument to the render.
    let out = unsafe { orig(a0, a1, a2, a3, a4) };
+   super::room::DRAWING.set(drawing);
    IN_FIELD.set(in_field);
    if FIELD_DRAWN.replace(previous_field) {
       // SAFETY: the render has released its child borrows. Its pane,
@@ -131,44 +191,48 @@ unsafe extern "C" fn field_detour(
    out
 }
 
-pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
-   INPUT.get().ok_or(UiRefusal::NotFoundInThisBuild)?;
-   if UI_THREAD
-      .get()
-      .is_none_or(|id| *id == thread::current().id())
-   {
-      return Err(UiRefusal::Failed);
-   }
-   let channel = desktop
-      .here()
-      .channel
-      .and_then(|id| id.parse().ok())
-      .ok_or(UiRefusal::Failed)?;
-   request(
-      channel,
-      text,
-      Duration::from_secs(1),
-      super::buttons::invalidate_composers,
-   )
+pub fn insert(desktop: &Desktop, channel: Option<u64>, text: &str) -> Result<(), UiRefusal> {
+   request(desktop, channel, |done| {
+      Action::Insert {
+         front: phoenix_runtime::account::current_user(),
+         text: text.to_owned(),
+         focus: false,
+         done,
+      }
+   })
+}
+
+pub fn text(desktop: &Desktop, channel: Option<u64>) -> Option<String> {
+   let front = phoenix_runtime::account::current_user();
+   request(desktop, channel, |done| Action::Read { front, done }).ok()
+}
+
+/// A matching render confirms the pane is still present, even if the editor
+/// cannot lend out its text. The last drawn channel can outlive its pane.
+pub fn visible(desktop: &Desktop, channel: u64) -> bool {
+   let front = phoenix_runtime::account::current_user();
+   request(desktop, Some(channel), |done| Action::Visible { front, done }).is_ok()
 }
 
 pub fn located() -> bool {
    INPUT.get().is_some()
 }
 
-/// Inserts `text` into `channel`'s message box when it next draws, for
-/// GPUI's own thread, which [`insert`] refuses since it waits on that draw.
+/// Inserts `text` into `channel`'s message box when it next draws and gives
+/// the box the focus, for GPUI's own thread, which [`insert`] refuses since it
+/// waits on that draw.
 pub fn queue(channel: u64, text: &str) {
-   let (done, _) = mpsc::channel();
-   PENDING
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .push(Edit {
-         channel,
-         text: Arc::new(text.to_owned()),
-         done,
-      });
-   super::buttons::invalidate_composers();
+   enqueue(channel, Action::Insert {
+      front: None,
+      text:  text.to_owned(),
+      focus: true,
+      done:  mpsc::channel().0,
+   });
+}
+
+/// Whether [`drawn_channel`] follows the open channel.
+pub fn tracks_channel() -> bool {
+   INPUT.get().is_some()
 }
 
 /// [`DRAWN`], once a message box was drawn.
@@ -176,38 +240,77 @@ pub fn drawn_channel() -> Option<u64> {
    Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
 }
 
-fn request(
-   channel: u64,
-   text: &str,
-   timeout: Duration,
-   redraw: impl FnOnce(),
-) -> Result<(), UiRefusal> {
-   let (done, reply) = mpsc::channel();
-   let text = Arc::new(text.to_owned());
+/// The channel of `pane`'s message box as it was drawn last. A press can be
+/// what brings the window to the front, so unlike [`drawn_channel`] this
+/// follows one in the background too.
+pub(super) fn channel_in(pane: usize) -> Option<u64> {
+   BOXES.with_borrow(|boxes| {
+      boxes
+         .iter()
+         .find_map(|&(at, channel)| (at == pane && channel != 0).then_some(channel))
+   })
+}
+
+fn remember(pane: usize, channel: u64) {
+   BOXES.with_borrow_mut(|boxes| {
+      boxes.retain(|&(at, _)| at != pane);
+      boxes.insert(0, (pane, channel));
+      // Keep more than fit on screen without retaining every closed pane.
+      boxes.truncate(16);
+   });
+}
+
+/// [`PANE`], 0 before one was drawn. It may have closed since, so only
+/// `read_memory` may follow it.
+pub fn drawn_pane() -> usize {
+   PANE.load(Ordering::Relaxed)
+}
+
+fn enqueue(channel: u64, action: Action) -> u64 {
+   let id = NEXT.fetch_add(1, Ordering::Relaxed);
    PENDING
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .push(Edit {
+      .push(Request {
+         id,
          channel,
-         text: Arc::clone(&text),
-         done,
+         action,
       });
-   redraw();
-   if reply.recv_timeout(timeout).is_ok() {
-      return Ok(());
-   }
-   let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(index) = pending
-      .iter()
-      .position(|edit| Arc::ptr_eq(&edit.text, &text))
+   super::buttons::invalidate_composers();
+   id
+}
+
+fn request<T>(
+   desktop: &Desktop,
+   channel: Option<u64>,
+   make: impl FnOnce(mpsc::Sender<T>) -> Action,
+) -> Result<T, UiRefusal> {
+   INPUT.get().ok_or(UiRefusal::NotFoundInThisBuild)?;
+   if UI_THREAD
+      .get()
+      .is_none_or(|id| *id == thread::current().id())
    {
-      pending.remove(index);
       return Err(UiRefusal::Failed);
    }
-   // The render already claimed this edit. Report its actual outcome, so
-   // retrying a timeout can never insert the same text twice.
-   drop(pending);
-   reply.recv().map_err(|_| UiRefusal::Failed)
+   let channel = channel
+      .or_else(|| desktop.here().channel.and_then(|id| id.parse().ok()))
+      .ok_or(UiRefusal::Failed)?;
+   let (done, reply) = mpsc::channel();
+   let action = make(done);
+   let inserting = matches!(action, Action::Insert { .. });
+   let id = enqueue(channel, action);
+   if let Ok(value) = reply.recv_timeout(Duration::from_secs(1)) {
+      return Ok(value);
+   }
+   let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(index) = pending.iter().position(|request| request.id == id) {
+      pending.remove(index);
+   } else if inserting {
+      // The render claimed this edit. A retry must never insert it twice.
+      drop(pending);
+      return reply.recv().map_err(|_| UiRefusal::Failed);
+   }
+   Err(UiRefusal::Failed)
 }
 
 /// The host borrows its String and synchronously copies the selected bytes.
@@ -298,6 +401,7 @@ unsafe fn insert_text(insert: Insert, entity: *const u8, app: *mut c_void, text:
 /// Called after the message box was drawn, with this render's pane, channel,
 /// Window and Context still live on GPUI's thread.
 pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
+   remember(pane, channel as u64);
    let Some(input) = INPUT.get() else { return };
    UI_THREAD.get_or_init(|| thread::current().id());
    let window = ptr::with_exposed_provenance::<*const usize>(window);
@@ -311,6 +415,11 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       return;
    }
    DRAWN.store(channel as u64, Ordering::Relaxed);
+   #[cfg(all(x86_desktop, windows))]
+   if PANE.load(Ordering::Relaxed) != pane {
+      crate::unread_badge::active::pane_drawn(pane);
+   }
+   PANE.store(pane, Ordering::Relaxed);
    let pane = ptr::with_exposed_provenance::<u8>(pane);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::ctrl_enter::message_box_drawn(
@@ -318,22 +427,85 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       unsafe { pane.add(input.editor).cast::<u64>().read_unaligned() },
       LIST_DRAWN.get(),
    );
-   let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-   if !pending.iter().any(|edit| edit.channel == channel as u64) {
+   let requests: Vec<_> = PENDING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .extract_if(.., |request| {
+         request.channel == channel as u64
+            && match &request.action {
+               Action::Insert { focus: true, .. } => true,
+               Action::Read { front, .. }
+               | Action::Visible { front, .. }
+               | Action::Insert { front, .. } => {
+                  crate::clients::reads_as(pane.addr(), *front)
+               },
+            }
+      })
+      .map(|request| request.action)
+      .collect();
+   if requests.is_empty() {
       return;
    }
    let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
-   let edits: Vec<_> = pending
-      .extract_if(.., |edit| edit.channel == channel as u64)
-      .collect();
-   drop(pending);
    // SAFETY: the pane owns this editor entity. Its render has returned and
    // released its child leases. The Context still borrows the App.
    let (editor, app) = unsafe { (pane.add(input.editor), cx.read()) };
-   for edit in edits {
-      // SAFETY: as above, on GPUI's thread.
-      if unsafe { insert_text(input.insert, editor, app, &edit.text) } {
-         let _ = edit.done.send(());
+   // Read once before any edits scheduled for the same draw.
+   let text = requests
+      .iter()
+      .any(|op| matches!(op, Action::Read { .. }))
+      .then(|| {
+         // SAFETY: the pane still owns this unleased editor on GPUI's thread.
+         unsafe { crate::modal::editor_text(app, editor) }
+      })
+      .flatten();
+   let mut focus = false;
+   for action in requests {
+      match action {
+         Action::Visible { done, .. } => {
+            let _ = done.send(());
+         },
+         Action::Read { done, .. } => {
+            if let Some(text) = &text {
+               let _ = done.send(text.clone());
+            }
+         },
+         Action::Insert {
+            text,
+            focus: take_focus,
+            done,
+            ..
+         } => {
+            // SAFETY: as above, on GPUI's thread.
+            if unsafe { insert_text(input.insert, editor, app, &text) } {
+               focus |= take_focus;
+               let _ = done.send(());
+            }
+         },
       }
    }
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if focus {
+      // SAFETY: the live Window this render draws into, on GPUI's thread, and
+      // the pane's editor `Entity`, which opens with its id.
+      unsafe {
+         crate::ctrl_enter::focus(
+            window.cast_mut().cast::<u8>(),
+            editor.cast::<u64>().read_unaligned(),
+         );
+      }
+   }
+   // Linux arm64 has no rich text focus to give.
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   let _ = focus;
+}
+
+#[test]
+fn buttons_follow_their_pane_when_the_other_box_redraws() {
+   remember(1, 10);
+   remember(2, 20);
+   remember(1, 30);
+   assert_eq!(channel_in(1), Some(30));
+   assert_eq!(channel_in(2), Some(20));
+   assert_eq!(channel_in(0), None);
 }

@@ -17,15 +17,32 @@ use std::{
    thread,
 };
 
+use windows_sys::Win32::{
+   Foundation::ERROR_NOT_FOUND,
+   Security::Credentials::{
+      CRED_PERSIST_LOCAL_MACHINE,
+      CRED_TYPE_GENERIC,
+      CREDENTIALW,
+      CredDeleteW,
+      CredFree,
+      CredReadW,
+      CredWriteW,
+   },
+};
+
 use crate::{
    Autostart,
    DesktopHost,
    Error,
    Pick,
+   Pointer,
    TrayAction,
 };
 
+mod icon;
+
 const CF_UNICODETEXT: u32 = 13;
+const SM_SWAPBUTTON: i32 = 23;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const SW_SHOWNORMAL: i32 = 1;
 
@@ -34,6 +51,8 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_COMMAND: u32 = 0x0111;
 const WM_USER: u32 = 0x0400;
 const WM_TRAY: u32 = WM_USER + 1;
+/// Asks the tray thread to add or remove the icon to match the wanted state.
+const WM_TRAY_SYNC: u32 = WM_USER + 2;
 const WM_LBUTTONUP: usize = 0x0202;
 const WM_LBUTTONDBLCLK: usize = 0x0203;
 const WM_RBUTTONUP: usize = 0x0205;
@@ -69,12 +88,14 @@ const DIB_RGB_COLORS: u32 = 0;
 static TRAY: Mutex<Tray> = Mutex::new(Tray::Idle(Vec::new()));
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
-/// Balloons wait in `Idle` and `Starting` until the icon is up. The handles
-/// are kept as addresses so the state is `Send`.
+/// Balloons wait in `Idle` and `Starting` until the window is up. The handles
+/// are kept as addresses so the state is `Send`. `shown` is whether the icon
+/// is added, which only the tray thread changes; balloons need it, so while
+/// it is hidden notices go out as toasts.
 enum Tray {
    Idle(Vec<(String, String)>),
    Starting(Vec<(String, String)>),
-   Ready { hwnd: usize, icon: usize },
+   Ready { hwnd: usize, icon: usize, shown: bool },
    Gone,
 }
 
@@ -105,7 +126,7 @@ struct Point {
 }
 
 #[repr(C)]
-struct Msg {
+pub struct Msg {
    hwnd:    *mut c_void,
    message: u32,
    wparam:  usize,
@@ -204,6 +225,8 @@ unsafe extern "system" {
    ) -> i32;
    fn DestroyMenu(menu: *mut c_void) -> i32;
    fn GetCursorPos(pt: *mut Point) -> i32;
+   fn GetAsyncKeyState(key: i32) -> i16;
+   fn GetSystemMetrics(index: i32) -> i32;
    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
    fn PostQuitMessage(code: i32);
    fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
@@ -234,6 +257,7 @@ unsafe extern "system" {
    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
    fn GlobalLock(mem: *mut c_void) -> *mut c_void;
    fn GlobalUnlock(mem: *mut c_void) -> i32;
+   fn SetLastError(code: u32);
    fn GlobalFree(mem: *mut c_void) -> *mut c_void;
    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
    fn GetCurrentProcessId() -> u32;
@@ -244,6 +268,7 @@ unsafe extern "system" {
       name: *const u16,
    ) -> *mut c_void;
    fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+   fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -295,6 +320,8 @@ struct OpenFileNameW {
 #[link(name = "comdlg32")]
 unsafe extern "system" {
    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+   fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+   fn CommDlgExtendedError() -> u32;
 }
 
 const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
@@ -459,9 +486,13 @@ fn start_tray() {
       };
       *state = Tray::Starting(std::mem::take(pending));
    }
-   let _ = thread::Builder::new()
+   if let Err(err) = thread::Builder::new()
       .name("sunbird-tray".to_owned())
-      .spawn(run_tray_loop);
+      .spawn(run_tray_loop)
+   {
+      *tray() = Tray::Gone;
+      log::warn!("tray: {err}");
+   }
 }
 
 fn run_tray_loop() {
@@ -525,25 +556,20 @@ fn run_tray_loop() {
          DestroyWindow(hwnd);
          return;
       }
-      if !add_tray_icon(hwnd, icon) {
-         log::warn!("tray: Shell_NotifyIconW(NIM_ADD) failed");
-         *tray() = Tray::Gone;
-         DestroyWindow(hwnd);
-         DestroyIcon(icon);
-         return;
-      }
-
-      // Flush any startup notifications queued before the tray HWND was ready.
       let before = std::mem::replace(&mut *tray(), Tray::Ready {
-         hwnd: hwnd as usize,
-         icon: icon as usize,
+         hwnd:  hwnd as usize,
+         icon:  icon as usize,
+         shown: false,
       });
+      // After `Ready` is stored, so a change made while starting either
+      // reads here or posts `WM_TRAY_SYNC`.
+      sync_icon(hwnd);
       let pending = match before {
          Tray::Idle(pending) | Tray::Starting(pending) => pending,
          Tray::Ready { .. } | Tray::Gone => Vec::new(),
       };
-      for (t, b) in pending {
-         send_balloon(hwnd, icon, &t, &b);
+      for (title, body) in pending {
+         balloon(&title, &body);
       }
 
       let mut msg = Msg {
@@ -559,10 +585,49 @@ fn run_tray_loop() {
          DispatchMessageW(&raw const msg);
       }
 
-      *tray() = Tray::Gone;
-      let mut del = empty_nid(hwnd);
-      Shell_NotifyIconW(NIM_DELETE, &raw mut del);
+      let before = std::mem::replace(&mut *tray(), Tray::Gone);
+      if matches!(before, Tray::Ready { shown: true, .. }) {
+         let mut del = empty_nid(hwnd);
+         Shell_NotifyIconW(NIM_DELETE, &raw mut del);
+      }
       DestroyIcon(icon);
+   }
+}
+
+/// Adds or removes the icon to match [`crate::tray_icon_shown`]. Runs on the
+/// tray thread, the only one that changes `shown`, so the lock is free while
+/// the shell is called.
+fn sync_icon(hwnd: *mut c_void) {
+   let (icon, shown) = match *tray() {
+      Tray::Ready { icon, shown, .. } => (icon as *mut c_void, shown),
+      Tray::Idle(_) | Tray::Starting(_) | Tray::Gone => return,
+   };
+   let wanted = crate::tray_icon_shown();
+   if wanted == shown {
+      return;
+   }
+   let now = if wanted {
+      // SAFETY: `hwnd` and `icon` are the tray thread's live handles.
+      let added = unsafe { add_tray_icon(hwnd, icon) };
+      if !added {
+         log::warn!("tray: Shell_NotifyIconW(NIM_ADD) failed, notices go out as toasts");
+      }
+      added
+   } else {
+      let mut del = empty_nid(hwnd);
+      // SAFETY: deletes the icon this window added; `del` is a live local.
+      unsafe { Shell_NotifyIconW(NIM_DELETE, &raw mut del) };
+      false
+   };
+   if let Tray::Ready { shown, .. } = &mut *tray() {
+      *shown = now;
+   }
+}
+
+fn sync_tray_icon() {
+   if let Tray::Ready { hwnd, .. } = *tray() {
+      // SAFETY: posting to a window handle that died is refused, not unsafe.
+      unsafe { PostMessageW(hwnd as *mut c_void, WM_TRAY_SYNC, 0, 0) };
    }
 }
 
@@ -574,8 +639,8 @@ fn send_balloon(hwnd: *mut c_void, icon: *mut c_void, title: &str, body: &str) {
    fill_wide(&mut nid.sz_info_title, title);
    fill_wide(&mut nid.sz_info, body);
    // SAFETY: `hwnd` is a live tray window registered via NIM_ADD.
-   unsafe {
-      Shell_NotifyIconW(NIM_MODIFY, &raw mut nid);
+   if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw mut nid) } == 0 {
+      toast::notify(title, body);
    }
 }
 
@@ -588,8 +653,16 @@ fn balloon(title: &str, body: &str) {
          }
          return;
       },
-      Tray::Ready { hwnd, icon } => (*hwnd, *icon),
-      Tray::Gone => return,
+      Tray::Ready {
+         hwnd,
+         icon,
+         shown: true,
+      } => (*hwnd, *icon),
+      Tray::Ready { shown: false, .. } | Tray::Gone => {
+         drop(state);
+         toast::notify(title, body);
+         return;
+      },
    };
    drop(state);
    send_balloon(hwnd as *mut c_void, icon as *mut c_void, title, body);
@@ -616,16 +689,20 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> isize {
    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
    if taskbar_msg != 0 && msg == taskbar_msg {
-      let icon = match *tray() {
-         Tray::Ready { icon, .. } => icon as *mut c_void,
-         Tray::Idle(_) | Tray::Starting(_) | Tray::Gone => return 0,
-      };
-      // SAFETY: re-registering tray icon after explorer.exe restart.
-      unsafe { add_tray_icon(hwnd, icon) };
+      // A restarted Explorer has lost the icon, so it is added again if
+      // wanted.
+      if let Tray::Ready { shown, .. } = &mut *tray() {
+         *shown = false;
+      }
+      sync_icon(hwnd);
       return 0;
    }
 
    match msg {
+      WM_TRAY_SYNC => {
+         sync_icon(hwnd);
+         0
+      },
       WM_TRAY => {
          #[expect(
             clippy::cast_sign_loss,
@@ -703,41 +780,56 @@ fn copy(text: &str) -> Result<(), Error> {
    let units = wide(text);
    let bytes = units.len() * size_of::<u16>();
 
-   // SAFETY: Win32 clipboard APIs with checked return values; memory is freed
-   // on any error before SetClipboardData takes ownership.
+   let owner = match *tray() {
+      Tray::Ready { hwnd, .. } => hwnd as *mut c_void,
+      _ => ptr::null_mut(),
+   };
+   // SAFETY: `mem` holds the NUL-terminated UTF-16 data and stays ours
+   // until SetClipboardData succeeds. No clipboard data is read.
    unsafe {
-      if OpenClipboard(ptr::null_mut()) == 0 {
-         return Err(os_err("OpenClipboard"));
-      }
-      if EmptyClipboard() == 0 {
-         let err = os_err("EmptyClipboard");
-         CloseClipboard();
-         return Err(err);
-      }
       let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
       if mem.is_null() {
-         let err = os_err("GlobalAlloc");
-         CloseClipboard();
-         return Err(err);
+         return Err(os_err("GlobalAlloc"));
       }
       let locked = GlobalLock(mem);
       if locked.is_null() {
          let err = os_err("GlobalLock");
          GlobalFree(mem);
-         CloseClipboard();
          return Err(err);
       }
       ptr::copy_nonoverlapping(units.as_ptr(), locked.cast::<u16>(), units.len());
-      GlobalUnlock(mem);
-      if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
-         let err = os_err("SetClipboardData");
+      // Unlocking the last lock returns zero even on success.
+      SetLastError(0);
+      if GlobalUnlock(mem) == 0 && std::io::Error::last_os_error().raw_os_error() != Some(0) {
+         let err = os_err("GlobalUnlock");
          GlobalFree(mem);
-         CloseClipboard();
          return Err(err);
       }
-      CloseClipboard();
+      let mut retries = 5;
+      while OpenClipboard(owner) == 0 {
+         if retries == 0 {
+            let err = os_err("OpenClipboard");
+            GlobalFree(mem);
+            return Err(err);
+         }
+         retries -= 1;
+         thread::sleep(std::time::Duration::from_millis(10));
+      }
+      let result = if EmptyClipboard() == 0 {
+         Err(os_err("EmptyClipboard"))
+      } else if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+         Err(os_err("SetClipboardData"))
+      } else {
+         Ok(())
+      };
+      if result.is_err() {
+         GlobalFree(mem);
+      }
+      if CloseClipboard() == 0 && result.is_ok() {
+         return Err(os_err("CloseClipboard"));
+      }
+      result
    }
-   Ok(())
 }
 
 /// Opens `target` from a thread of its own. `ShellExecuteW` pumps window
@@ -765,7 +857,7 @@ fn open(target: &str) -> Result<(), Error> {
 
 /// `ShellExecuteW` with COM set up first, as it needs for the shell
 /// extensions it may hand `target` to.
-fn shell_open(target: &str) -> Result<(), Error> {
+pub fn shell_open(target: &str) -> Result<(), Error> {
    /// `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`.
    const COINIT: u32 = 0x2 | 0x4;
    // SAFETY: initializes COM for this new thread only, and is undone below
@@ -801,9 +893,11 @@ fn shell_execute(target: &str) -> Result<(), Error> {
    Ok(())
 }
 
-/// Opens the native Windows file picker filtered to `pick`'s extensions.
-fn pick_path(pick: &Pick) -> Option<PathBuf> {
-   let mut file_buf = vec![0u16; 32_768];
+fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+   use std::os::windows::ffi::OsStringExt as _;
+
+   let mut file_buf = wide(save.unwrap_or_default());
+   file_buf.resize(32_768.max(file_buf.len()), 0);
    let patterns = pick.patterns();
    let filter: Vec<u16> = format!(
       "{} ({})\0{}\0All Files (*.*)\0*.*\0\0",
@@ -833,7 +927,7 @@ fn pick_path(pick: &Pick) -> Option<PathBuf> {
       n_max_file_title:    0,
       lpstr_initial_dir:   ptr::null(),
       lpstr_title:         title.as_ptr(),
-      flags:               OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+      flags:               OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
       n_file_offset:       0,
       n_file_extension:    0,
       lpstr_def_ext:       def_ext.as_ptr(),
@@ -844,16 +938,32 @@ fn pick_path(pick: &Pick) -> Option<PathBuf> {
       dw_reserved:         0,
       flags_ex:            0,
    };
-   // SAFETY: all pointers in `ofn` stay valid for the duration of the modal
-   // `GetOpenFileNameW` call.
-   if unsafe { GetOpenFileNameW(&raw mut ofn) } == 0 {
-      return None;
+   // SAFETY: all buffers in `ofn` live through the modal call. Both APIs
+   // use the same OPENFILENAMEW layout and buffer size in UTF-16 units.
+   let picked = unsafe {
+      if save.is_some() {
+         GetSaveFileNameW(&raw mut ofn)
+      } else {
+         ofn.flags |= OFN_FILEMUSTEXIST;
+         GetOpenFileNameW(&raw mut ofn)
+      }
+   };
+   if picked == 0 {
+      // SAFETY: reads the error of this thread's last common dialog.
+      let code = unsafe { CommDlgExtendedError() };
+      return if code == 0 {
+         Ok(None)
+      } else {
+         Err(Error::Platform {
+            message: format!("file dialog failed ({code})"),
+         })
+      };
    }
    let nul = file_buf
       .iter()
       .position(|&c| c == 0)
       .unwrap_or(file_buf.len());
-   Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul])))
+   Ok(Some(std::ffi::OsString::from_wide(&file_buf[..nul]).into()))
 }
 
 /// `MB_SETFOREGROUND | MB_TOPMOST`, so a box opened from a worker thread
@@ -944,6 +1054,84 @@ unsafe extern "system" {
    fn RegCloseKey(key: isize) -> i32;
 }
 
+/// The credential `owner` keeps `name` under. Windows ignores the case of a
+/// target, so a capital is marked to keep `Code` and `code` apart.
+fn secret_target(owner: &str, name: &str) -> Vec<u16> {
+   let mut target = "Sunbird plugin ".to_owned();
+   for letter in owner.chars().chain(['/']).chain(name.chars()) {
+      if letter.is_ascii_uppercase() {
+         target.push('^');
+      }
+      target.push(letter);
+   }
+   wide(&target)
+}
+
+/// Whether credential call `call`, which returned `done`, found its target.
+fn found(done: i32, call: &str) -> Result<bool, Error> {
+   if done != 0 {
+      return Ok(true);
+   }
+   let err = std::io::Error::last_os_error();
+   if err.raw_os_error() == Some(ERROR_NOT_FOUND.cast_signed()) {
+      return Ok(false);
+   }
+   Err(Error::Platform {
+      message: format!("{call}: {err}"),
+   })
+}
+
+fn secret(owner: &str, name: &str) -> Result<Option<String>, Error> {
+   let target = secret_target(owner, name);
+   let mut credential = ptr::null_mut();
+   // SAFETY: `target` is NUL-terminated, and `credential` takes the pointer.
+   let read = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &raw mut credential) };
+   if !found(read, "CredReadW")? {
+      return Ok(None);
+   }
+   // SAFETY: a read credential is live until it is freed here, and its blob is
+   // null only when it is empty.
+   let blob = unsafe {
+      let blob = (*credential).CredentialBlob;
+      let bytes = if blob.is_null() {
+         Vec::new()
+      } else {
+         std::slice::from_raw_parts(blob, (*credential).CredentialBlobSize as usize).to_vec()
+      };
+      CredFree(credential.cast());
+      bytes
+   };
+   String::from_utf8(blob).map(Some).map_err(|_| {
+      Error::Platform {
+         message: "the credential is not one Sunbird made".to_owned(),
+      }
+   })
+}
+
+fn set_secret(owner: &str, name: &str, value: Option<&str>) -> Result<(), Error> {
+   let target = secret_target(owner, name);
+   let Some(value) = value else {
+      // SAFETY: `target` is NUL-terminated.
+      let deleted = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+      return found(deleted, "CredDeleteW").map(drop);
+   };
+   let credential = CREDENTIALW {
+      Type: CRED_TYPE_GENERIC,
+      TargetName: target.as_ptr().cast_mut(),
+      CredentialBlobSize: u32::try_from(value.len()).map_err(|_| Error::Platform {
+         message: "credential too large".to_owned(),
+      })?,
+      CredentialBlob: value.as_ptr().cast_mut(),
+      Persist: CRED_PERSIST_LOCAL_MACHINE,
+      ..CREDENTIALW::default()
+   };
+   // SAFETY: `target` and `value` outlive the call, which copies them.
+   if unsafe { CredWriteW(&raw const credential, 0) } == 0 {
+      return Err(os_err("CredWriteW"));
+   }
+   Ok(())
+}
+
 /// `launcher` quoted and followed by `args`, as a Run value. UTF-16 keeps a
 /// name that is not valid Unicode intact, and file names cannot hold `"`.
 fn run_command(launcher: &Path, args: &str) -> Vec<u16> {
@@ -995,7 +1183,7 @@ fn claim_links() -> Result<(), Error> {
    let phoenix = phoenix_exe()?;
    let watched = open_key(PROTOCOL_KEY, KEY_NOTIFY)?;
    spawn_watch("discord links", watched, move || {
-      let reclaim = read_value(LINK_KEY, "")
+      let reclaim = read_value(LINK_KEY, "")?
          .is_none_or(|current| current != command && current.to_lowercase().contains(&phoenix));
       if reclaim { write_value(LINK_KEY, "", Some(&command)) } else { Ok(()) }
    })
@@ -1011,7 +1199,7 @@ fn claim_startup() -> Result<(), Error> {
    let phoenix = phoenix_exe()?;
    let watched = open_key(RUN_KEY, KEY_NOTIFY)?;
    spawn_watch("discord startup", watched, move || {
-      let ours = read_value(RUN_KEY, RUN_VALUE).is_some();
+      let ours = read_value(RUN_KEY, RUN_VALUE)?.is_some();
       for (name, command) in string_values(RUN_KEY)? {
          if name == RUN_VALUE {
             continue;
@@ -1042,7 +1230,7 @@ fn phoenix_exe() -> Result<String, Error> {
 }
 
 /// Runs `check` now and again after every change under `watched`, on a thread
-/// of its own, until it fails.
+/// of its own. A failed check can be retried on the next change.
 fn spawn_watch(
    what: &'static str,
    watched: isize,
@@ -1053,6 +1241,8 @@ fn spawn_watch(
       let changed = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
       if changed.is_null() {
          log::warn!("{what}: CreateEventW: {}", std::io::Error::last_os_error());
+         // SAFETY: the caller transferred the open key to this thread.
+         unsafe { RegCloseKey(watched) };
          return;
       }
       loop {
@@ -1065,14 +1255,24 @@ fn spawn_watch(
          if armed != 0 {
             let err = std::io::Error::from_raw_os_error(armed);
             log::warn!("{what}: RegNotifyChangeKeyValue: {err}");
-            return;
+            break;
          }
          if let Err(err) = check() {
             log::warn!("{what}: {err}");
-            return;
          }
-         // SAFETY: `changed` is a live event handle.
-         unsafe { WaitForSingleObject(changed, INFINITE) };
+         // SAFETY: `changed` is a live auto-reset event.
+         if unsafe { WaitForSingleObject(changed, INFINITE) } != 0 {
+            log::warn!(
+               "{what}: WaitForSingleObject: {}",
+               std::io::Error::last_os_error()
+            );
+            break;
+         }
+      }
+      // SAFETY: close the watched key before its event, both owned by this thread.
+      unsafe {
+         RegCloseKey(watched);
+         CloseHandle(changed);
       }
    };
    thread::Builder::new()
@@ -1080,6 +1280,8 @@ fn spawn_watch(
       .spawn(watch)
       .map(drop)
       .map_err(|err| {
+         // SAFETY: the thread never started, so the key is still ours.
+         unsafe { RegCloseKey(watched) };
          Error::Platform {
             message: format!("{what} thread: {err}"),
          }
@@ -1088,28 +1290,32 @@ fn spawn_watch(
 
 /// Value `name` of `HKEY_CURRENT_USER\{sub_key}`, when it is a string. An
 /// empty `name` is the key's default value.
-fn read_value(sub_key: &str, name: &str) -> Option<String> {
+fn read_value(sub_key: &str, name: &str) -> Result<Option<String>, Error> {
    let sub_key = wide(sub_key);
-   let name = (!name.is_empty()).then(|| wide(name));
-   let mut buf = [0u16; 1024];
-   let mut len = u32::try_from(size_of_val(&buf)).unwrap_or(u32::MAX);
-   // SAFETY: `sub_key` and `name` are NUL-terminated and `len` is `buf`'s size
-   // in bytes.
-   let read = unsafe {
-      RegGetValueW(
-         HKEY_CURRENT_USER,
-         sub_key.as_ptr(),
-         name.as_ref().map_or(ptr::null(), Vec::as_ptr),
-         RRF_RT_REG_SZ,
-         ptr::null_mut(),
-         buf.as_mut_ptr().cast(),
-         &raw mut len,
-      )
-   };
-   if read != 0 {
-      return None;
+   let name = wide(name);
+   let mut buf = vec![0u16; 1024];
+   loop {
+      let mut len = u32::try_from(size_of_val(buf.as_slice())).unwrap_or(u32::MAX);
+      // SAFETY: both strings are NUL-terminated and `len` counts writable bytes.
+      let read = unsafe {
+         RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+         )
+      };
+      let units = (len as usize).div_ceil(2);
+      match read {
+         0 => return Ok(Some(utf16_text(&buf[..units]))),
+         ERROR_FILE_NOT_FOUND => return Ok(None),
+         ERROR_MORE_DATA if units > buf.len() && units <= 1 << 20 => buf.resize(units, 0),
+         err => return Err(reg_err("RegGetValueW", err)),
+      }
    }
-   Some(utf16_text(&buf[..len as usize / 2]))
 }
 
 /// The string values of `HKEY_CURRENT_USER\{sub_key}` as names and data.
@@ -1244,6 +1450,39 @@ fn reg_err(what: &str, code: i32) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
+   #[expect(
+      clippy::cast_precision_loss,
+      reason = "screen pixels stay far inside what f32 counts exactly"
+   )]
+   fn pointer() -> Option<Pointer> {
+      let mut at = Point { x: 0, y: 0 };
+      // SAFETY: `at` is a live `POINT` the call only writes.
+      if unsafe { GetCursorPos(&raw mut at) } == 0 {
+         return None;
+      }
+      // `GetAsyncKeyState` reads physical buttons, so a left-handed setup's
+      // primary is `VK_RBUTTON`. The high bit is held now; the low bit only
+      // says it was pressed since the last read.
+      // SAFETY: no preconditions.
+      let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+      // SAFETY: no preconditions.
+      let down = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) } < 0;
+      let scale = crate::webview::window_metrics().map_or(1.0, |(_, scale)| scale);
+      Some(Pointer {
+         x:            at.x as f32 / scale,
+         y:            at.y as f32 / scale,
+         primary_down: down,
+      })
+   }
+
+   fn pointer_in_window() -> Option<(f32, f32)> {
+      crate::webview::pointer()
+   }
+
+   fn window_size() -> Option<(f32, f32)> {
+      crate::webview::window_metrics().map(|(size, _)| size)
+   }
+
    fn alert(title: &str, body: &str) {
       message_box(title, body, MB_ICONWARNING);
    }
@@ -1254,6 +1493,10 @@ impl DesktopHost for Host {
 
    fn launcher() -> Option<PathBuf> {
       launcher()
+   }
+
+   fn set_app_icon(icon: Option<&Path>) -> Result<(), Error> {
+      icon::set(icon)
    }
 
    fn set_autostart(mode: Autostart) -> Result<(), Error> {
@@ -1276,8 +1519,16 @@ impl DesktopHost for Host {
       open(target)
    }
 
-   fn pick_path(pick: &Pick) -> Option<PathBuf> {
-      pick_path(pick)
+   fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+      pick_path(pick, save)
+   }
+
+   fn secret(owner: &str, name: &str) -> Result<Option<String>, Error> {
+      secret(owner, name)
+   }
+
+   fn set_secret(owner: &str, name: &str, value: Option<&str>) -> Result<(), Error> {
+      set_secret(owner, name, value)
    }
 
    fn notify(title: &str, body: &str) {
@@ -1298,6 +1549,10 @@ impl DesktopHost for Host {
 
    fn start_tray() {
       start_tray();
+   }
+
+   fn sync_tray_icon() {
+      sync_tray_icon();
    }
 }
 
@@ -1784,6 +2039,30 @@ mod toast {
       })
    }
 
+   /// Shows a plain notice in place of a tray balloon while the icon is
+   /// hidden. One tag, so each replaces the last, as balloons do, and
+   /// [`SHOWN`] holds one. Shown from a thread of its own, since callers may
+   /// be on Discord's UI thread.
+   pub fn notify(title: &str, body: &str) {
+      let xml = format!(
+         r#"<toast launch=""><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
+         escape(title),
+         escape(body)
+      );
+      let spawned = thread::Builder::new()
+         .name("sunbird-toast".to_owned())
+         .spawn(move || {
+            // SAFETY: initializes this new thread, which nothing else uses.
+            let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            if init < 0 || show("notice", &xml, None, false).is_none() {
+               log::info!("toast: the notice could not be shown");
+            }
+         });
+      if let Err(err) = spawned {
+         log::info!("toast: {err}");
+      }
+   }
+
    pub fn ask(ask: &Ask<'_>) -> bool {
       let xml = format!(
          r#"<toast launch=""><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual>{}</toast>"#,
@@ -1825,5 +2104,33 @@ mod toast {
          };
          (updated == S_OK).then_some(())
       })
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn credentials_keep_owners_names_and_capitals_apart() {
+      // The dot keeps this test outside every plugin namespace.
+      let owner = format!("test.{}", std::process::id());
+      let other = format!("{owner}-other");
+      let read = |owner: &str, name: &str| secret(owner, name).unwrap();
+      let most = "\u{e9}".repeat(512);
+
+      assert!(read(&owner, "code").is_none());
+      assert!(read(&owner, "Code").is_none());
+      set_secret(&owner, "code", Some("one")).unwrap();
+      set_secret(&owner, "code", Some(&most)).unwrap();
+      set_secret(&owner, "Code", Some("capital")).unwrap();
+      assert_eq!(read(&owner, "code"), Some(most));
+      assert_eq!(read(&other, "code"), None);
+
+      set_secret(&owner, "code", None).unwrap();
+      set_secret(&owner, "code", None).unwrap();
+      assert_eq!(read(&owner, "code"), None);
+      assert_eq!(read(&owner, "Code").as_deref(), Some("capital"));
+      set_secret(&owner, "Code", None).unwrap();
    }
 }

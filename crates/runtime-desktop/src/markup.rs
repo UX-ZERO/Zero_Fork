@@ -5,6 +5,11 @@
 
 use std::{
    collections::HashSet,
+   hash::{
+      BuildHasher,
+      BuildHasherDefault,
+      DefaultHasher,
+   },
    sync::{
       Arc,
       Mutex,
@@ -34,8 +39,21 @@ use crate::mana_theme::{
 /// A message's markup and the names it shows.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Prepared {
-   pub markup: Markup,
-   pub names:  Names,
+   pub markup:  Markup,
+   pub names:   Names,
+   source_hash: u64,
+}
+
+const SPOILER_HASH: BuildHasherDefault<DefaultHasher> = BuildHasherDefault::new();
+
+impl Prepared {
+   /// Dialogs share message zero, and one message can have several accessories.
+   /// Hash the text once at preparation so redraws only hash four numbers.
+   pub fn spoiler_key(&self, message: u64, line: usize, span: usize) -> u64 {
+      SPOILER_HASH
+         .hash_one((message, self.source_hash, line, span))
+         .max(1)
+   }
 }
 
 /// `text` parsed as markup under message `message_id`, with the names its
@@ -46,15 +64,42 @@ pub fn prepare(text: &str, message_id: u64) -> Option<Arc<Prepared>> {
    }
    let markup = markup::parse(text);
    let names = markup::names_for(&markup, message_id, live_guild(message_id));
-   Some(Arc::new(Prepared { markup, names }))
+   Some(Arc::new(Prepared {
+      markup,
+      names,
+      source_hash: SPOILER_HASH.hash_one(text),
+   }))
+}
+
+/// `text` prepared for a plugin's dialog, which has no message or server.
+/// Dialogs redraw every frame, so each text is parsed and its names read once.
+pub fn prepare_dialog(text: &str) -> Option<Arc<Prepared>> {
+   static PREPARED: Mutex<Vec<(String, Arc<Prepared>)>> = Mutex::new(Vec::new());
+   let mut held = PREPARED.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some((_, prepared)) = held.iter().find(|(held, _)| held == text) {
+      return Some(Arc::clone(prepared));
+   }
+   let prepared = prepare(text, 0)?;
+   // ponytail: emptied whole at 64 texts, an LRU if dialogs ever hold more.
+   if held.len() >= 64 {
+      held.clear();
+   }
+   held.push((text.to_owned(), Arc::clone(&prepared)));
+   drop(held);
+   Some(prepared)
 }
 
 /// The server of message `id` from the row that drew it last.
 fn live_guild(id: u64) -> Server {
-   live_server(id).unwrap_or(Server::Unknown)
+   live_server(id, |channel| {
+      let state = phoenix_runtime::state()?;
+      let database = phoenix_runtime::store::database(&state.files_dir()).ok()?;
+      Some(markup::channel_guild(&database, channel).map_or(Server::Direct, Server::In))
+   })
+   .unwrap_or(Server::Unknown)
 }
 
-fn live_server(id: u64) -> Option<Server> {
+pub fn live_server(id: u64, resolve: impl FnOnce(u64) -> Option<Server>) -> Option<Server> {
    #[derive(serde::Deserialize)]
    struct Placed {
       channel_id: Option<String>,
@@ -65,10 +110,7 @@ fn live_server(id: u64) -> Option<Server> {
    if let Some(guild) = placed.guild_id.and_then(|guild| guild.parse().ok()) {
       return Some(Server::In(guild));
    }
-   let channel = placed.channel_id?.parse().ok()?;
-   let state = phoenix_runtime::state()?;
-   let database = phoenix_runtime::store::database(&state.files_dir()).ok()?;
-   Some(markup::channel_guild(&database, channel).map_or(Server::Direct, Server::In))
+   resolve(placed.channel_id?.parse().ok()?)
 }
 
 /// The local clock, its hour cycle read once.
@@ -84,21 +126,11 @@ pub fn now() -> i64 {
       .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Spoilers pressed open, by [`spoiler_key`].
+/// Spoilers pressed open, by [`Prepared::spoiler_key`].
 static REVEALED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
 /// Spoilers kept open before all close again, so the set stays bounded.
 const REVEALED_LIMIT: usize = 4096;
-
-/// A nonzero key for the `span`th span of `line` under `message`.
-pub const fn spoiler_key(message: u64, line: usize, span: usize) -> u64 {
-   let mix = message
-      .rotate_left(17)
-      .wrapping_add((line as u64) << 32)
-      .wrapping_add(span as u64)
-      .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-   mix | 1
-}
 
 pub fn revealed(key: u64) -> bool {
    REVEALED
@@ -170,4 +202,22 @@ pub fn palette() -> Palette {
    };
    *cached = Some((Instant::now(), palette));
    palette
+}
+
+#[test]
+fn spoiler_reveals_follow_the_same_text_and_position_across_redraws() {
+   let key = |text: &str, message, line, span| {
+      prepare(text, message)
+         .unwrap()
+         .spoiler_key(message, line, span)
+   };
+   let first = key("||one||", 0, 0, 0);
+   assert_ne!(first, 0);
+   assert_eq!(first, key("||one||", 0, 0, 0));
+   assert_ne!(first, key("||two||", 0, 0, 0));
+   assert_ne!(first, key("||one||", 42, 0, 0));
+   assert_ne!(key("||one||", 42, 0, 0), key("||two||", 42, 0, 0));
+   // A line increment used to alias an ID increment of 2^15.
+   let lines = "||one||\n||two||";
+   assert_ne!(key(lines, 42, 1, 0), key(lines, 42 + (1 << 15), 0, 0));
 }

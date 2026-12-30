@@ -289,6 +289,8 @@ enum Mode {
 static MODE: OnceLock<Mode> = OnceLock::new();
 /// Whether the Sunbird entry was clicked since the last page change.
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// Another Sunbird page was picked while one shows, not drawn yet.
+static SWAPPED: AtomicBool = AtomicBool::new(false);
 static ORIG_SECTION: OnceLock<OrigSection> = OnceLock::new();
 static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
 static ORIG_SIDEBAR: OnceLock<SidebarFn> = OnceLock::new();
@@ -728,26 +730,48 @@ fn sunbird_title(sret: *mut c_void, title: &Title) -> *mut c_void {
    // name.
    const HASH: u64 = 0x5355_4E42_4952_4400;
    let tab = gpui::selected_tab();
-   let key = tab.id();
-   let name = tab.title();
+   // SAFETY: `sret` is the caller's slot for a page's name, which translate
+   // fills with the same type.
+   unsafe { translate(title, sret, tab.id(), HASH + tab as u64, tab.title()) }
+}
 
+/// Fills `sret` with the text of `key`, or `english` when the language
+/// Discord shows has none.
+///
+/// # Safety
+///
+/// `sret` is writable for a `SharedString`.
+unsafe fn translate(
+   title: &Title,
+   sret: *mut c_void,
+   key: &'static str,
+   hash: u64,
+   english: &'static str,
+) -> *mut c_void {
    let default = Untranslated {
-      text: name.as_ptr(),
-      len:  name.len(),
+      text: english.as_ptr(),
+      len:  english.len(),
       one:  1,
       zero: 0,
    };
-   // SAFETY: `sret` is the caller's slot for a page's name, which translate
-   // fills with the same type; the key and default are static.
-   unsafe {
-      (title.translate)(
-         sret,
-         key.as_ptr(),
-         key.len(),
-         HASH + tab as u64,
-         &raw const default,
-      )
-   }
+   // SAFETY: the caller's `sret`; the key and default are static.
+   unsafe { (title.translate)(sret, key.as_ptr(), key.len(), hash, &raw const default) }
+}
+
+/// Discord's text for `key`, whose `xxh64` is `hash`, in the language it
+/// shows, `None` when translate didn't decode. What an `Arc` answer holds is
+/// never freed, so callers keep it.
+pub fn translated(key: &'static str, hash: u64, english: &'static str) -> Option<String> {
+   let title = TITLE.get()?;
+   let mut text = SharedString::from_static("");
+   // SAFETY: `text` is a `SharedString`, read back right after.
+   let (at, len) = unsafe {
+      translate(title, (&raw mut text).cast(), key, hash, english);
+      SharedString::text_at((&raw const text).cast())
+   }?;
+   // SAFETY: `text` lives and holds `len` bytes at `at`.
+   let text = unsafe { std::slice::from_raw_parts(at, len) };
+   String::from_utf8(text.to_vec()).ok()
 }
 
 /// The header's call of the page-name function for its title.
@@ -914,7 +938,10 @@ unsafe extern "C" fn sidebar_detour(
 ) -> *mut RawAnyElement {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    // SAFETY: the Settings sidebar receives the live Window on GPUI's UI thread.
-   unsafe { crate::redraw::capture(crate::redraw::Target::Settings, window) };
+   unsafe {
+      crate::redraw::capture(crate::redraw::Target::Settings, window);
+      crate::redraw::capture_parent(crate::redraw::Target::SettingsPane, window);
+   }
    let Some(orig) = ORIG_SIDEBAR.get().copied() else {
       return sret;
    };
@@ -1133,7 +1160,10 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
    gpui::select_tab(Tab::ALL[PAGE]);
    open();
    // The Settings redraw target is the page body's view, and the header
-   // showing the tab's title is Discord's own.
+   // showing the tab's title is Discord's own. On macOS a forced redraw draws
+   // only views that changed, so the header's is told too.
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate(&[crate::redraw::Target::SettingsPane]);
    crate::modal::force_redraw();
 }
 
@@ -1149,9 +1179,22 @@ unsafe extern "C" fn entry_clicked(
 
 /// Shows Sunbird and has the sidebar's redraw select page 24 under it.
 fn open() {
+   if OPEN.load(Ordering::Acquire) {
+      back_to_top();
+   }
    PENDING.store(true, Ordering::Release);
    OPEN.store(true, Ordering::Release);
    refresh();
+}
+
+/// Has the next draw of the Sunbird page that shows start at its top.
+pub fn back_to_top() {
+   SWAPPED.store(true, Ordering::Release);
+}
+
+/// Whether the page now drawn takes the place of another Sunbird page, once.
+pub fn take_swapped() -> bool {
+   SWAPPED.swap(false, Ordering::AcqRel)
 }
 
 pub fn refresh() {

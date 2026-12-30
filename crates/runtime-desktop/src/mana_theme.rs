@@ -19,9 +19,9 @@ use std::{
    },
    sync::{
       Arc,
-      Condvar,
       LazyLock,
       Mutex,
+      MutexGuard,
       OnceLock,
       PoisonError,
       atomic::{
@@ -32,6 +32,7 @@ use std::{
          Ordering,
       },
    },
+   thread::JoinHandle,
    time::{
       Duration,
       SystemTime,
@@ -39,23 +40,31 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::mana_theme::ManaThemeLayout;
+use phoenix_sigs::locate::mana_theme::{
+   GradientLayout,
+   ManaThemeLayout,
+};
 use phoenix_themes::{
    Color,
+   Param,
    Picked,
    ResolvedPalette,
    ThemeConfig,
    ThemeMode,
    ThemeSpec,
    elements::Elements,
-   load_active_spec,
-   load_config,
+   params::{
+      parse_hex,
+      to_hex,
+   },
    read_contained_theme,
    save_config,
    spec::LOWEST_BACKGROUND,
-   valid_theme_file,
+   store::read_config,
+   theme_path,
 };
 use serde::Serialize;
+use serde_json::Value;
 
 /// Number of rotating owned `SemanticColors` buffers kept alive for tag-0
 /// publication. Consecutive `set_global` calls always receive distinct
@@ -67,6 +76,8 @@ type SetGlobalFn = unsafe extern "C" fn(*mut c_void, *mut u8);
 type PoolSetFn = unsafe extern "C" fn(usize, *mut u8, *mut c_void);
 type SyncPoolFn = unsafe extern "C" fn(*const c_void, *mut c_void) -> bool;
 type SyncThemeFn = unsafe extern "C" fn(*mut c_void);
+#[cfg(any(x86_desktop, target_os = "macos"))]
+type RaiseVersionFn = unsafe extern "C" fn();
 type DropInPlaceFn = unsafe extern "C" fn(*mut u8);
 type GetMutFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u32;
 
@@ -79,10 +90,13 @@ struct Hooks {
    size:            usize,
    colors_size:     usize,
    layout:          ManaThemeLayout,
+   gradient:        Option<GradientLayout>,
    /// Harmless static placeholder installed into `BaseSnapshot`'s tag-0 slot
    /// so snapshotting never allocates or leaks a color table on Discord theme
    /// switches.
    dummy_colors:    Box<[u64]>,
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   raise_version:   Option<RaiseVersionFn>,
 }
 
 impl Hooks {
@@ -98,6 +112,12 @@ static HOOKS: OnceLock<Hooks> = OnceLock::new();
 /// `pool_set`'s trampoline, published like [`ORIG_SET_GLOBAL`].
 static ORIG_POOL_SET: AtomicUsize = AtomicUsize::new(0);
 static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
+/// The color Discord's own gradient shows where the user area floats, packed
+/// as `0xRRGGBBAA << 32 | share`, `0` for none. A Sunbird theme clears the
+/// gradient, so [`SUNBIRD_THEMED`] turns it off.
+static GRADIENT_TINT: AtomicU64 = AtomicU64::new(0);
+/// Lock-free mirror of `ThemeState::patched_installed` for render passes.
+static SUNBIRD_THEMED: AtomicBool = AtomicBool::new(false);
 /// Lock-free active `--radius-scale` factor (`f32::NAN` bits = unset), synced
 /// from the resolved active mode's palette.
 static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
@@ -105,7 +125,7 @@ static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
 /// Lock-free cached `SunbirdPalette` RGBA words, refreshed once whenever
 /// `active_colors` changes so GPUI render passes never lock `STATE` or call
 /// `SemanticColors::get_mut`.
-static PALETTE_CACHE: [AtomicU32; 9] = {
+static PALETTE_CACHE: [AtomicU32; 10] = {
    let d = SunbirdPalette::DEFAULT.to_rgba_words();
    [
       AtomicU32::new(d[0]),
@@ -117,6 +137,7 @@ static PALETTE_CACHE: [AtomicU32; 9] = {
       AtomicU32::new(d[6]),
       AtomicU32::new(d[7]),
       AtomicU32::new(d[8]),
+      AtomicU32::new(d[9]),
    ]
 };
 
@@ -248,9 +269,6 @@ struct ThemeState {
    home:              Option<PathBuf>,
    config:            ThemeConfig,
    active_spec:       Option<CachedSpec>,
-   /// Monotonic commit counter advanced under `STATE` on every theme/watch
-   /// mutation so stale reloads or overlapping applies cannot win out of order.
-   generation:        u64,
    /// Whether an ephemeral JS override (`setCss`) is
    /// currently displayed on screen instead of the persisted `themes.json`
    /// stack.
@@ -281,7 +299,6 @@ impl Default for ThemeState {
          home:                None,
          config:              ThemeConfig::default(),
          active_spec:         None,
-         generation:          0,
          ephemeral_active:    false,
          base:                None,
          patched_installed:   false,
@@ -296,14 +313,10 @@ impl Default for ThemeState {
 }
 
 static STATE: LazyLock<Mutex<ThemeState>> = LazyLock::new(Mutex::default);
-/// Taken while `themes.json` is written, so writes go one at a time.
-static WRITING: Mutex<()> = Mutex::new(());
 
-/// Writes `themes.json` with the config `STATE` keeps now. Each write takes
-/// its snapshot in its own turn, so whichever ends last holds every change
-/// made before it, however the writers' threads were ordered.
-fn persist() -> Result<(), String> {
-   let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+/// Writes `themes.json` with the config `STATE` keeps now, in the turn that
+/// changed it.
+fn persist(_turn: &Showing) -> Result<(), String> {
    let (path, config) = {
       let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       let Some(home) = state.home.as_ref() else {
@@ -370,7 +383,7 @@ fn validate_get_mut(get_mut: GetMutFn, colors_size: usize) -> bool {
 const fn layout_within_bounds(size: usize, colors_size: usize, layout: ManaThemeLayout) -> bool {
    size >= 0x30
       && colors_size >= 0x400
-      && colors_size.is_multiple_of(8)
+      && colors_size.is_multiple_of(4)
       && layout.theme_ref + 16 <= size
       && layout.colors_ref + 16 <= size
       && layout.pre_filter + 16 <= size
@@ -448,7 +461,13 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       size: found.size,
       colors_size: found.colors_size,
       layout: found.layout,
+      gradient: found.gradient,
       dummy_colors,
+      // SAFETY: the locator checked that it takes nothing.
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      raise_version: found
+         .raise_version
+         .map(|raise| unsafe { std::mem::transmute::<usize, RaiseVersionFn>(raise) }),
    });
    match found.pool_set {
       // SAFETY: runs during `prepare` like the `set_global` hook, and
@@ -466,6 +485,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          );
       },
    }
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if found.raise_version.is_none() {
+      log::warn!("mana theme: no theme version, member decorations stay as first drawn");
+   }
    log::info!(
       "mana theme: hooked set_global @ {:#x} (size {:#x}, colors {:#x}, get_mut {:#x})",
       found.set_global,
@@ -482,24 +505,191 @@ pub fn is_supported() -> bool {
    HOOKS.get().is_some() && (crate::modal::hooked() || crate::settings::hooked())
 }
 
-/// Whether `themes.json` shows. [`crate::looks`] turns it off while no theme
-/// plugin is on, so a saved theme never stays with no switch to take it off.
-static SAVED_SHOWN: AtomicBool = AtomicBool::new(true);
+/// A built-in choice. Theme files and folder entries always have an extension.
+pub(crate) const CUSTOM_COLOR: &str = "Custom Color";
 
-/// Lets `themes.json` show or keeps it off, leaving the file as it is.
-/// Returns whether that changed; [`restore_persisted`] then applies it.
-pub fn show_saved(shown: bool) -> bool {
-   SAVED_SHOWN.swap(shown, Ordering::AcqRel) != shown
+/// Keep Discord's foreground colors readable in both modes.
+fn custom_color(picked: &Picked) -> ThemeSpec {
+   let rgb = picked
+      .get("color")
+      .and_then(Value::as_str)
+      .and_then(parse_hex)
+      .unwrap_or([0x31, 0x33, 0x38]);
+   let [r, g, b] = rgb.map(u32::from);
+   let luma = u8::try_from((r * 299 + g * 587 + b * 114) / 1000)
+      .expect("a weighted average of bytes fits in a byte");
+   let dark = to_hex(rgb.map(|c| c.saturating_sub(luma.saturating_sub(50))));
+   let light = to_hex(rgb.map(|c| c.saturating_add(215_u8.saturating_sub(luma))));
+   ThemeSpec::parse_css(&format!(
+      "/* @param color color #313338 Background color */\n\
+       :root {{ --background-code: #00000026; }}\n\
+       .theme-dark {{ --background-secondary: {dark}; }}\n\
+       .theme-light {{ --background-secondary: {light}; }}"
+   ))
 }
 
-pub fn saved_shown() -> bool {
-   SAVED_SHOWN.load(Ordering::Acquire)
+/// What shows from `themes.json`. Whatever changes the theme showing or
+/// `themes.json` holds it to the end, so changes go one at a time. `STATE`,
+/// which Discord's UI thread takes too, is only held within it, never while a
+/// file is read.
+struct Showing {
+   /// Only file themes need a cached spec and a watcher.
+   theme:   Option<ThemeFile>,
+   watcher: Option<JoinHandle<()>>,
 }
 
-static WATCH_GEN: AtomicU64 = AtomicU64::new(0);
-static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
-static WATCH_STATE: LazyLock<(Mutex<WatchSlot>, Condvar)> =
-   LazyLock::new(|| (Mutex::new(WatchSlot::default()), Condvar::new()));
+static SHOWING: Mutex<Showing> = Mutex::new(Showing {
+   theme:   None,
+   watcher: None,
+});
+
+fn showing() -> MutexGuard<'static, Showing> {
+   SHOWING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct ThemeFile {
+   themes_dir: PathBuf,
+   file:       String,
+   /// The theme as it last read, kept while the file can't be read.
+   spec:       Option<ThemeSpec>,
+   /// The file's stamp when it was last read.
+   stamp:      Option<FileStamp>,
+   /// A changed stamp the last poll saw, read once the next still sees it.
+   pending:    Option<FileStamp>,
+}
+
+impl ThemeFile {
+   const fn new(themes_dir: PathBuf, file: String) -> Self {
+      Self {
+         themes_dir,
+         file,
+         spec: None,
+         stamp: None,
+         pending: None,
+      }
+   }
+
+   fn read(&mut self) -> Result<&ThemeSpec, String> {
+      self.pending = None;
+      // Taken before the read, so the watcher sees an edit landing during it.
+      self.stamp = file_stamp(&self.themes_dir, &self.file);
+      let spec = read_theme_file(&self.themes_dir, &self.file)?;
+      Ok(self.spec.insert(spec))
+   }
+}
+
+impl Showing {
+   /// Reads the active theme's file again and shows it. One that can't be
+   /// read, as during a save, stays as it last read.
+   fn show(&mut self) -> Result<bool, String> {
+      let active = {
+         let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+         let file = state.config.active.as_deref().filter(|&file| file != CUSTOM_COLOR);
+         state
+            .home
+            .as_ref()
+            .zip(file)
+            .map(|(home, file)| ThemeFile::new(home.join("themes"), file.to_owned()))
+      };
+      let Some(mut theme) = active else {
+         return Ok(self.set(None));
+      };
+      theme.spec = self
+         .theme
+         .take()
+         .filter(|last| last.file == theme.file)
+         .and_then(|last| last.spec);
+      let read = theme.read().map(drop);
+      let active = self.set(Some(theme));
+      read.map(|()| active)
+   }
+
+   /// Shows what `themes.json` says, or nothing while it can't show.
+   fn restore(&mut self) {
+      if phoenix_runtime::safe_mode() {
+         self.theme = None;
+         publish(None, false);
+      } else if let Err(err) = self.show() {
+         log::warn!("mana theme: {err}");
+      }
+   }
+
+   fn set(&mut self, theme: Option<ThemeFile>) -> bool {
+      self.theme = theme;
+      self.watch();
+      self.refresh()
+   }
+
+   /// Shows the theme with the picks and quick CSS the config holds now.
+   /// Returns whether that themes anything.
+   fn refresh(&self) -> bool {
+      let config = STATE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .config
+         .clone();
+      let theme = if config.active.as_deref() == Some(CUSTOM_COLOR) {
+         Some(custom_color(&config.picked(CUSTOM_COLOR)))
+      } else {
+         self.theme.as_ref().and_then(|theme| {
+            Some(theme.spec.clone()?.with_picked(config.picked(&theme.file)))
+         })
+      };
+      let spec = config.with_quick_css(theme);
+      publish(spec.as_ref().and_then(CachedSpec::from_spec), false)
+   }
+
+   fn watch(&mut self) {
+      let running = self
+         .watcher
+         .as_ref()
+         .is_some_and(|watcher| !watcher.is_finished());
+      if self.theme.is_none() || running {
+         return;
+      }
+      match std::thread::Builder::new()
+         .name("sunbird-theme-watch".to_owned())
+         .spawn(watch_loop)
+      {
+         Ok(watcher) => self.watcher = Some(watcher),
+         Err(err) => log::warn!("mana theme: could not spawn hot-reload watcher: {err}"),
+      }
+   }
+
+   /// Shows the theme again once its file changed and its `mtime` and length
+   /// then held for a whole poll interval, so a save still being written is
+   /// never read.
+   fn poll(&mut self) {
+      let Some(theme) = &mut self.theme else {
+         return;
+      };
+      let current = file_stamp(&theme.themes_dir, &theme.file);
+      if current.is_none() || current == theme.stamp {
+         return;
+      }
+      if current != theme.pending {
+         theme.pending = current;
+         return;
+      }
+      if let Err(err) = self.show() {
+         log::warn!("mana theme: hot-reload skipped: {err}");
+      }
+   }
+}
+
+/// Polls the theme file until none shows.
+fn watch_loop() {
+   const POLL_INTERVAL: Duration = Duration::from_millis(600);
+   loop {
+      std::thread::sleep(POLL_INTERVAL);
+      let mut showing = showing();
+      if showing.theme.is_none() {
+         showing.watcher = None;
+         return;
+      }
+      showing.poll();
+   }
+}
 
 /// Lightweight metadata stamp (`mtime` + byte length) used by the watcher so
 /// idle polling does zero file reads or hashing.
@@ -509,54 +699,24 @@ struct FileStamp {
    len:      u64,
 }
 
-#[derive(Default)]
-struct WatchSlot {
-   /// Highest commit generation published to the watcher slot so an older
-   /// overlapping commit can never overwrite a newer watch or clear.
-   generation: u64,
-   watched:    Option<WatchedTheme>,
-}
-
-#[derive(Clone, Debug)]
-struct WatchedTheme {
-   themes_dir: PathBuf,
-   file:       String,
-   persisted:  bool,
-   generation: u64,
-   /// Metadata stamp of the contained file that was last applied.
-   stamp:      Option<FileStamp>,
-   /// A changed stamp seen on the previous poll, applied once the next poll
-   /// sees it unchanged.
-   pending:    Option<FileStamp>,
-}
-
 /// Reads metadata for a theme file strictly contained within `themes_dir`
 /// (rejecting traversal and symlinks escaping `themes_dir`) without reading
 /// file contents.
 fn file_stamp(themes_dir: &Path, file: &str) -> Option<FileStamp> {
-   if !valid_theme_file(file) {
-      return None;
-   }
-   let canonical_dir = fs::canonicalize(themes_dir).ok()?;
-   let canonical_file = fs::canonicalize(themes_dir.join(file)).ok()?;
-   if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
-      return None;
-   }
-   let meta = fs::metadata(&canonical_file).ok()?;
+   let meta = fs::metadata(theme_path(themes_dir, file)?).ok()?;
    Some(FileStamp {
       modified: meta.modified().ok()?,
       len:      meta.len(),
    })
 }
 
-/// Reads and parses a contained theme file, capturing its metadata stamp
-/// before the read so an edit landing during the read is never missed.
-/// Rejects an empty file so a save that truncates first never wipes the
-/// active theme.
-fn read_theme_file_stamped(
-   themes_dir: &Path,
-   file: &str,
-) -> Result<(ThemeSpec, Option<FileStamp>), String> {
+/// Reads and parses a contained theme file. Rejects one that changed
+/// meanwhile, and an empty one, so a save that truncates first never wipes
+/// the active theme.
+pub(crate) fn read_theme_file(themes_dir: &Path, file: &str) -> Result<ThemeSpec, String> {
+   if file == CUSTOM_COLOR {
+      return Ok(custom_color(&Picked::new()));
+   }
    let stamp = file_stamp(themes_dir, file);
    let raw = read_contained_theme(themes_dir, file)?;
    if file_stamp(themes_dir, file) != stamp {
@@ -565,260 +725,114 @@ fn read_theme_file_stamped(
    if raw.trim().is_empty() {
       return Err(format!("theme {file} is empty"));
    }
-   let spec = ThemeSpec::parse_file(file, &raw)?;
-   Ok((spec, stamp))
+   ThemeSpec::parse_file(file, &raw)
 }
 
-fn commit_generation(state: &mut ThemeState) -> u64 {
-   state.generation = state.generation.saturating_add(1);
-   WATCH_GEN.store(state.generation, Ordering::Release);
-   state.generation
-}
-
-/// Publishes a watch update for `gen_id`, refusing any stale commit older than
-/// the slot's current generation.
-fn publish_watch(gen_id: u64, next: Option<WatchedTheme>) {
-   let (lock, cvar) = &*WATCH_STATE;
-   let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
-   if gen_id < slot.generation {
+/// Import only an explicitly chosen tint. A saved file always takes precedence.
+fn migrate_client_theme(home: &Path, config: &mut ThemeConfig) {
+   if config.settings.contains_key(CUSTOM_COLOR)
+      || phoenix_runtime::safe_mode()
+      || !home.join("plugins/client-theme.wasm").is_file()
+   {
       return;
    }
-   let should_spawn = next.is_some();
-   slot.generation = gen_id;
-   slot.watched = next;
-   cvar.notify_one();
-   drop(slot);
-   if should_spawn
-      && !WATCHER_STARTED.swap(true, Ordering::AcqRel)
-      && let Err(err) = std::thread::Builder::new()
-         .name("sunbird-theme-watch".to_owned())
-         .spawn(watch_loop)
-   {
-      WATCHER_STARTED.store(false, Ordering::Release);
-      log::warn!("mana theme: could not spawn hot-reload watcher: {err}");
-   }
-}
-
-struct WatcherExitGuard;
-
-impl Drop for WatcherExitGuard {
-   fn drop(&mut self) {
-      WATCHER_STARTED.store(false, Ordering::Release);
-   }
-}
-
-/// Runs one metadata check for `watched`. A changed file applies only once
-/// its `mtime` and length held for a whole poll interval, so a save still
-/// being written is never read.
-fn poll_watched_once(watched: &WatchedTheme) {
-   let current = file_stamp(&watched.themes_dir, &watched.file);
-   if current.is_none() || current == watched.stamp {
+   let Ok(old) = phoenix_runtime::wasm::choices(&home.join("plugins.json"), "client-theme") else {
       return;
-   }
-   let applied = if current == watched.pending {
-      match reload_watched(watched) {
-         Ok((_, stamp)) => Some(stamp),
-         Err(err) => {
-            log::warn!("mana theme: hot-reload skipped for {}: {err}", watched.file);
-            Some(current)
-         },
-      }
-   } else {
-      None
    };
-   let (lock, _) = &*WATCH_STATE;
-   let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(active) = slot
-      .watched
-      .as_mut()
-      .filter(|active| active.generation == watched.generation)
-   {
-      match applied {
-         Some(stamp) => {
-            active.stamp = stamp;
-            active.pending = None;
-         },
-         None => active.pending = current,
-      }
-   }
-   drop(slot);
-}
-
-fn watch_loop() {
-   const POLL_INTERVAL: Duration = Duration::from_millis(600);
-   let _exit_guard = WatcherExitGuard;
-   let (lock, cvar) = &*WATCH_STATE;
-   loop {
-      let watched = {
-         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-         while guard.watched.is_none() {
-            guard = cvar.wait(guard).unwrap_or_else(PoisonError::into_inner);
-         }
-         let (next_guard, _) = cvar
-            .wait_timeout(guard, POLL_INTERVAL)
-            .unwrap_or_else(PoisonError::into_inner);
-         guard = next_guard;
-         guard.watched.clone()
-      };
-      if let Some(watched) = watched {
-         poll_watched_once(&watched);
-      }
-   }
-}
-
-fn reload_watched(watched: &WatchedTheme) -> Result<(bool, Option<FileStamp>), String> {
-   let (parsed, stamp) = read_theme_file_stamped(&watched.themes_dir, &watched.file)?;
-   let (quick_css, picked) = {
-      let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      (
-         state.config.quick_css.clone(),
-         state.config.picked(&watched.file),
-      )
+   let Some(phoenix_runtime::Chosen::Text(color)) = old.setting("color") else {
+      return;
    };
-   let parsed = parsed.with_picked(picked);
-   let combined = if watched.persisted {
-      if quick_css.trim().is_empty() {
-         parsed
-      } else {
-         parsed.merge(&ThemeSpec::parse_css(&quick_css))
-      }
-   } else {
-      parsed
+   let Some(rgb) = parse_hex(color) else {
+      return;
    };
-   let cached = CachedSpec::from_spec(&combined);
-   let active = cached.is_some();
-   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-   if state.generation != watched.generation
-      || WATCH_GEN.load(Ordering::Acquire) != watched.generation
-   {
-      return Ok((false, stamp));
+   config.settings.insert(
+      CUSTOM_COLOR.to_owned(),
+      Picked::from([("color".to_owned(), Value::String(to_hex(rgb)))]),
+   );
+   if old.enabled != Some(false) && config.active.is_none() {
+      config.active = Some(CUSTOM_COLOR.to_owned());
    }
-   publish_for_state(&state, cached.as_ref());
-   state.active_spec = cached;
-   drop(state);
-   request_apply();
-   Ok((active, stamp))
-}
-
-fn make_watch(
-   themes_dir: PathBuf,
-   file: &str,
-   persisted: bool,
-   generation: u64,
-   stamp: Option<FileStamp>,
-) -> Option<WatchedTheme> {
-   valid_theme_file(file).then(|| {
-      WatchedTheme {
-         themes_dir,
-         file: file.to_owned(),
-         persisted,
-         generation,
-         stamp,
-         pending: None,
-      }
-   })
+   if let Err(err) = save_config(&home.join("themes.json"), config) {
+      log::warn!("mana theme: could not save the migrated color: {err}");
+   }
 }
 
 /// Loads `<home>/themes.json` and the active theme file on boot so themes
 /// apply on frame 1 when Discord initializes `ManaTheme`.
 pub fn load_persisted(home: &Path) {
-   let config_path = home.join("themes.json");
-   let themes_dir = home.join("themes");
-   let config = load_config(&config_path);
-   let shown = saved_shown();
-   let initial_stamp = config
-      .active
-      .as_deref()
-      .and_then(|file| file_stamp(&themes_dir, file));
-   let loaded = shown
-      .then(|| load_active_spec(&themes_dir, &config))
-      .flatten();
-   let cached = loaded.as_ref().and_then(CachedSpec::from_spec);
-   if let Some(spec) = loaded.as_ref().filter(|_| cached.is_none()) {
-      log::warn!(
-         "mana theme: saved theme {:?} sets no supported theme tokens, ignoring",
-         config.active
-      );
-      let file = config.active.as_deref().unwrap_or_default();
-      for problem in &spec.elements().problems {
-         log::warn!("element rules: {file}: {problem}");
-      }
-   }
-   let active_file = config.active.clone();
-   let (gen_id, should_flush) = {
+   let mut showing = showing();
+   let config = match read_config(&home.join("themes.json")) {
+      Ok(mut config) => {
+         migrate_client_theme(home, &mut config);
+         config
+      },
+      Err(err) => {
+         log::warn!("mana theme: could not read themes.json: {err}");
+         ThemeConfig::default()
+      },
+   };
+   {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      let gen_id = commit_generation(&mut state);
       state.home = Some(home.to_owned());
       state.config = config;
-      state.ephemeral_active = false;
-      publish_for_state(&state, cached.as_ref());
-      state.active_spec = cached;
-      (gen_id, state.base.is_some())
-   };
-   let watch = active_file
-      .as_deref()
-      .filter(|_| shown)
-      .and_then(|file| make_watch(themes_dir, file, true, gen_id, initial_stamp));
-   publish_watch(gen_id, watch);
-   if should_flush {
-      request_apply();
    }
+   showing.restore();
 }
 
 /// Applies raw `.theme.css` text live without changing persisted `themes.json`
 /// (used by `phoenix.themes.setCss`).
+#[must_use]
 pub fn set_css(css: &str) -> bool {
-   let cached = CachedSpec::from_spec(&ThemeSpec::parse_css(css));
-   let active = cached.is_some();
-   let gen_id = {
-      let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      let gen_id = commit_generation(&mut state);
-      state.ephemeral_active = true;
-      publish_for_state(&state, cached.as_ref());
-      state.active_spec = cached;
-      gen_id
-   };
-   publish_watch(gen_id, None);
-   request_apply();
+   let spec = CachedSpec::from_spec(&ThemeSpec::parse_css(css));
+   let mut showing = showing();
+   showing.theme = None;
+   let active = publish(spec, true);
+   drop(showing);
    active
 }
 
-/// Applies a theme file from `themes_dir` and saves it as the active theme in
-/// `themes.json`, so [`load_persisted`] brings it back at startup (used by JS
-/// `phoenix.themes.apply`).
-pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
-   let (parsed, stamp) = read_theme_file_stamped(themes_dir, file)?;
-   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-   // A pick can turn a token a default leaves out on, as startup sees it.
-   let parsed = parsed.with_picked(state.config.picked(file));
-   if !parsed.is_active() {
-      for problem in &parsed.elements().problems {
-         log::warn!("element rules: {file}: {problem}");
-      }
-      return Err(format!("theme {file} sets no supported tokens"));
-   }
-   let combined = if state.config.quick_css.trim().is_empty() {
-      parsed
-   } else {
-      parsed.merge(&ThemeSpec::parse_css(&state.config.quick_css))
+/// Applies a theme file or the built-in color and saves it as the active
+/// theme in `themes.json`, so [`load_persisted`] brings it back at startup
+/// (used by JS `phoenix.themes.apply`).
+pub fn apply_file(file: &str) -> Result<(), String> {
+   let mut showing = showing();
+   let (themes_dir, picked) = {
+      let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      let home = state
+         .home
+         .as_ref()
+         .ok_or("sunbird home directory is not initialized")?;
+      (home.join("themes"), state.config.picked(file))
    };
-   let cached = CachedSpec::from_spec(&combined);
-   let gen_id = commit_generation(&mut state);
-   state.ephemeral_active = false;
-   state.config.active = Some(file.to_owned());
-   publish_for_state(&state, cached.as_ref());
-   state.active_spec = cached;
-   drop(state);
-   let watch = make_watch(themes_dir.to_owned(), file, true, gen_id, stamp);
-   publish_watch(gen_id, watch);
-   request_apply();
-   persist()?;
-   Ok(true)
+   let theme = if file == CUSTOM_COLOR {
+      None
+   } else {
+      let mut theme = ThemeFile::new(themes_dir, file.to_owned());
+      // A pick can turn a token a default leaves out on, as startup sees it.
+      let spec = theme.read()?.clone().with_picked(picked);
+      if !spec.is_active() {
+         for problem in &spec.elements().problems {
+            log::warn!("element rules: {file}: {problem}");
+         }
+         return Err(format!("theme {file} sets no supported tokens"));
+      }
+      Some(theme)
+   };
+   STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .config
+      .active = Some(file.to_owned());
+   showing.set(theme);
+   let saved = persist(&showing);
+   drop(showing);
+   saved
 }
 
 /// Drops the saved active theme from `themes.json`, keeping quick CSS, so a
 /// theme a plugin replaced or cleared stays off at the next startup.
 pub fn forget_saved() {
+   let showing = showing();
    let had = STATE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -826,7 +840,7 @@ pub fn forget_saved() {
       .active
       .take()
       .is_some();
-   if had && let Err(err) = persist() {
+   if had && let Err(err) = persist(&showing) {
       log::warn!("mana theme: {err}");
    }
 }
@@ -834,41 +848,7 @@ pub fn forget_saved() {
 /// Drops a plugin's ephemeral override and restores whatever `themes.json` has
 /// active (or Discord's unmodified palette if none, or while it can't show).
 pub fn restore_persisted() {
-   let (home, cfg) = {
-      let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      (state.home.clone(), state.config.clone())
-   };
-   let saved = home.filter(|_| saved_shown());
-   let initial_stamp = saved
-      .as_ref()
-      .zip(cfg.active.as_deref())
-      .and_then(|(h, file)| file_stamp(&h.join("themes"), file));
-   let cached = saved
-      .as_ref()
-      .and_then(|h| load_active_spec(&h.join("themes"), &cfg))
-      .and_then(|s| CachedSpec::from_spec(&s));
-   let (gen_id, saved) = {
-      let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      // Turned off while the file was read, maybe by a restore that already
-      // committed, so this one must not show it either.
-      let (cached, saved) = if saved_shown() {
-         (cached, saved)
-      } else {
-         (None, None)
-      };
-      let gen_id = commit_generation(&mut state);
-      state.ephemeral_active = false;
-      publish_for_state(&state, cached.as_ref());
-      state.active_spec = cached;
-      drop(state);
-      (gen_id, saved)
-   };
-   let watch = saved
-      .as_ref()
-      .zip(cfg.active.as_deref())
-      .and_then(|(h, file)| make_watch(h.join("themes"), file, true, gen_id, initial_stamp));
-   publish_watch(gen_id, watch);
-   request_apply();
+   showing().restore();
 }
 
 /// Updates persisted `quick_css` in `themes.json` and re-applies it layered on
@@ -877,60 +857,21 @@ pub fn restore_persisted() {
 ///
 /// While `themes.json` can't show, it only saves it.
 pub fn set_quick_css(css: &str) -> Result<(), String> {
-   for _ in 0..3 {
-      let (home, mut cfg) = {
-         let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-         let Some(home) = state.home.clone() else {
-            return Err("sunbird home directory is not initialized".to_owned());
-         };
-         (home, state.config.clone())
-      };
-      css.clone_into(&mut cfg.quick_css);
-      let themes_dir = home.join("themes");
-      let initial_stamp = cfg
-         .active
-         .as_deref()
-         .and_then(|file| file_stamp(&themes_dir, file));
-      let cached = load_active_spec(&themes_dir, &cfg).and_then(|s| CachedSpec::from_spec(&s));
-
+   let showing = showing();
+   let shows = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      // New picks for the active theme would be lost under this resolution.
-      let picks_moved = cfg
-         .active
-         .as_deref()
-         .is_some_and(|file| state.config.settings.get(file) != cfg.settings.get(file));
-      if state.home.as_deref() != Some(home.as_path())
-         || state.config.active != cfg.active
-         || picks_moved
-      {
-         continue;
+      if state.home.is_none() {
+         return Err("sunbird home directory is not initialized".to_owned());
       }
       css.clone_into(&mut state.config.quick_css);
-      let apply_now = if state.ephemeral_active || !saved_shown() {
-         None
-      } else {
-         let gen_id = commit_generation(&mut state);
-         publish_for_state(&state, cached.as_ref());
-         state.active_spec = cached;
-         let watch = cfg
-            .active
-            .as_deref()
-            .and_then(|file| make_watch(themes_dir, file, true, gen_id, initial_stamp));
-         Some((gen_id, watch))
-      };
-      drop(state);
-      if let Some((gen_id, watch)) = apply_now {
-         publish_watch(gen_id, watch);
-         request_apply();
-      }
-      if let Err(err) = persist() {
-         log::warn!("mana theme: {err}");
-         return Err(err);
-      }
-      return Ok(());
+      !state.ephemeral_active && !phoenix_runtime::safe_mode()
+   };
+   if shows {
+      showing.refresh();
    }
-   log::warn!("mana theme: set_quick_css aborted after concurrent theme switches");
-   Err("concurrent theme switch while saving quick CSS".to_owned())
+   let saved = persist(&showing);
+   drop(showing);
+   saved.inspect_err(|err| log::warn!("mana theme: {err}"))
 }
 
 /// Returns the currently persisted `quick_css` string from `themes.json`.
@@ -958,15 +899,16 @@ pub fn theme_settings(file: &str) -> Picked {
 /// background shader reads them, or forgets them when it's empty.
 ///
 /// When `file` is the theme showing and its colors read them, it shows them
-/// now. Fails when that theme can't be read, though `themes.json` still
-/// keeps the picks and its colors stay as they were.
+/// now.
 pub fn set_theme_settings(file: &str, picked: Picked) -> Result<(), String> {
+   let showing = showing();
    let recolor = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       if state.home.is_none() {
          return Err("sunbird home directory is not initialized".to_owned());
       }
-      if picked.is_empty() {
+      // Keep a reset color empty so the old plugin setting isn't imported again.
+      if picked.is_empty() && file != CUSTOM_COLOR {
          state.config.settings.remove(file);
       } else {
          state.config.settings.insert(file.to_owned(), picked);
@@ -974,96 +916,80 @@ pub fn set_theme_settings(file: &str, picked: Picked) -> Result<(), String> {
       // No colors resolved can mean an earlier pick turned them all off,
       // which this one may turn back on.
       !state.ephemeral_active
+         && !phoenix_runtime::safe_mode()
          && state.config.active.as_deref() == Some(file)
-         && state.active_spec.as_ref().is_none_or(|spec| spec.params)
+         && (file == CUSTOM_COLOR || state.active_spec.as_ref().is_none_or(|spec| spec.params))
    };
-   let shown = if recolor && saved_shown() {
-      show_settings()
-   } else {
-      Ok(())
-   };
-   persist()?;
-   shown
-}
-
-/// Resolves the active theme again with the settings and quick CSS `STATE`
-/// holds, again when either changes meanwhile, unless another theme came,
-/// a plugin's colors show, or saved themes stopped showing. A theme that
-/// can't be read leaves the colors showing as they are.
-fn show_settings() -> Result<(), String> {
-   for _ in 0..3 {
-      let (home, cfg) = {
-         let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-         let Some(home) = state.home.clone() else {
-            return Ok(());
-         };
-         (home, state.config.clone())
-      };
-      let Some(file) = cfg.active.as_deref() else {
-         return Ok(());
-      };
-      let themes_dir = home.join("themes");
-      let (spec, initial_stamp) = read_theme_file_stamped(&themes_dir, file)?;
-      let spec = spec.with_picked(cfg.picked(file));
-      let spec = if cfg.quick_css.trim().is_empty() {
-         spec
-      } else {
-         spec.merge(&ThemeSpec::parse_css(&cfg.quick_css))
-      };
-      let cached = CachedSpec::from_spec(&spec);
-      let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-      if state.ephemeral_active || !saved_shown() || state.config.active != cfg.active {
-         return Ok(());
-      }
-      if state.config.settings.get(file) != cfg.settings.get(file)
-         || state.config.quick_css != cfg.quick_css
-      {
-         continue;
-      }
-      if state.active_spec == cached {
-         return Ok(());
-      }
-      let gen_id = commit_generation(&mut state);
-      publish_for_state(&state, cached.as_ref());
-      state.active_spec = cached;
-      drop(state);
-      let watch = make_watch(themes_dir, file, true, gen_id, initial_stamp);
-      publish_watch(gen_id, watch);
-      request_apply();
-      return Ok(());
+   if recolor {
+      showing.refresh();
    }
-   log::warn!("mana theme: theme settings kept changing while they were shown");
-   Ok(())
+   let saved = persist(&showing);
+   drop(showing);
+   saved
 }
 
-/// Immediately reloads the currently watched theme file from disk.
+/// One of a theme's `@param`s with what is picked for it, as
+/// `phoenix.themes.params` gives it.
+#[derive(Serialize)]
+pub struct ThemeParam {
+   #[serde(flatten)]
+   param: Param,
+   value: Value,
+}
+
+/// `file`'s `@param`s, read from the file now, each with what `themes.json`
+/// keeps picked for it or its default.
+pub fn theme_params(themes_dir: &Path, file: &str) -> Result<Vec<ThemeParam>, String> {
+   let spec = read_theme_file(themes_dir, file)?;
+   let picked = theme_settings(file);
+   Ok(spec
+      .meta
+      .params
+      .into_iter()
+      .map(|param| {
+         ThemeParam {
+            value: param.value(&picked),
+            param,
+         }
+      })
+      .collect())
+}
+
+/// Picks `value` for `file`'s `@param` `name` and saves it as
+/// [`set_theme_settings`] does, keeping what is picked for its others.
+/// Fails when the theme has no such `@param` or it doesn't take `value`.
+pub fn pick_theme_param(
+   themes_dir: &Path,
+   file: &str,
+   name: &str,
+   value: &Value,
+) -> Result<(), String> {
+   let spec = read_theme_file(themes_dir, file)?;
+   let param = spec
+      .meta
+      .params
+      .iter()
+      .find(|param| param.name == name)
+      .ok_or_else(|| format!("theme {file} has no @param {name}"))?;
+   let value = param
+      .accept(value)
+      .ok_or_else(|| format!("@param {name} of {file} doesn't take {value}"))?;
+   let mut picked = theme_settings(file);
+   picked.insert(name.to_owned(), value);
+   set_theme_settings(file, picked)
+}
+
+/// Immediately reloads the theme file showing from disk.
 ///
 /// Used by `POST /themes/reload` and `phoenix.themes.reload()`. Returns
-/// `Ok(None)` without disturbing an inline `setCss` override when no file is
-/// watched, or `Ok(Some(active))` when a watched file was reloaded.
+/// `Ok(None)` without disturbing an inline `setCss` override when no file
+/// shows, or `Ok(Some(active))` when one was reloaded.
 pub fn reload_active() -> Result<Option<bool>, String> {
-   let watched = WATCH_STATE
-      .0
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .watched
-      .clone();
-   let Some(watched) = watched else {
+   let mut showing = showing();
+   if showing.theme.is_none() {
       return Ok(None);
-   };
-   let (active, stamp) = reload_watched(&watched)?;
-   let mut slot = WATCH_STATE
-      .0
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner);
-   if let Some(w) = slot.watched.as_mut()
-      && w.generation == watched.generation
-   {
-      w.stamp = stamp;
-      w.pending = None;
    }
-   drop(slot);
-   Ok(Some(active))
+   showing.show().map(Some)
 }
 
 fn sync_radius_scale(scale: Option<f32>) -> u32 {
@@ -1074,21 +1000,42 @@ fn sync_radius_scale(scale: Option<f32>) -> u32 {
    bits
 }
 
-/// Publishes what hooks read without the state lock: the radius scale and the
-/// element rules.
-fn publish_for_state(state: &ThemeState, cached: Option<&CachedSpec>) {
+/// Shows `spec`, or Discord's own look where it is `None`, once the UI thread
+/// draws, and publishes what hooks read without the state lock: the radius
+/// scale and the element rules. Returns whether it themes anything.
+fn publish(spec: Option<CachedSpec>, by_plugin: bool) -> bool {
+   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   state.ephemeral_active = by_plugin;
    let base_mode = state
       .base
       .as_ref()
       .map_or(state.active_mode, |base| base.base_mode);
-   let scale = cached.and_then(|c| c.for_mode(base_mode).radius_scale);
+   let scale = spec
+      .as_ref()
+      .and_then(|spec| spec.for_mode(base_mode).radius_scale);
    let _ = sync_radius_scale(scale);
    let source = match state.config.active.as_deref() {
-      _ if state.ephemeral_active => "CSS set by a plugin",
+      _ if by_plugin => "CSS set by a plugin",
       Some(file) => file,
       None => "quick CSS",
    };
-   crate::elements::apply(cached.map(|c| &c.elements), source, state.home.as_deref());
+   crate::elements::apply(
+      spec.as_ref().map(|spec| &spec.elements),
+      source,
+      state.home.as_deref(),
+   );
+   let active = spec.is_some();
+   let changed = state.active_spec != spec;
+   let drawn = state.base.is_some();
+   state.active_spec = spec;
+   drop(state);
+   if changed && drawn {
+      request_apply();
+   } else if changed {
+      // Discord's first theme brings the colors, but checks no shader.
+      crate::backdrop::check_soon();
+   }
+   active
 }
 
 /// Lock-free active `--radius-scale` multiplier, or `None` when unset.
@@ -1112,11 +1059,13 @@ pub struct SunbirdPalette {
    pub positive:   Color,
    /// Discord's own interactive icons, like the chat bar's.
    pub icon:       Color,
+   pub bg_toast:   Color,
 }
 
 impl SunbirdPalette {
+   const SURFACE: Color = Color::rgb(0x2B, 0x2D, 0x31);
    const DEFAULT: Self = Self {
-      bg_surface: Color::rgb(0x2B, 0x2D, 0x31),
+      bg_surface: Self::SURFACE,
       bg_code:    Color::rgb(0x12, 0x14, 0x1A),
       border:     Color::rgb(0x3F, 0x41, 0x47),
       text:       Color::rgb(0xF2, 0xF3, 0xF5),
@@ -1125,9 +1074,10 @@ impl SunbirdPalette {
       danger:     Color::rgb(0xFF, 0x7B, 0x72),
       positive:   Color::rgb(0x7E, 0xE7, 0x87),
       icon:       Color::rgb(0xB5, 0xBA, 0xC1),
+      bg_toast:   Self::SURFACE,
    };
 
-   const fn to_rgba_words(self) -> [u32; 9] {
+   const fn to_rgba_words(self) -> [u32; 10] {
       [
          self.bg_surface.to_rgba_u32(),
          self.bg_code.to_rgba_u32(),
@@ -1138,6 +1088,7 @@ impl SunbirdPalette {
          self.danger.to_rgba_u32(),
          self.positive.to_rgba_u32(),
          self.icon.to_rgba_u32(),
+         self.bg_toast.to_rgba_u32(),
       ]
    }
 }
@@ -1179,7 +1130,92 @@ pub fn sunbird_palette() -> SunbirdPalette {
       danger:     Color::from_rgba_u32(PALETTE_CACHE[6].load(Ordering::Relaxed)),
       positive:   Color::from_rgba_u32(PALETTE_CACHE[7].load(Ordering::Relaxed)),
       icon:       Color::from_rgba_u32(PALETTE_CACHE[8].load(Ordering::Relaxed)),
+      bg_toast:   Color::from_rgba_u32(PALETTE_CACHE[9].load(Ordering::Relaxed)),
    }
+}
+
+/// `color` with Discord's gradient mixed in the way its own surfaces show it,
+/// or `color` itself while there is no gradient or a Sunbird theme is on.
+#[must_use]
+pub fn gradient_tinted(color: Color) -> Color {
+   let packed = GRADIENT_TINT.load(Ordering::Relaxed);
+   if packed == 0 || SUNBIRD_THEMED.load(Ordering::Relaxed) {
+      return color;
+   }
+   #[expect(clippy::cast_possible_truncation, reason = "unpacks two u32 halves")]
+   let (tint, share) = (
+      Color::from_rgba_u32((packed >> 32) as u32),
+      f32::from_bits(packed as u32),
+   );
+   color.mix(tint, share)
+}
+
+/// What the gradient in `theme` (a `ManaTheme` whose gradient tag is `tag`)
+/// shows at the window's bottom left, where the user area floats, and the
+/// share of it Discord's surfaces let through. Discord lays an overlay of
+/// opacity `SURFACE` times the gradient's own factor over it, which for a
+/// custom gradient is `0.6 + 0.4 * (0.3 + 0.7 * (1 - mix / 100))` rounded to
+/// hundredths and for a preset its strength. `SURFACE` is the sidebar's 0.85
+/// on 2.0.101321. The window is taken as 16:10, close enough for where a
+/// corner falls.
+fn gradient_tint(hooks: &Hooks, theme: &[u8], tag: u8) -> Option<(Color, f32)> {
+   const ASPECT: f32 = 1.6;
+   const SURFACE: f32 = 0.85;
+
+   let layout = hooks.gradient?;
+   if tag == hooks.layout.gradient_none {
+      return None;
+   }
+   let byte = |offset: usize| theme.get(layout.at.checked_add(offset)?).copied();
+   let word = |offset: usize| -> Option<u32> {
+      let at = layout.at.checked_add(offset)?;
+      Some(u32::from_le_bytes(
+         theme.get(at..at.checked_add(4)?)?.try_into().ok()?,
+      ))
+   };
+   let float = |offset: usize| word(offset).map(f32::from_bits);
+   let count = usize::from(byte(layout.count)?).min(layout.capacity);
+   let stops = (0..count)
+      .map(|stop| {
+         let at = layout.stops + stop * 8;
+         Some((Color::from_rgba_u32(word(at)?), float(at + 4)?))
+      })
+      .collect::<Option<Vec<_>>>()?;
+   let angle = float(layout.angle)?.to_radians();
+   let factor = if byte(layout.custom)? == 1 {
+      let mix = f32::from(byte(layout.mix)?.min(100));
+      let base = (0.7f32.mul_add(1.0 - mix / 100.0, 0.3) * 100.0).round() / 100.0;
+      0.4f32.mul_add(base, 0.6)
+   } else {
+      float(layout.strength)?
+   };
+   if stops.is_empty() || !angle.is_finite() || !factor.is_finite() {
+      return None;
+   }
+   // CSS angles point up at 0 and turn clockwise, so the gradient runs along
+   // `(sin, -cos)` with y down, and the bottom left corner sits at
+   // `(-ASPECT, 1) / 2` from the middle.
+   let (sin, cos) = angle.sin_cos();
+   let along = (-ASPECT).mul_add(sin, -cos) / 2.0;
+   let length = (ASPECT * sin).abs() + cos.abs();
+   let at = (0.5 + along / length) * 100.0;
+   let color = match stops.iter().position(|&(_, position)| position >= at) {
+      None => stops[stops.len() - 1].0,
+      Some(0) => stops[0].0,
+      Some(next) => {
+         let (from, start) = stops[next - 1];
+         let (to, end) = stops[next];
+         from.mix(
+            to,
+            if end > start {
+               (at - start) / (end - start)
+            } else {
+               0.0
+            },
+         )
+      },
+   };
+   Some((color, SURFACE.mul_add(-factor, 1.0).clamp(0.0, 1.0)))
 }
 
 fn store_palette_cache(pal: SunbirdPalette) {
@@ -1200,11 +1236,13 @@ fn refresh_palette_cache(hooks: &Hooks, colors: &AlignedBuf) {
       }
       default
    };
+   let bg_surface = pick(
+      &["background-surface-high", "background-base-lower"],
+      fallback.bg_surface,
+   );
    store_palette_cache(SunbirdPalette {
-      bg_surface: pick(
-         &["background-surface-high", "background-base-lower"],
-         fallback.bg_surface,
-      ),
+      bg_surface,
+      bg_toast: pick(&["background-surface-highest"], bg_surface),
       bg_code:    pick(
          &["background-base-lowest", "background-base-lower"],
          fallback.bg_code,
@@ -1228,7 +1266,7 @@ fn refresh_palette_cache(hooks: &Hooks, colors: &AlignedBuf) {
    });
 }
 
-/// Currently persisted active theme filename from `themes.json`, if any.
+/// Persisted theme filename or the built-in color, if any.
 #[must_use]
 pub fn active_file() -> Option<String> {
    STATE
@@ -1307,6 +1345,28 @@ pub fn debug_tokens(requested: Option<&[String]>) -> DebugTokens {
       active,
       tokens,
    }
+}
+
+/// Draws every view again, the ones Discord keeps from their last layout too,
+/// which a redraw request leaves as they are.
+#[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
+pub fn repaint() {
+   STATE.lock().unwrap_or_else(PoisonError::into_inner).repaint = true;
+   request_apply();
+}
+
+/// Has Discord's lists build the rows again that they keep between redraws,
+/// as they do when the theme changes. False where this build can't.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub fn rebuild_rows() -> bool {
+   let Some(raise) = HOOKS.get().and_then(|hooks| hooks.raise_version) else {
+      return false;
+   };
+   crate::redraw::with_app(Box::new(move |_| {
+      // SAFETY: the version is the UI thread's, where this runs.
+      unsafe { raise() };
+      crate::modal::force_redraw();
+   }))
 }
 
 pub(crate) fn request_apply() {
@@ -1398,6 +1458,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
          state.flushed_radius_bits = radius_bits;
          state.repaint = false;
          state.patched_installed = true;
+         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
          drop(state);
          PENDING_APPLY.store(true, Ordering::Release);
          return install_theme(hooks, app, theme);
@@ -1414,6 +1475,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
       state.active_colors = Some(colors);
       state.active_mode = mode;
       state.patched_installed = hits > 0;
+      SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
       drop(state);
       patched
    };
@@ -1584,7 +1646,9 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let old_base = {
          let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
          state.active_colors = None;
+         GRADIENT_TINT.store(0, Ordering::Relaxed);
          state.patched_installed = false;
+         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
          store_palette_cache(SunbirdPalette::default());
          sync_radius_scale(None);
          state.base.take()
@@ -1645,6 +1709,14 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let base_raw = base.raw.clone();
       let orig_grad = base.orig_gradient_tag;
       let orig_static = base.orig_static_colors_ptr;
+      GRADIENT_TINT.store(
+         gradient_tint(hooks, base_raw.as_bytes(), orig_grad).map_or(0, |(color, share)| {
+            u64::from(color.to_rgba_u32()) << 32 | u64::from(share.to_bits())
+         }),
+         Ordering::Relaxed,
+      );
+      // Before the flush, so a change that comes after it keeps its request.
+      PENDING_APPLY.store(false, Ordering::Release);
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
       sync_radius_scale(radius);
@@ -1667,7 +1739,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       state.active_colors = Some(colors);
       state.active_mode = if hits > 0 { mode } else { base_mode };
       state.patched_installed = hits > 0;
-      PENDING_APPLY.store(false, Ordering::Release);
+      SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
       // When Discord switches themes while running, as READY's settings sync
       // does on a build's first start, the table installed here leaves
       // Discord's colors on screen until a flush installs it again.
@@ -1912,7 +1984,10 @@ pub(crate) mod tests {
       sync::{
          Mutex,
          PoisonError,
-         atomic::Ordering,
+         atomic::{
+            AtomicUsize,
+            Ordering,
+         },
       },
    };
 
@@ -1925,20 +2000,20 @@ pub(crate) mod tests {
 
    use super::{
       AlignedBuf,
+      CUSTOM_COLOR,
       Hooks,
       ManaThemeLayout,
       PENDING_APPLY,
       STATE,
       ThemeMode,
-      WATCH_STATE,
       apply_file,
-      commit_generation,
       flush_pending_inner,
       handle_set_global,
+      layout_within_bounds,
       load_persisted,
       patch_window_theme,
-      poll_watched_once,
-      publish_watch,
+      pick_theme_param,
+      publish,
       quick_css,
       radius_scale,
       reload_active,
@@ -1946,26 +2021,22 @@ pub(crate) mod tests {
       set_css,
       set_quick_css,
       set_theme_settings,
-      show_saved,
-      sync_radius_scale,
+      showing,
+      theme_params,
    };
 
    pub static TEST_LOCK: Mutex<()> = Mutex::new(());
 
    pub fn reset_for_test() {
-      let gen_id = {
+      let mut showing = showing();
+      showing.theme = None;
+      {
          let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-         let next_gen = commit_generation(&mut state);
          state.home = None;
          state.config = ThemeConfig::default();
-         state.active_spec = None;
-         state.ephemeral_active = false;
-         drop(state);
-         show_saved(true);
-         sync_radius_scale(None);
-         next_gen
-      };
-      publish_watch(gen_id, None);
+      }
+      publish(None, false);
+      drop(showing);
    }
 
    /// The color the theme showing gives `token` in dark mode.
@@ -1988,7 +2059,7 @@ pub(crate) mod tests {
       unsafe extern "C" fn get_mut(table: *mut u8, name: *const u8, len: usize) -> *mut u32 {
          // SAFETY: a token's name, as `lookup_token_mut` passes it.
          match unsafe { std::slice::from_raw_parts(name, len) } {
-            b"background-base-low" => table.cast(),
+            b"background-base-low" | b"background-surface-highest" => table.cast(),
             b"text-default" => table.wrapping_add(4).cast(),
             _ => std::ptr::null_mut(),
          }
@@ -2013,7 +2084,10 @@ pub(crate) mod tests {
             gradient_tag:     49,
             gradient_none:    0,
          },
+         gradient: None,
          dummy_colors: Box::new([0; COLORS / 8]),
+         #[cfg(any(x86_desktop, target_os = "macos"))]
+         raise_version: None,
       };
       let tables = [[0xFF00_0000_u32, 0xFFFF_FFFF, 0, 0], [0xFFFF_FFFF, 0xFF00_0000, 0, 0]];
       let [mut dark, mut light] = tables.each_ref().map(|table| {
@@ -2031,10 +2105,12 @@ pub(crate) mod tests {
          flush_pending_inner(&hooks, app);
          PENDING_APPLY.swap(false, Ordering::AcqRel)
       };
-      set_css("#a { gap: 1px; }\n.theme-light { #b { gap: 2px; } }");
+      assert!(set_css("#a { gap: 1px; }\n.theme-light { #b { gap: 2px; } }"));
       handle_set_global(&hooks, app, dark.as_mut_ptr(), &mut false);
+      assert_eq!(super::sunbird_palette().bg_toast.to_rgba_u32(), tables[0][0]);
       assert!(!repaints(), "nothing is drawn before the first theme");
       handle_set_global(&hooks, app, light.as_mut_ptr(), &mut false);
+      assert_eq!(super::sunbird_palette().bg_toast.to_rgba_u32(), tables[1][0]);
       assert!(!crate::elements::flush(ThemeMode::Light), "already in effect");
       assert!(repaints(), "a switch");
       assert!(!repaints(), "once");
@@ -2042,7 +2118,91 @@ pub(crate) mod tests {
       assert!(!crate::elements::flush(ThemeMode::Dark), "already in effect");
       assert!(repaints(), "a window's own mode");
       STATE.lock().unwrap_or_else(PoisonError::into_inner).base = None;
-      set_css("");
+      assert!(!set_css(""));
+      reset_for_test();
+   }
+
+   /// `SemanticColors` ends in an `f32` saturation no token names (`+0xbc0` of
+   /// 0xbc4 on 2.0.101321), which Discord reads from the table it is handed to
+   /// draw status colors.
+   #[test]
+   fn the_installed_table_keeps_the_unnamed_tail() {
+      const COLORS: usize = 0x404;
+      const TAIL: u32 = 0x1234_5678;
+      static INSTALLED: AtomicUsize = AtomicUsize::new(0);
+      unsafe extern "C" fn set_global(_: *mut c_void, theme: *mut u8) {
+         // SAFETY: a `ManaTheme` with its static `colors_ref` payload at 24.
+         let colors = unsafe { theme.add(24).cast::<usize>().read_unaligned() };
+         INSTALLED.store(colors, Ordering::Release);
+      }
+      unsafe extern "C" fn sync_pool(_: *const c_void, _: *mut c_void) -> bool {
+         true
+      }
+      unsafe extern "C" fn sync_theme(_: *mut c_void) {}
+      unsafe extern "C" fn drop_in_place(_: *mut u8) {}
+      unsafe extern "C" fn get_mut(table: *mut u8, name: *const u8, len: usize) -> *mut u32 {
+         // SAFETY: a token's name, as `lookup_token_mut` passes it.
+         match unsafe { std::slice::from_raw_parts(name, len) } {
+            b"background-base-low" | b"background-surface-high" => table.cast(),
+            b"text-default" => table.wrapping_add(4).cast(),
+            _ => std::ptr::null_mut(),
+         }
+      }
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let layout = ManaThemeLayout {
+         theme_ref:        0,
+         colors_ref:       16,
+         pre_filter:       32,
+         arc_theme_colors: 0,
+         arc_colors_data:  0,
+         base_theme:       48,
+         gradient_tag:     49,
+         gradient_none:    0,
+      };
+      assert!(layout_within_bounds(56, COLORS, layout));
+      let hooks = Hooks {
+         orig_set_global: set_global,
+         sync_pool,
+         sync_theme,
+         drop_in_place,
+         get_mut,
+         size: 56,
+         colors_size: COLORS,
+         layout,
+         gradient: None,
+         dummy_colors: Box::new([0; COLORS.div_ceil(8)]),
+         #[cfg(any(x86_desktop, target_os = "macos"))]
+         raise_version: None,
+      };
+      let mut table = [0_u32; COLORS / 4];
+      table[0] = 0xFF00_0000;
+      table[1] = 0xFFFF_FFFF;
+      table[COLORS / 4 - 1] = TAIL;
+      let mut words = [0_u64; 7];
+      words[3] = table.as_ptr() as u64;
+      words[4] = u64::MAX;
+      let mut theme = AlignedBuf {
+         words: words.to_vec(),
+         len:   hooks.size,
+      };
+      assert!(set_css(":root { --text-default: #ff0000; }"));
+      handle_set_global(&hooks, std::ptr::null_mut(), theme.as_mut_ptr(), &mut false);
+      let palette = super::sunbird_palette();
+      assert_eq!(palette.bg_toast, palette.bg_surface);
+      let installed = INSTALLED.load(Ordering::Acquire) as *const u32;
+      assert_ne!(installed, table.as_ptr(), "a themed table is installed");
+      // SAFETY: a ring slot of at least `COLORS` bytes, which `STATE` keeps.
+      let (text, tail) = unsafe {
+         (
+            installed.add(1).read(),
+            installed.add(COLORS / 4 - 1).read(),
+         )
+      };
+      assert_ne!(text, 0xFFFF_FFFF, "the theme's token is written");
+      assert_eq!(tail, TAIL, "the unnamed tail is Discord's");
+      STATE.lock().unwrap_or_else(PoisonError::into_inner).base = None;
+      assert!(!set_css(""));
       reset_for_test();
    }
 
@@ -2062,7 +2222,8 @@ pub(crate) mod tests {
       )
       .expect("write initial json");
 
-      assert!(apply_file(&themes_dir, "live.theme.json").expect("apply initial"));
+      load_persisted(&tmp);
+      apply_file("live.theme.json").expect("apply initial");
       assert_eq!(radius_scale(), Some(1.25));
 
       std::fs::write(
@@ -2082,7 +2243,7 @@ pub(crate) mod tests {
       // Same protection for an empty `.theme.css` mid-save write.
       let css_path = themes_dir.join("live.theme.css");
       std::fs::write(&css_path, ":root { --radius-scale: 1.3; }").expect("write css");
-      assert!(apply_file(&themes_dir, "live.theme.css").expect("apply css"));
+      apply_file("live.theme.css").expect("apply css");
       assert_eq!(radius_scale(), Some(1.3));
       std::fs::write(&css_path, "").expect("write empty css");
       assert!(reload_active().is_err());
@@ -2109,31 +2270,25 @@ pub(crate) mod tests {
 
       let path = themes_dir.join("auto.theme.css");
       std::fs::write(&path, ":root { --radius-scale: 1.1; }").expect("write initial css");
-      assert!(apply_file(&themes_dir, "auto.theme.css").expect("apply initial"));
+      load_persisted(&tmp);
+      apply_file("auto.theme.css").expect("apply initial");
       assert_eq!(radius_scale(), Some(1.1));
 
-      let watched = || {
-         WATCH_STATE
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .watched
-            .clone()
-            .expect("watched slot populated")
-      };
       // Unchanged metadata must skip reload immediately.
-      poll_watched_once(&watched());
+      showing().poll();
       assert_eq!(radius_scale(), Some(1.1));
 
       // Different byte length changes the metadata stamp even within the same
       // filesystem timestamp granularity. The first poll only notes the new
       // stamp, and the next one applies it once it held.
+      let mut turn = showing();
       std::fs::write(&path, ":root { --radius-scale: 1.9; /* edited */ }")
          .expect("write edited css");
-      poll_watched_once(&watched());
+      turn.poll();
       assert_eq!(radius_scale(), Some(1.1));
-      poll_watched_once(&watched());
+      turn.poll();
       assert_eq!(radius_scale(), Some(1.9));
+      drop(turn);
 
       reset_for_test();
       let _ = std::fs::remove_dir_all(&tmp);
@@ -2153,14 +2308,10 @@ pub(crate) mod tests {
          ":root { --bg-primary: #10141e; --radius-scale: 1.2; }",
       )
       .expect("write base css");
-      save_config(
-         &tmp.join("themes.json"),
-         &ThemeConfig {
-            active:    Some("base.theme.css".to_owned()),
-            quick_css: String::new(),
-            settings:  std::collections::BTreeMap::new(),
-         },
-      )
+      save_config(&tmp.join("themes.json"), &ThemeConfig {
+         active: Some("base.theme.css".to_owned()),
+         ..ThemeConfig::default()
+      })
       .expect("save initial config");
 
       load_persisted(&tmp);
@@ -2188,8 +2339,225 @@ pub(crate) mod tests {
       let _ = std::fs::remove_dir_all(&tmp);
    }
 
+   /// Quick CSS goes over the theme as it last read, or shows alone where it
+   /// never did, and the file shows once it reads again.
    #[test]
-   fn hidden_saved_theme_stays_off_and_in_themes_json() {
+   fn quick_css_shows_whether_or_not_the_theme_file_reads() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-kept-test-{}", std::process::id()));
+      let path = tmp.join("themes/base.theme.css");
+      let _ = std::fs::remove_dir_all(&tmp);
+      std::fs::create_dir_all(tmp.join("themes")).expect("create temp themes dir");
+      std::fs::write(&path, "").expect("write empty css");
+      save_config(&tmp.join("themes.json"), &ThemeConfig {
+         active: Some("base.theme.css".to_owned()),
+         quick_css: ":root { --radius-scale: 1.5; }".to_owned(),
+         ..ThemeConfig::default()
+      })
+      .expect("save config");
+
+      load_persisted(&tmp);
+      assert_eq!((radius_scale(), shown("background-base-low")), (Some(1.5), None));
+
+      let theme = ":root { --radius-scale: 1.2; --background-base-low: #102030; }";
+      std::fs::write(&path, theme).expect("write css");
+      showing().poll();
+      showing().poll();
+      let color = Some(phoenix_themes::Color::rgb(0x10, 0x20, 0x30));
+      assert_eq!((radius_scale(), shown("background-base-low")), (Some(1.5), color));
+
+      std::fs::write(&path, "").expect("empty css");
+      set_quick_css(":root { --radius-scale: 1.6; }").expect("over an empty file");
+      assert_eq!((radius_scale(), shown("background-base-low")), (Some(1.6), color));
+      std::fs::remove_file(&path).expect("delete css");
+      set_quick_css("").expect("over a deleted file");
+      assert!(reload_active().is_err());
+      assert_eq!((radius_scale(), shown("background-base-low")), (Some(1.2), color));
+
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn a_folder_theme_reloads_when_its_entry_changes() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-folder-test-{}", std::process::id()));
+      let folder = tmp.join("themes/Dawn");
+      std::fs::create_dir_all(&folder).expect("theme folder");
+      let path = folder.join("theme.css");
+      std::fs::write(&path, ":root { --radius-scale: 1.1; }").expect("first theme");
+      load_persisted(&tmp);
+      apply_file("Dawn/theme.css").expect("apply folder theme");
+      assert_eq!(radius_scale(), Some(1.1));
+      std::fs::write(&path, ":root { --radius-scale: 1.75; }").expect("edit");
+      showing().poll();
+      showing().poll();
+      assert_eq!(radius_scale(), Some(1.75));
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn a_refused_theme_changes_nothing() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-refuse-test-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&tmp);
+      std::fs::create_dir_all(tmp.join("themes")).expect("create temp themes dir");
+      for (file, css) in [
+         ("good.theme.css", ":root { --radius-scale: 1.2; }"),
+         ("inert.theme.css", ".sidebar { color: red; }"),
+      ] {
+         std::fs::write(tmp.join("themes").join(file), css).expect("write css");
+      }
+      load_persisted(&tmp);
+      apply_file("good.theme.css").expect("apply");
+      // Quick CSS sets something, but the theme itself does not.
+      set_quick_css(":root { --radius-scale: 1.5; }").expect("set quick css");
+
+      for file in ["inert.theme.css", "missing.theme.css"] {
+         assert!(apply_file(file).is_err(), "{file}");
+         assert_eq!(radius_scale(), Some(1.5), "{file}");
+         let saved = load_config(&tmp.join("themes.json"));
+         assert_eq!(saved.active.as_deref(), Some("good.theme.css"), "{file}");
+      }
+      set_quick_css("").expect("clear quick css");
+      assert_eq!(radius_scale(), Some(1.2));
+
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn a_restore_never_shows_an_older_theme_than_an_apply_at_once() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-race-test-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&tmp);
+      std::fs::create_dir_all(tmp.join("themes")).expect("create temp themes dir");
+      let themes = [("a.theme.css", 1.1), ("b.theme.css", 1.9)];
+      for (file, scale) in themes {
+         let css = format!(":root {{ --radius-scale: {scale}; }}");
+         std::fs::write(tmp.join("themes").join(file), css).expect("write css");
+      }
+      load_persisted(&tmp);
+
+      for (file, scale) in themes.into_iter().cycle().take(40) {
+         std::thread::scope(|scope| {
+            scope.spawn(restore_persisted);
+            scope.spawn(|| apply_file(file).expect("apply"));
+         });
+         assert_eq!(radius_scale(), Some(scale), "{file}");
+      }
+
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn custom_color_follows_the_mode_and_stays_with_its_own_theme() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-color-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&tmp);
+      let dir = tmp.join("themes");
+      std::fs::create_dir_all(&dir).unwrap();
+      std::fs::write(dir.join("room.theme.css"), ":root { --bg-secondary: #030405; }").unwrap();
+      load_persisted(&tmp);
+      let pick = |color| {
+         pick_theme_param(&dir, CUSTOM_COLOR, "color", &serde_json::json!(color)).unwrap();
+      };
+      let shades = |dark: &str, light: &str| {
+         let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+         let spec = state.active_spec.as_ref().unwrap();
+         assert_eq!(spec.dark.tokens["background-secondary"].to_hex(), dark);
+         assert_eq!(spec.light.tokens["background-secondary"].to_hex(), light);
+         assert_eq!(spec.dark.tokens["background-code"].to_hex(), "#00000026");
+         drop(state);
+      };
+      pick("#172019");
+      assert_eq!(super::active_file(), None);
+      apply_file(CUSTOM_COLOR).unwrap();
+      shades("#172019", "#d2dbd4");
+      pick("#cfe8d5");
+      shades("#233c29", "#cfe8d5");
+      set_quick_css(":root { --radius-scale: 1.4; }").unwrap();
+      reset_for_test();
+      load_persisted(&tmp);
+      shades("#233c29", "#cfe8d5");
+      assert_eq!(radius_scale(), Some(1.4));
+      assert!(showing().theme.is_none());
+
+      apply_file("room.theme.css").unwrap();
+      pick("#172019");
+      reset_for_test();
+      load_persisted(&tmp);
+      assert_eq!(super::active_file().as_deref(), Some("room.theme.css"));
+      assert_eq!(shown("background-secondary").unwrap().to_hex(), "#030405");
+      apply_file(CUSTOM_COLOR).unwrap();
+      shades("#172019", "#d2dbd4");
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn client_theme_migrates_once_without_replacing_a_file_or_reversing_a_reset() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-old-tint-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&tmp);
+      std::fs::create_dir_all(tmp.join("plugins")).unwrap();
+      std::fs::write(tmp.join("plugins/client-theme.wasm"), []).unwrap();
+      let old = |disabled: &[&str]| {
+         let json = serde_json::json!({
+            "disabled": disabled,
+            "settings": {"client-theme": {"color": "#172019"}}
+         });
+         std::fs::write(tmp.join("plugins.json"), json.to_string()).unwrap();
+      };
+      let path = tmp.join("themes.json");
+      // Old installs enabled the plugin by default, even with no color picked.
+      load_persisted(&tmp);
+      assert_eq!(super::active_file(), None);
+      assert!(!path.exists());
+      old(&["client-theme"]);
+      load_persisted(&tmp);
+      assert_eq!(super::active_file(), None);
+      assert_eq!(super::theme_settings(CUSTOM_COLOR)["color"], "#172019");
+
+      old(&[]);
+      // A partial write must not turn into a fresh config with the tint enabled.
+      std::fs::write(&path, "{").unwrap();
+      load_persisted(&tmp);
+      assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+      assert_eq!(super::active_file(), None);
+
+      let config = ThemeConfig {
+         active: Some("room.theme.css".to_owned()),
+         ..ThemeConfig::default()
+      };
+      save_config(&path, &config).unwrap();
+      load_persisted(&tmp);
+      assert_eq!(load_config(&path).active, config.active);
+      assert_eq!(super::theme_settings(CUSTOM_COLOR)["color"], "#172019");
+
+      save_config(&path, &ThemeConfig::default()).unwrap();
+      load_persisted(&tmp);
+      assert_eq!(super::active_file().as_deref(), Some(CUSTOM_COLOR));
+      set_theme_settings(CUSTOM_COLOR, Picked::new()).unwrap();
+      super::forget_saved();
+      reset_for_test();
+      load_persisted(&tmp);
+      assert_eq!(super::active_file(), None);
+      assert!(super::theme_settings(CUSTOM_COLOR).is_empty());
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn safe_mode_keeps_the_saved_theme_off_and_in_themes_json() {
       let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
       reset_for_test();
       let tmp = std::env::temp_dir().join(format!("sunbird-gate-test-{}", std::process::id()));
@@ -2202,14 +2570,12 @@ pub(crate) mod tests {
       )
       .expect("write base css");
       let config = ThemeConfig {
-         active:    Some("base.theme.css".to_owned()),
-         quick_css: String::new(),
-         settings:  std::collections::BTreeMap::new(),
+         active: Some("base.theme.css".to_owned()),
+         ..ThemeConfig::default()
       };
       save_config(&tmp.join("themes.json"), &config).expect("save config");
 
-      assert!(show_saved(false));
-      assert!(!show_saved(false));
+      phoenix_runtime::set_safe_mode(true);
       load_persisted(&tmp);
       assert_eq!(radius_scale(), None);
       // Quick CSS saved while hidden waits with the theme.
@@ -2218,17 +2584,70 @@ pub(crate) mod tests {
       let saved = load_config(&tmp.join("themes.json"));
       assert_eq!(saved.active.as_deref(), Some("base.theme.css"));
 
-      assert!(show_saved(true));
+      phoenix_runtime::set_safe_mode(false);
       restore_persisted();
       assert_eq!(radius_scale(), Some(1.6));
 
-      assert!(show_saved(false));
+      phoenix_runtime::set_safe_mode(true);
       restore_persisted();
       assert_eq!(radius_scale(), None);
       assert_eq!(
          load_config(&tmp.join("themes.json")).active.as_deref(),
          Some("base.theme.css")
       );
+
+      phoenix_runtime::set_safe_mode(false);
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn a_picked_param_shows_and_stays_in_themes_json() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-param-test-{}", std::process::id()));
+      let themes_dir = tmp.join("themes");
+      let _ = std::fs::remove_dir_all(&tmp);
+      std::fs::create_dir_all(&themes_dir).expect("create temp themes dir");
+      std::fs::write(
+         themes_dir.join("base.theme.css"),
+         "/*\n * @param round number 1.2 0..2 Corners\n * @param glow switch off\n */\n:root { \
+          --radius-scale: var(--param-round); }",
+      )
+      .expect("write base css");
+      load_persisted(&tmp);
+      apply_file("base.theme.css").expect("apply");
+      assert_eq!(radius_scale(), Some(1.2));
+
+      let glow = serde_json::json!(true);
+      pick_theme_param(&themes_dir, "base.theme.css", "glow", &glow).expect("pick glow");
+      // A number stays in its range, and the other pick stays with it.
+      let round = serde_json::json!(5);
+      pick_theme_param(&themes_dir, "base.theme.css", "round", &round).expect("pick round");
+      assert_eq!(radius_scale(), Some(2.0));
+      assert_eq!(
+         load_config(&tmp.join("themes.json")).picked("base.theme.css"),
+         Picked::from([
+            ("glow".to_owned(), glow),
+            ("round".to_owned(), serde_json::json!(2.0)),
+         ])
+      );
+      assert_eq!(
+         serde_json::to_value(theme_params(&themes_dir, "base.theme.css").expect("params"))
+            .expect("json"),
+         serde_json::json!([
+            {
+               "name": "round", "label": "Corners", "kind": "number",
+               "default": 1.2, "min": 0.0, "max": 2.0, "value": 2.0,
+            },
+            { "name": "glow", "label": "glow", "kind": "switch", "default": false, "value": true },
+         ])
+      );
+
+      for (name, value) in [("speed", &round), ("glow", &round)] {
+         assert!(pick_theme_param(&themes_dir, "base.theme.css", name, value).is_err());
+      }
+      assert_eq!(radius_scale(), Some(2.0));
 
       reset_for_test();
       let _ = std::fs::remove_dir_all(&tmp);

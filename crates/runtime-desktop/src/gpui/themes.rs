@@ -1,4 +1,4 @@
-//! The Themes tab: the themes folder's files with a switch each, and the
+//! The Themes tab offers a custom color and installed themes, with
 //! buttons that import, edit, delete and reveal them. One theme shows at a time, as
 //! `themes.json` keeps one, so turning one on turns the others off. A theme
 //! with `@param` tags gets a gear, whose dialog saves what is picked in
@@ -32,16 +32,12 @@ use phoenix_runtime::{
    SelectEntry,
    Space,
    TextStyle,
-   fetch::{
-      self,
-      Request,
-   },
 };
 use phoenix_themes::{
    Param,
    ParamKind,
    Picked,
-   ThemeSpec,
+   archive,
    import::{
       self,
       MAX_THEME_BYTES,
@@ -50,33 +46,37 @@ use phoenix_themes::{
       parse_hex,
       to_hex,
    },
-   read_contained_theme,
 };
 use serde_json::Value;
 
 use super::{
    Action,
-   BtnSize,
-   BtnVariant,
    Builder,
    RawDiv,
+   gpui_px,
    plugins::{
       GEAR_SVG,
       card_text,
       frame,
       grid,
    },
+   svg_any,
 };
 use crate::{
    gpui_theme::{
       self,
       ThemeFile,
    },
+   icon_packs,
    looks::{
       self,
       Owner,
    },
-   mana_theme,
+   mana_theme::{
+      self,
+      CUSTOM_COLOR,
+   },
+   theme_links,
 };
 
 /// What the last action did, shown above the themes until the next one.
@@ -161,7 +161,7 @@ fn delete(file: String) {
             })
          }
       };
-      let deleted = import::delete(&looks::themes_dir(), &file);
+      let deleted = theme_links::delete(&looks::themes_dir(), &file);
       drop(opening);
       if forgot.is_err() {
          save_soon();
@@ -178,12 +178,28 @@ fn delete(file: String) {
    });
 }
 
-/// Checks `bytes` imported as `name` and saves them into the themes folder.
-fn save(name: &str, bytes: &[u8]) -> Result<String, String> {
+/// Checks `bytes` imported as `name`, from `url` if they came from a link,
+/// and saves them into the themes folder.
+fn save(name: &str, bytes: &[u8], url: Option<&str>) -> Result<String, String> {
+   if archive::is_zip(name, bytes) {
+      return archive::install(&looks::themes_dir(), name, bytes);
+   }
    let theme = import::prepare(name, bytes).map_err(|err| format!("Not imported: {err}"))?;
-   let replaced = import::save(&looks::themes_dir(), &theme).map_err(|err| err.to_string())?;
+   let replaced =
+      theme_links::save(&looks::themes_dir(), &theme, url).map_err(|err| err.to_string())?;
    let verb = if replaced { "Updated" } else { "Imported" };
    Ok(format!("{verb} {}", theme.file))
+}
+
+/// Imports `bytes` from a local file: an icon pack manifest (with relative
+/// assets copied from `base_dir`) or a theme.
+fn import_local(name: &str, bytes: &[u8], base_dir: Option<&std::path::Path>) -> Result<String, String> {
+   if phoenix_themes::icon_packs::is_manifest(bytes) {
+      let hint = name.trim_end_matches(".json");
+      icon_packs::install_from_dir(hint, bytes, base_dir).map(|pack| format!("Imported {pack}"))
+   } else {
+      save(name, bytes, None)
+   }
 }
 
 pub(super) fn import_file() {
@@ -195,46 +211,44 @@ pub(super) fn import_file() {
          .file_name()
          .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
       // One byte past the cap is enough to refuse it without reading it all.
+      let limit = if archive::is_zip(&name, &[]) {
+         archive::MAX_ZIP_BYTES
+      } else {
+         MAX_THEME_BYTES
+      };
       let mut bytes = Vec::new();
       let read = std::fs::File::open(&path).and_then(|file| {
          file
-            .take(MAX_THEME_BYTES as u64 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
       });
       let result = match read {
-         Ok(_) => save(&name, &bytes),
+         Ok(_) if bytes.len() > limit => {
+            Err(format!("{name} is larger than {limit} bytes"))
+         },
+         Ok(_) => import_local(&name, &bytes, path.parent()),
          Err(err) => Err(format!("Reading {name}: {err}")),
       };
       report(result);
    });
 }
 
-/// Asks for a link and imports the theme it serves, over HTTPS only and
-/// without Discord's session.
+/// Asks for a link and imports the theme or icon pack it serves, over HTTPS
+/// (or local-network HTTP) and without Discord's session.
 pub(super) fn import_url() {
    crate::modal::open_prompt(crate::modal::Prompt {
-      title:     "Theme link (https://.../name.theme.css)".to_owned(),
+      title:     "Theme or icon pack link (https://...)".to_owned(),
       on_submit: Arc::new(|url| report(download(&url))),
    });
 }
 
 fn download(url: &str) -> Result<String, String> {
-   if !url.starts_with("https://") {
-      return Err("Theme links must start with https://".to_owned());
+   let body = theme_links::download(url)?;
+   if phoenix_themes::icon_packs::is_manifest(&body) {
+      icon_packs::install_from_url(url, &body).map(|pack| format!("Imported {pack}"))
+   } else {
+      save(url, &body, Some(url))
    }
-   let request = Request {
-      url:              url.to_owned(),
-      method:           "GET".to_owned(),
-      headers:          Vec::new(),
-      body:             None,
-      follow_redirects: false,
-   };
-   let response = fetch::send_within(request, |next| next.starts_with("https://"))
-      .map_err(|err| format!("Downloading the theme: {err}"))?;
-   if !(200..300).contains(&response.status) {
-      return Err(format!("Downloading the theme: HTTP {}", response.status));
-   }
-   save(url, &response.body)
 }
 
 const PENCIL_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
@@ -245,8 +259,14 @@ const TRASH_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0
                          d=\"M9 2 H15 V4 H20 V6 H4 V4 H9Z M5.5 7.5 H18.5 L17.4 20.2 A2 2 0 0 1 \
                          15.4 22 H8.6 A2 2 0 0 1 6.6 20.2Z\"/></svg>";
 
-/// Asks before deleting `file`: only importing it again brings it back.
-pub(super) fn confirm_delete(file: String) {
+/// Asks before deleting something, with `text` and a `label` button that
+/// closes the page and then runs `delete`.
+fn confirm(
+   title: String,
+   text: &'static str,
+   label: &'static str,
+   on_delete: impl Fn() + Send + Sync + 'static,
+) {
    use crate::modal::{
       ModalButton,
       ModalSection,
@@ -256,35 +276,47 @@ pub(super) fn confirm_delete(file: String) {
    let page_id = Arc::new(OnceLock::<u64>::new());
    let close_id = Arc::clone(&page_id);
    let id = crate::modal::open_page(PageModalSpec {
-      title:    format!("Delete {file}?"),
+      title,
       sections: vec![
          ModalSection::Text {
             title: None,
-            text:  "The file is removed from the themes folder. Import it again to get it back."
-               .to_owned(),
+            text:  text.to_owned(),
          },
          ModalSection::Footer(vec![ModalButton {
-            label:    "Delete".to_owned(),
+            label:    label.to_owned(),
+            icon:     None,
+            size:     None,
             danger:   true,
             primary:  false,
             on_press: Arc::new(move || {
                if let Some(&id) = close_id.get() {
                   crate::modal::close_page(id);
                }
-               delete(file.clone());
+               on_delete();
             }),
          }]),
       ],
+      frames:   Vec::new(),
    });
    let _ = page_id.set(id);
 }
 
+/// Asks before deleting `file`: only importing it again brings it back.
+pub(super) fn confirm_delete(file: &str) {
+   let deleted = file.to_owned();
+   confirm(
+      format!("Delete {file}?"),
+      "The file is removed from the themes folder. Import it again to get it back.",
+      "Delete",
+      move || delete(deleted.clone()),
+   );
+}
+
 /// The theme watcher applies what the editor saves to the theme in effect.
-pub(super) fn edit(file: String) {
-   if !phoenix_themes::valid_theme_file(&file) {
+pub(super) fn edit(file: &str) {
+   let Some(path) = phoenix_themes::theme_path(&looks::themes_dir(), file) else {
       return;
-   }
-   let path = looks::themes_dir().join(file);
+   };
    std::thread::spawn(move || gpui_theme::edit_file(&path));
 }
 
@@ -304,6 +336,8 @@ struct Settings {
    title:  String,
    params: Vec<Param>,
    picked: Picked,
+   /// Reset replaces the native picker's color and invalidates queued drags.
+   color_revision: u64,
 }
 
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
@@ -328,7 +362,11 @@ static WRITING: Mutex<()> = Mutex::new(());
 /// `themes.json` a few times a second rather than on every frame.
 const SAVE_AFTER: Duration = Duration::from_millis(150);
 /// Node keys per parameter, so a key tells which one it belongs to.
-const KEYS: u32 = 8;
+pub(super) const KEYS: u32 = 8;
+
+pub(super) fn next_tree() -> u64 {
+   NEXT_TREE.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Opens the dialog of `file`'s `@param` settings, read from the file now.
 pub(super) fn open_settings(file: String) {
@@ -338,18 +376,16 @@ pub(super) fn open_settings(file: String) {
             "Theme settings need Discord's dialogs, which this build doesn't have".to_owned(),
          ));
       }
-      let read = read_contained_theme(&looks::themes_dir(), &file)
-         .and_then(|raw| ThemeSpec::parse_file(&file, &raw));
-      let spec = match read {
+      let spec = match mana_theme::read_theme_file(&looks::themes_dir(), &file) {
          Ok(spec) if !spec.meta.params.is_empty() => spec,
          Ok(_) => return report(Err(format!("{file} has no settings"))),
          Err(err) => return report(Err(format!("Reading {file}: {err}"))),
       };
-      let tree = NEXT_TREE.fetch_add(1, Ordering::Relaxed);
+      let tree = next_tree();
       let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
       // Delete holds the lock until the file is gone: a file still here
       // means delete comes later and closes this dialog.
-      if !looks::themes_dir().join(&file).is_file() {
+      if file != CUSTOM_COLOR && !looks::themes_dir().join(&file).is_file() {
          return report(Err(format!("{file} was deleted")));
       }
       // A pick not saved yet, or being saved, is newer than `themes.json`.
@@ -362,6 +398,7 @@ pub(super) fn open_settings(file: String) {
          shown: 0,
          tree,
          picked: unsaved.unwrap_or_else(|| mana_theme::theme_settings(&file)),
+         color_revision: 0,
          title: if spec.meta.name.is_empty() {
             file.clone()
          } else {
@@ -370,7 +407,7 @@ pub(super) fn open_settings(file: String) {
          file,
          params: spec.meta.params,
       };
-      crate::modal::refill_page_fields();
+      crate::modal::refill_page_fields(&format!("sunbird-tree-{tree}-"));
       let closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close(tree));
       settings.shown = crate::modal::open_page_closing(dialog(&settings), Some(closed));
       let older = SETTINGS
@@ -427,9 +464,9 @@ fn change(tree: u64, event: Option<PageEvent>) {
    let changed = if let Some(event) = event {
       pick(settings, event)
    } else {
-      let had = !settings.picked.is_empty();
+      settings.color_revision += 1;
       settings.picked.clear();
-      had
+      true
    };
    if !changed {
       return;
@@ -442,7 +479,7 @@ fn change(tree: u64, event: Option<PageEvent>) {
    drop(slot);
    if reset {
       // The text boxes show what they were created with until refilled.
-      crate::modal::refill_page_fields();
+      crate::modal::refill_page_fields(&format!("sunbird-tree-{tree}-"));
    }
    crate::modal::replace_page(shown, page);
    save_soon();
@@ -452,9 +489,13 @@ fn change(tree: u64, event: Option<PageEvent>) {
 /// picks nothing new, as text that isn't a value yet.
 fn pick(settings: &mut Settings, event: PageEvent) -> bool {
    let (key, value) = match event {
-      PageEvent::Typed(key, text) => (key, Value::String(text)),
       PageEvent::Toggled(key, on) => (key, Value::Bool(on)),
-      PageEvent::Pressed(_) | PageEvent::Dismissed => return false,
+      other => {
+         let Some((key, text)) = input(other, settings.color_revision) else {
+            return false;
+         };
+         (key, Value::String(text))
+      },
    };
    let Some(param) = (key / KEYS)
       .checked_sub(1)
@@ -550,10 +591,17 @@ fn slider_step(min: f64, max: f64) -> f64 {
 /// `min` and `max` are written with, so 0.125..100.125 keeps 1.125.
 fn snap(number: f64, min: f64, max: f64) -> f64 {
    let step = slider_step(min, max);
+   snap_to(number, min, max, step, decimals(step) + 2)
+}
+
+/// A plugin specifies its own step, including how many decimals it needs.
+pub(super) fn snap_step(number: f64, min: f64, max: f64, step: f64) -> f64 {
+   snap_to(number, min, max, step, written_decimals(step))
+}
+
+fn snap_to(number: f64, min: f64, max: f64, step: f64, places: usize) -> f64 {
    let snapped = ((number - min) / step).round().mul_add(step, min);
-   let places = (decimals(step) + 2)
-      .max(written_decimals(min))
-      .max(written_decimals(max));
+   let places = places.max(written_decimals(min)).max(written_decimals(max));
    format!("{snapped:.places$}").parse().unwrap_or(snapped)
 }
 
@@ -583,15 +631,23 @@ fn decimals(step: f64) -> usize {
 /// Whether a slider, which takes f32, can still tell the steps of
 /// `min..max` apart: 1..1.00000001 collapses to one value, so it gets a
 /// field instead.
-fn slider_fits(min: f64, max: f64) -> bool {
+fn slider_fits(min: f64, max: f64, step: f64) -> bool {
    let (low, high) = (single(min), single(max));
-   let step = single(slider_step(min, max));
-   low.is_finite() && high.is_finite() && low < high && step > 0.0 && low + step > low
+   let step = single(step);
+   (high - low).is_finite()
+      && low < high
+      && step.is_finite()
+      && low + step > low
+      && high - step < high
 }
 
 /// Whether a number over `min..max` gets a slider here rather than a field.
 fn slides(min: f64, max: f64) -> bool {
-   slider_fits(min, max) && drawn(PageControl::Slider)
+   can_slide(min, max, slider_step(min, max))
+}
+
+pub(super) fn can_slide(min: f64, max: f64, step: f64) -> bool {
+   slider_fits(min, max, step) && drawn(PageControl::Slider)
 }
 
 /// `number` for a field: 1e40 rather than its 41 digits.
@@ -617,9 +673,12 @@ fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
       align: Align::Stretch,
    });
    for (index, param) in (1..).zip(&settings.params) {
-      root
-         .children
-         .push(setting(index * KEYS, param, &param.value(&settings.picked)));
+      root.children.push(setting(
+         index * KEYS,
+         param,
+         &param.value(&settings.picked),
+         settings.color_revision,
+      ));
    }
    let tree = settings.tree;
    let on_event: Arc<dyn Fn(PageEvent) + Send + Sync> =
@@ -639,23 +698,28 @@ fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
          crate::modal::ModalSection::Footer(vec![
             crate::modal::ModalButton {
                label:    "Reset".to_owned(),
+               icon:     None,
+               size:     None,
                danger:   false,
                primary:  false,
                on_press: Arc::new(move || change(tree, None)),
             },
             crate::modal::ModalButton {
                label:    "Done".to_owned(),
+               icon:     None,
+               size:     None,
                danger:   false,
                primary:  true,
                on_press: Arc::new(move || done(tree)),
             },
          ]),
       ],
+      frames:   Vec::new(),
    }
 }
 
 /// `param`'s label and control, its nodes keyed from `key`.
-fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
+fn setting(key: u32, param: &Param, value: &Value, revision: u64) -> PageNode {
    let control = match &param.kind {
       ParamKind::Switch { .. } => {
          // A switch row carries its own label.
@@ -669,13 +733,13 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          max: Some(max),
          ..
       } if slides(*min, *max) => {
-         node(key + 1, PageKind::Slider {
-            min:   single(*min),
-            max:   single(*max),
-            step:  single(slider_step(*min, *max)),
-            value: single(value.as_f64().unwrap_or(*min)),
-            marks: Vec::new(),
-         })
+         slider(
+            key,
+            value.as_f64().unwrap_or(*min),
+            *min,
+            *max,
+            slider_step(*min, *max),
+         )
       },
       ParamKind::Number { default, .. } => {
          field(
@@ -685,22 +749,7 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          )
       },
       ParamKind::Color { default } => {
-         let hex = value.as_str().unwrap_or_default().to_owned();
-         let [r, g, b] = parse_hex(&hex).unwrap_or(*default);
-         let mut row = node(key + 2, PageKind::Row {
-            gap:   Space::Sm,
-            align: Align::Center,
-            wrap:  false,
-         });
-         // The swatch shows the color where this build has Discord's badge.
-         if drawn(PageControl::Badge) {
-            row.children.push(node(key + 3, PageKind::Badge {
-               text:  hex.clone(),
-               color: Some(u32::from_be_bytes([0, r, g, b])),
-            }));
-         }
-         row.children.push(field(key + 1, hex, to_hex(*default)));
-         row
+         color(key, value.as_str().unwrap_or_default().to_owned(), *default, revision)
       },
       ParamKind::Select { options } => {
          let entries = options
@@ -723,18 +772,79 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          node(key + 1, kind)
       },
    };
+   labelled(key, param.label.clone(), None, control)
+}
+
+pub(super) const fn slider(key: u32, value: f64, min: f64, max: f64, step: f64) -> PageNode {
+   node(key + 1, PageKind::Slider {
+      min:   single(min),
+      max:   single(max),
+      step:  single(step),
+      value: single(value),
+      marks: Vec::new(),
+   })
+}
+
+/// Both settings pages store a picker change just like a completed hex field.
+pub(super) fn input(event: PageEvent, current: u64) -> Option<(u32, String)> {
+   match event {
+      PageEvent::Typed(key, text) => Some((key, text)),
+      PageEvent::Picked { node, color, revision } if revision == current => {
+         Some((node, format!("#{color:06x}")))
+      },
+      _ => None,
+   }
+}
+
+pub(super) fn color(key: u32, hex: String, default: [u8; 3], revision: u64) -> PageNode {
+   let [r, g, b] = parse_hex(&hex).unwrap_or(default);
+   let color = u32::from_be_bytes([0, r, g, b]);
+   if drawn(PageControl::ColorPicker) {
+      return node(key + 1, PageKind::ColorPicker { color, revision });
+   }
+   let mut row = node(key + 2, PageKind::Row {
+      gap:   Space::Sm,
+      align: Align::Center,
+      wrap:  false,
+   });
+   // The swatch shows the color where this build has Discord's badge.
+   if drawn(PageControl::Badge) {
+      row.children.push(node(key + 3, PageKind::Badge {
+         text:  hex.clone(),
+         color: Some(color),
+      }));
+   }
+   row.children.push(field(key + 1, hex, to_hex(default)));
+   row
+}
+
+pub(super) fn labelled(
+   key: u32,
+   label: String,
+   description: Option<&str>,
+   control: PageNode,
+) -> PageNode {
    let mut column = node(key, PageKind::Column {
       gap:   Space::Xs,
       align: Align::Stretch,
    });
-   column.children = vec![
-      node(key + 4, PageKind::Text {
-         text:  param.label.clone(),
-         style: TextStyle::Label,
+   column.children.push(node(key + 4, PageKind::Text {
+      text:  label,
+      style: if description.is_some() {
+         TextStyle::Body
+      } else {
+         TextStyle::Label
+      },
+      color: None,
+   }));
+   if let Some(description) = description {
+      column.children.push(node(key + 5, PageKind::Text {
+         text:  description.to_owned(),
+         style: TextStyle::Muted,
          color: None,
-      }),
-      control,
-   ];
+      }));
+   }
+   column.children.push(control);
    column
 }
 
@@ -772,22 +882,37 @@ const fn node(key: u32, kind: PageKind) -> PageNode {
    }
 }
 
-/// The import buttons and the last action's result, then a card per theme.
+/// The import buttons and the last action's result, then a card per theme,
+/// then a card per icon pack.
 pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
    let supported = mana_theme::is_supported();
    let root = b.push_div(root, toolbar(b, supported));
    let active = looks::active_file();
-   let cards = gpui_theme::list(&looks::themes_dir())
-      .into_iter()
+   let custom = ThemeFile {
+      file:        CUSTOM_COLOR.to_owned(),
+      name:        CUSTOM_COLOR.to_owned(),
+      description: Some("Use the gear to pick a color for light and dark mode.".to_owned()),
+      author:      None,
+      settings:    true,
+   };
+   let cards = std::iter::once(custom)
+      .chain(gpui_theme::list(&looks::themes_dir()))
       .map(|theme| card(b, theme, active.as_deref(), supported))
+      .collect();
+   let root = b.push_div(root, grid(b, "Themes", cards, "", None));
+   let showing = icon_packs::showing();
+   let packs = icon_packs::packs()
+      .into_iter()
+      .map(|pack| pack_card(b, &pack, showing.as_deref()))
       .collect();
    b.push_div(
       root,
       grid(
          b,
-         "Themes",
-         cards,
-         "Import a .theme.css file or link, or put one in the themes folder.",
+         "Icon packs",
+         packs,
+         "Import an icon pack from a link or a file, or put one in the icon-packs folder.",
+         None,
       ),
    )
 }
@@ -804,31 +929,45 @@ fn toolbar(b: &Builder, supported: bool) -> RawDiv {
    ) {
       row = b.push_div(row, about);
    }
-   let mut actions = b.h_row(6.0, false);
-   for (id, label, variant, action) in [
-      (
-         "sunbird-theme-import-file",
-         "+ File",
-         BtnVariant::Primary,
-         Action::ImportThemeFile,
-      ),
+   // Icons with tooltips, like the plugins page's.
+   let mut actions = b.h_row(2.0, false);
+   for (id, icon, label, action) in [
       (
          "sunbird-theme-import-url",
-         "+ URL",
-         BtnVariant::Secondary,
+         "LinkPlus",
+         "Install from URL",
          Action::ImportThemeUrl,
       ),
       (
+         "sunbird-theme-import-file",
+         "FileUp",
+         "Install from File or ZIP",
+         Action::ImportThemeFile,
+      ),
+      (
          "sunbird-theme-folder",
-         "Open Folder",
-         BtnVariant::Secondary,
+         "Folder",
+         "Open Themes Folder",
          Action::OpenThemesFolder,
       ),
    ] {
-      actions = b.push_button(actions, id, label, variant, BtnSize::Small, action);
+      if let Some(mut tool) = b.tool_button(id, icon, label, b.theme.muted, action) {
+         b.push_any(&mut actions, &mut tool);
+      }
    }
    row = b.push_div(row, actions);
    bar = b.push_div(bar, row);
+   bar = b.push_div(bar, b.divider());
+   bar = b.push_div(
+      bar,
+      b.switch_row(
+         "sunbird-theme-updates",
+         "Auto-update themes",
+         Some("Check HTTPS links when Discord starts. Locally edited themes stay unchanged."),
+         crate::config::load().update_themes,
+         Action::SetThemeUpdates,
+      ),
+   );
 
    let notice = NOTICE
       .lock()
@@ -857,12 +996,13 @@ fn toolbar(b: &Builder, supported: bool) -> RawDiv {
 /// A theme's name, description, author and file, with its delete button and
 /// switch.
 fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) -> RawDiv {
+   let builtin = theme.file == CUSTOM_COLOR;
    let mut desc = theme.description.unwrap_or_default();
    for part in theme
       .author
       .map(|author| format!("by {author}"))
       .into_iter()
-      .chain([theme.file.clone()])
+      .chain((!builtin).then(|| theme.file.clone()))
    {
       if !desc.is_empty() {
          desc.push_str(" · ");
@@ -872,20 +1012,37 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
    let text = card_text(b, &theme.name, &desc, None);
    let mut controls = b.h_row(8.0, false);
    if theme.settings
-      && let Some(gear) = b.icon_button(
+      && let Some(mut gear) = b.icon_button(
+         &format!("sunbird-theme-settings-{}", theme.file),
          GEAR_SVG,
          "\u{2699}",
+         "Settings",
          Action::ThemeSettings(theme.file.clone()),
       )
    {
-      controls = b.push_div(controls, gear);
+      b.push_any(&mut controls, &mut gear);
    }
-   for (svg, fallback, color, action) in [
-      (PENCIL_SVG, "Edit", b.theme.muted, Action::EditTheme(theme.file.clone())),
-      (TRASH_SVG, "Delete", b.theme.danger, Action::DeleteTheme(theme.file.clone())),
-   ] {
-      if let Some(icon) = b.tinted_icon_button(svg, fallback, color, action) {
-         controls = b.push_div(controls, icon);
+   if !builtin {
+      for (what, svg, label, color, action) in [
+         (
+            "edit",
+            PENCIL_SVG,
+            "Edit",
+            b.theme.muted,
+            Action::EditTheme(theme.file.clone()),
+         ),
+         (
+            "delete",
+            TRASH_SVG,
+            "Delete",
+            b.theme.danger,
+            Action::DeleteTheme(theme.file.clone()),
+         ),
+      ] {
+         let id = format!("sunbird-theme-{what}-{}", theme.file);
+         if let Some(mut icon) = b.tinted_icon_button(&id, svg, label, label, color, action) {
+            b.push_any(&mut controls, &mut icon);
+         }
       }
    }
    if supported {
@@ -903,6 +1060,172 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
    frame(b, text, controls)
 }
 
+/// A pack's preview icon, name and description on the left, with its settings,
+/// delete button and switch on the right.
+fn pack_card(b: &Builder, pack: &phoenix_themes::icon_packs::Pack, active: Option<&str>) -> RawDiv {
+   let mut desc = pack.description.clone();
+   let count = format!("{} icons", pack.icons);
+   for part in (!pack.author.is_empty())
+      .then(|| format!("by {}", pack.author))
+      .into_iter()
+      .chain([count])
+   {
+      if !desc.is_empty() {
+         desc.push_str(" · ");
+      }
+      desc.push_str(&part);
+   }
+   let text = card_text(b, &pack.name, &desc, None);
+   let info = if let Some(preview) = pack.preview.as_deref()
+      && let Some(path) = crate::icons::register(preview)
+      && let Some(mut icon) = svg_any(path, gpui_px(22.0), b.theme.text)
+   {
+      let mut row = b.h_row(10.0, false);
+      b.push_any(&mut row, &mut icon);
+      b.push_div(row, text)
+   } else {
+      text
+   };
+   let mut controls = b.h_row(8.0, false);
+   if let Some(mut gear) = b.icon_button(
+      &format!("sunbird-icon-pack-settings-{}", pack.folder),
+      GEAR_SVG,
+      "\u{2699}",
+      "Settings",
+      Action::OpenIconPack(pack.folder.clone()),
+   ) {
+      b.push_any(&mut controls, &mut gear);
+   }
+   if let Some(mut trash) = b.tinted_icon_button(
+      &format!("sunbird-icon-pack-delete-{}", pack.folder),
+      TRASH_SVG,
+      "Uninstall",
+      "Uninstall",
+      b.theme.danger,
+      Action::DeleteIconPack(pack.folder.clone()),
+   ) {
+      b.push_any(&mut controls, &mut trash);
+   }
+   controls = b.push_div(
+      controls,
+      b.switch_row(
+         &format!("sunbird-icon-pack-{}", pack.folder),
+         "",
+         None,
+         active == Some(pack.folder.as_str()),
+         Action::ToggleIconPack(pack.folder.clone()),
+      ),
+   );
+   frame(b, info, controls)
+}
+
+/// Turns pack `folder` on, replacing the one showing, or off, back to
+/// Discord's own icons. Applying writes `icons.json`, so it runs off the UI
+/// thread.
+pub(super) fn toggle_icon_pack(folder: String, on: bool) {
+   std::thread::spawn(move || {
+      let result = icon_packs::set_enabled(&folder, on).map(|changed| {
+         if on {
+            format!("Icon pack {folder} on")
+         } else if changed {
+            format!("Icon pack {folder} off")
+         } else {
+            format!("Icon pack {folder} is off")
+         }
+      });
+      report(result);
+      crate::modal::force_redraw();
+   });
+}
+
+/// Opens pack `folder`'s settings: what it is, and uninstalling it.
+pub(super) fn open_icon_pack(folder: &str) {
+   use crate::modal::{
+      ModalButton,
+      ModalSection,
+      PageModalSpec,
+   };
+
+   let Some(pack) = icon_packs::packs().into_iter().find(|pack| pack.folder == folder) else {
+      return;
+   };
+   let mut lines = vec![format!("{} icons", pack.icons)];
+   if !pack.author.is_empty() {
+      lines.push(format!("Author: {}", pack.author));
+   }
+   if !pack.version.is_empty() {
+      lines.push(format!("Version: {}", pack.version));
+   }
+   lines.push(format!("Folder: icon-packs/{}", pack.folder));
+   let text = if pack.description.is_empty() {
+      lines.join("\n")
+   } else {
+      format!("{}\n\n{}", pack.description, lines.join("\n"))
+   };
+   let page_id = Arc::new(OnceLock::<u64>::new());
+   let close_id = Arc::clone(&page_id);
+   let uninstall_id = Arc::clone(&page_id);
+   let deleted = pack.folder.clone();
+   let id = crate::modal::open_page(PageModalSpec {
+      title:    format!("{} icon pack", pack.name),
+      sections: vec![
+         ModalSection::Text {
+            title: None,
+            text,
+         },
+         ModalSection::Footer(vec![
+            ModalButton {
+               label:    "Uninstall".to_owned(),
+               icon:     None,
+               size:     None,
+               danger:   true,
+               primary:  false,
+               on_press: Arc::new(move || {
+                  if let Some(&id) = uninstall_id.get() {
+                     crate::modal::close_page(id);
+                  }
+                  confirm_delete_icon_pack(&deleted);
+               }),
+            },
+            ModalButton {
+               label:    "Close".to_owned(),
+               icon:     None,
+               size:     None,
+               danger:   false,
+               primary:  true,
+               on_press: Arc::new(move || {
+                  if let Some(&id) = close_id.get() {
+                     crate::modal::close_page(id);
+                  }
+               }),
+            },
+         ]),
+      ],
+      frames:   Vec::new(),
+   });
+   let _ = page_id.set(id);
+}
+
+/// Asks before uninstalling `folder`: importing it again brings it back.
+pub(super) fn confirm_delete_icon_pack(folder: &str) {
+   let deleted = folder.to_owned();
+   confirm(
+      format!("Delete icon pack {folder}?"),
+      "The pack is removed from the icon-packs folder. Import it again to get it back.",
+      "Delete",
+      move || delete_icon_pack(deleted.clone()),
+   );
+}
+
+/// Deletes pack `folder`, off the UI thread.
+pub(super) fn delete_icon_pack(folder: String) {
+   std::thread::spawn(move || {
+      let result = icon_packs::remove(&folder).map(|()| format!("Uninstalled {folder}"));
+      report(result);
+      crate::modal::force_redraw();
+   });
+}
+
 #[cfg(test)]
 mod tests {
    use super::{
@@ -912,6 +1235,17 @@ mod tests {
       written,
       written_decimals,
    };
+
+   #[test]
+   fn a_reset_ignores_queued_colors_and_the_next_pick_keeps_leading_zeroes() {
+      let event = |revision| super::PageEvent::Picked {
+         node: 9,
+         color: 0x00_0A_BC,
+         revision,
+      };
+      assert_eq!(super::input(event(0), 1), None);
+      assert_eq!(super::input(event(1), 1), Some((9, "#000abc".to_owned())));
+   }
 
    #[test]
    fn fields_write_huge_and_tiny_numbers_short() {
@@ -940,11 +1274,25 @@ mod tests {
    }
 
    #[test]
+   fn plugin_sliders_snap_relative_to_the_minimum() {
+      for (number, min, max, step, expected) in [
+         (3.109, 1.0, 50.0, 0.25, 3.0),
+         (3.13, 1.0, 50.0, 0.25, 3.25),
+         (0.300_000_01, 0.1, 5.0, 0.1, 0.3),
+         (1.123_45, 1.0, 2.0, 0.123_45, 1.123_45),
+      ] {
+         assert!((super::snap_step(number, min, max, step) - expected).abs() < f64::EPSILON);
+      }
+      assert!(!slider_fits(1.0, 2.0, 1.0e-10));
+   }
+
+   #[test]
    fn sliders_need_ranges_f32_can_tell_apart() {
-      assert!(slider_fits(0.0, 1.0));
-      assert!(slider_fits(0.0, 0.000_000_01));
+      let fits = |min, max| slider_fits(min, max, super::slider_step(min, max));
+      assert!(fits(0.0, 1.0));
+      assert!(fits(0.0, 0.000_000_01));
       // Both ends round to the same f32.
-      assert!(!slider_fits(1.0, 1.000_000_01));
-      assert!(!slider_fits(0.0, f64::MAX));
+      assert!(!fits(1.0, 1.000_000_01));
+      assert!(!fits(0.0, f64::MAX));
    }
 }

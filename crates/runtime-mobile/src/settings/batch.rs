@@ -19,9 +19,11 @@ use phoenix_ui_mobile::{
    decode,
    encode,
    get_prop,
-   motion::Worklet,
+   motion::{
+      self,
+      Worklet,
+   },
    prop,
-   resolve_word_patches,
    templates,
 };
 use phoenix_wire::{
@@ -35,14 +37,19 @@ use crate::{
    bridge::Action,
    settings::{
       Entry,
+      ICON_CONSOLE,
+      ICON_FILE,
       ICON_PLUGIN,
+      ICON_RELOAD,
+      ICON_SETTINGS,
+      ICON_THEMES,
       Job,
       Navigator,
       Press,
       Rows,
       Screen,
       Settings,
-      TITLE,
+      Slot,
       WORKER,
       rows::{
          button_row,
@@ -55,75 +62,58 @@ use crate::{
 
 const LOGOUT_ROW: &str = "settings.row.logout";
 
+/// The template's track and knob programs as the running build takes them.
 static SWITCH_WORKLETS: OnceLock<(Worklet, Worklet)> = OnceLock::new();
 
-pub(super) fn switch_worklets() -> (&'static Worklet, &'static Worklet) {
-   SWITCH_WORKLETS.get().map_or_else(
-      || {
-         let layouts = templates();
-         (&layouts.track_worklet, &layouts.knob_worklet)
-      },
-      |(track, knob)| (track, knob),
-   )
+/// `None` until Discord has drawn a program they can be fitted to.
+pub(super) fn switch_worklets() -> Option<&'static (Worklet, Worklet)> {
+   SWITCH_WORKLETS.get()
 }
 
-/// The slot table is stable, but the descriptor after it changed on 358202.
-/// Take both complete programs from one of Phoenix's switches. Binding them
-/// replaces only its slot numbers and leaves its native descriptor intact.
-fn observe_switch(
-   creates: &HashMap<i32, (&ViewKind, &Props)>,
-   parents: &HashMap<i32, i32>,
-) -> Option<(Worklet, Worklet)> {
+/// Fits the switch's programs to one that Discord draws itself. Most views
+/// with a background carry a plain one, so its first screen has many.
+fn learn_motion(ops: &[Op]) {
    let layouts = templates();
-   let observed = |props: &Props, reference: &Worklet| {
+   let found = ops.iter().find_map(|op| {
+      let (Op::Create { props, .. } | Op::Update { props, .. }) = op else {
+         return None;
+      };
       let Value::Words(words) = get_prop(props, prop!("worklet"))? else {
          return None;
       };
-      let program = Worklet::try_from(words.clone()).ok()?;
-      program.same_channels(reference).then_some(program)
-   };
-   creates.iter().find_map(|(&id, &(kind, knob_props))| {
-      if id >= super::FIRST_ID || *kind != ViewKind::View {
-         return None;
-      }
-      let knob = observed(knob_props, &layouts.knob_worklet)?;
-      let track_id = parents.get(&id)?;
-      let (_, track_props) = creates.get(track_id)?;
-      let track = observed(track_props, &layouts.track_worklet)?;
-      std::iter::successors(Some(track_id), |id| parents.get(id))
-         .take(8)
-         .any(|id| {
-            creates
-               .get(id)
-               .and_then(|(_, p)| get_prop(p, Prop::ROLE))
-               .and_then(Value::as_str)
-               == Some("switch")
-         })
-         .then_some((track, knob))
-   })
+      let live = Worklet::try_from(words.clone()).ok()?;
+      Some((
+         layouts.track_worklet.for_build_of(&live)?,
+         layouts.knob_worklet.for_build_of(&live)?,
+      ))
+   });
+   if let Some(pair) = found {
+      let _ = SWITCH_WORKLETS.set(pair);
+   }
 }
 
 /// Splices phoenix's nodes into a Rust-to-Java UI batch.
 pub fn rewrite_ops(batch: &[u8]) -> Action {
    // Most batches carry neither the Settings list nor a navigator, so they
    // pass without being decoded.
-   let learn_switch = SWITCH_WORKLETS.get().is_none() && memmem::find(batch, b"switch").is_some();
-   let relevant = learn_switch
+   let learn = SWITCH_WORKLETS.get().is_none()
+      && memmem::find(batch, &motion::MAGIC.to_le_bytes()).is_some();
+   let relevant = learn
       || settings().screen.is_some()
       || memmem::find(batch, LOGOUT_ROW.as_bytes()).is_some()
       || memmem::find(batch, ViewKind::Navigator.as_str().as_bytes()).is_some();
    if !relevant {
       return Action::Pass;
    }
-   let mut ops = match decode(batch) {
+   let ops = match decode(batch) {
       Ok(ops) => ops,
       Err(err) => {
-         log::warn!("settings: undecodable batch: {err}");
+         crate::bridge::undecodable("settings", &err);
          return Action::Pass;
       },
    };
-   if learn_switch && !resolve_word_patches(&mut ops) {
-      return Action::Pass;
+   if learn {
+      learn_motion(&ops);
    }
    let theme_changed = theme::observe(&ops);
    if theme_changed
@@ -133,7 +123,7 @@ pub fn rewrite_ops(batch: &[u8]) -> Action {
       let _ = worker.send(Job::ThemeChanged);
    }
    settings()
-      .rewrite(ops, learn_switch)
+      .rewrite(ops)
       .map_or(Action::Pass, |ops| Action::Replace(encode(&ops)))
 }
 
@@ -169,21 +159,25 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
             Some(Job::NavigateTo(
                index.unwrap_or_else(|| state.page_index().saturating_sub(1)),
             ))
-         } else if let Some(field) = state.field(*node) {
-            if *event == Prop::CHANGE_TEXT.key() {
-               text_of(payload).map(|text| Job::Draft(field, text))
-            } else {
-               (*event == Prop::SUBMIT.key()).then_some(Job::Submit(field))
+         } else if let Some(slot) = state.slot(*node) {
+            match slot {
+               Slot::Input(field) if *event == Prop::CHANGE_TEXT.key() => {
+                  text_of(payload).map(|text| Job::Draft(field, text))
+               },
+               Slot::Input(field) if *event == Prop::SUBMIT.key() => {
+                  Some(Job::Press(Press::Submit(field)))
+               },
+               Slot::Radius(file) if *event == prop!("change").key() => {
+                  slider_percent(payload).map(|value| Job::Radius(file, *node, Some(value)))
+               },
+               Slot::Log => continue,
+               _ => None,
             }
          } else if let Some(&press) = state.handlers.get(node) {
             if press == Press::Measure {
-               let width = payload.field(prop!("width").key()).and_then(|width| {
-                  match width {
-                     Value::F64(width) => Some(*width),
-                     Value::I32(width) => Some(f64::from(*width)),
-                     _ => None,
-                  }
-               });
+               let width = payload
+                  .field(prop!("width").key())
+                  .and_then(crate::patches::number);
                (*event == prop!("layout").key() && width.is_some_and(super::cards::measured))
                   .then_some(Job::Refresh)
             } else {
@@ -213,6 +207,20 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
    }
 }
 
+/// Phoenix reports a step index, directly or in a `value` field.
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "clamped to slider range"
+)]
+fn slider_percent(payload: &Value) -> Option<u16> {
+   let step = crate::patches::number(payload.field(Prop::VALUE.key()).unwrap_or(payload))?;
+   let max = f64::from(super::MAX_RADIUS / super::RADIUS_STEP);
+   step
+      .is_finite()
+      .then(|| step.round().clamp(0.0, max) as u16 * super::RADIUS_STEP)
+}
+
 /// A `changeText` payload is the text itself or an object holding it.
 fn text_of(payload: &Value) -> Option<String> {
    match payload {
@@ -223,7 +231,7 @@ fn text_of(payload: &Value) -> Option<String> {
             .find_map(|prop| payload.field(prop.key())?.as_str().map(str::to_owned))
       },
       _ => {
-         log::warn!("settings: unexpected changeText payload {payload:?}");
+         log::warn!("settings: unexpected changeText payload");
          None
       },
    }
@@ -231,8 +239,25 @@ fn text_of(payload: &Value) -> Option<String> {
 
 impl Settings {
    pub(super) fn entry_ops(&mut self) -> (Entry, Vec<Op>) {
-      let row = button_row(TITLE, ICON_PLUGIN, Some(Press::OpenMain), true);
-      let mut section = section("", vec![row]);
+      // One row per page, grouped under a header like desktop's sidebar
+      // category, so each opens its page directly.
+      let mut rows = vec![
+         button_row("General", ICON_SETTINGS, Some(Press::OpenMain), true),
+         button_row("Plugins", ICON_PLUGIN, Some(Press::OpenPlugins), true),
+         button_row("Themes", ICON_THEMES, Some(Press::OpenThemes), true),
+         button_row("Plugin Catalog", ICON_FILE, Some(Press::OpenInstall), true),
+         button_row("Updater", ICON_RELOAD, Some(Press::OpenUpdater), true),
+         button_row("Console", ICON_CONSOLE, Some(Press::OpenConsole), true),
+      ];
+      for (id, label, icon) in super::plugin_entries() {
+         rows.push(button_row(
+            &label,
+            &icon,
+            Some(Press::PluginEntry(id)),
+            true,
+         ));
+      }
+      let mut section = section("Sunbird", rows);
       let mut ops = Vec::new();
       let root = self.build(&mut section, None, &mut ops);
       (
@@ -244,7 +269,7 @@ impl Settings {
       )
    }
 
-   fn rewrite(&mut self, ops: Vec<Op>, learn_switch: bool) -> Option<Vec<Op>> {
+   fn rewrite(&mut self, ops: Vec<Op>) -> Option<Vec<Op>> {
       let mut creates = HashMap::new();
       let mut parents = HashMap::new();
       for op in &ops {
@@ -263,17 +288,8 @@ impl Settings {
             _ => {},
          }
       }
-      if learn_switch && let Some(pair) = observe_switch(&creates, &parents) {
-         let _ = SWITCH_WORKLETS.set(pair);
-         if self
-            .screen
-            .as_ref()
-            .is_some_and(|screen| !screen.stack.is_empty())
-         {
-            super::refresh();
-         }
-      }
-      self.find_screen(&creates, &parents);
+      let mut retired = Vec::new();
+      self.find_screen(&creates, &parents, &mut retired);
       self.screen.as_ref()?;
       let stacks = creates
          .iter()
@@ -318,34 +334,50 @@ impl Settings {
                if ids.contains(&list)
                   || navigator.is_some_and(|navigator| ids.contains(&navigator)) =>
             {
-               // Java's delete does not recurse, so phoenix's nodes are listed
-               // here.
-               let screen = self.screen.take().expect("checked above");
-               if !screen.stack.is_empty() {
-                  phoenix_runtime::offer_pending_restart();
-               }
-               let ours = screen
-                  .rows
-                  .into_iter()
-                  .flat_map(|rows| rows.entry.ids)
-                  .chain(screen.stack.into_iter().flat_map(|page| page.ids))
-                  .collect::<Vec<i32>>();
-               self.forget(&ours);
-               ids.extend(ours);
+               self.delete_screen_nodes(&mut ids);
                out.push(Op::Delete { ids });
-               out.extend(rest.by_ref());
+               if self.screen.is_none() {
+                  out.extend(rest.by_ref());
+               }
                changed = true;
             },
             other => out.push(other),
          }
       }
+      if !retired.is_empty() {
+         self.forget(&retired);
+         out.push(Op::Delete { ids: retired });
+         changed = true;
+      }
       changed.then_some(out)
+   }
+
+   fn delete_screen_nodes(&mut self, ids: &mut Vec<i32>) {
+      let Some(mut screen) = self.screen.take() else {
+         return;
+      };
+      // Java deletes only the named nodes. A list can go away underneath
+      // a page that is still mounted on the navigator.
+      let start = ids.len();
+      if let Some(rows) = screen.rows.take() {
+         ids.extend(rows.entry.ids);
+      }
+      if !screen.stack.is_empty() {
+         if screen.navigator_id().is_some_and(|id| !ids.contains(&id)) {
+            self.screen = Some(screen);
+         } else {
+            phoenix_runtime::offer_pending_restart();
+            ids.extend(screen.stack.into_iter().flat_map(|page| page.ids));
+         }
+      }
+      self.forget(&ids[start..]);
    }
 
    fn find_screen(
       &mut self,
       creates: &HashMap<i32, (&ViewKind, &Props)>,
       parents: &HashMap<i32, i32>,
+      retired: &mut Vec<i32>,
    ) {
       for (id, (_, props)) in creates {
          let is_logout = props.iter().any(|(key, value)| {
@@ -395,6 +427,20 @@ impl Settings {
             .values()
             .find(|(_, props)| props.iter().any(|(key, _)| *key == Prop::STACK_HEADER))
             .map(|(_, props)| (*props).clone());
+         // A replacement Settings list can arrive without its navigator in
+         // the batch. The pages above it still belong to that navigator.
+         if let Some(screen) = &mut self.screen
+            && (navigator == screen.navigator_id() || navigator.is_none())
+         {
+            if let Some(rows) = screen.rows.take() {
+               retired.extend(rows.entry.ids);
+            }
+            screen.list = list;
+            if header.is_some() {
+               screen.header = header;
+            }
+            continue;
+         }
          self.screen = Some(Screen {
             list,
             rows: None,

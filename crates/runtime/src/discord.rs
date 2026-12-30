@@ -9,31 +9,43 @@
 
 use std::{
    collections::{
+      BTreeMap,
       HashMap,
-      VecDeque,
    },
+   future::poll_fn,
    mem,
+   pin::Pin,
    sync::{
       Arc,
       Condvar,
       LazyLock,
       Mutex,
       MutexGuard,
-      OnceLock,
       PoisonError,
-      Weak,
       atomic::{
+         AtomicBool,
+         AtomicU64,
          AtomicUsize,
          Ordering,
       },
       mpsc,
    },
-   task::Waker,
+   task::{
+      Context,
+      Poll,
+      Wake,
+      Waker,
+   },
    thread,
    time::{
       Duration,
       Instant,
    },
+};
+
+use futures::{
+   channel::oneshot,
+   executor::block_on,
 };
 
 use crate::{
@@ -75,10 +87,48 @@ pub enum DiscordError {
    NotOnThisPlatform,
    #[error("{what} is not found in this Discord build")]
    NotInBuild { what: &'static str },
+   #[error("Discord refused the {setting} setting")]
+   SettingRefused { setting: String },
    #[error("Discord's window has not drawn yet")]
    NoWindow,
    #[error("{path}: Discord did not send it")]
    NotSent { path: &'static str },
+   #[error("{id:?} is not a screen-handle:, window: or camera: id")]
+   UnknownSource { id: String },
+   #[error("{key:?} is not a guild:<guild>:<channel>:<user> or call:<channel>:<user> stream key")]
+   UnknownStream { key: String },
+}
+
+/// Validate before sending an identifier to Discord's stream operations.
+pub fn check_share_source(id: &str) -> Result<(), DiscordError> {
+   match id.split_once(':') {
+      Some(("screen-handle" | "window", n)) if n.parse::<usize>().is_ok_and(|n| n != 0) => Ok(()),
+      Some(("camera", path)) if !path.is_empty() && !path.contains('\0') => Ok(()),
+      _ => Err(DiscordError::UnknownSource { id: id.to_owned() }),
+   }
+}
+
+pub fn check_stream_key(key: &str) -> Result<(), DiscordError> {
+   let mut parts = key.split(':');
+   let count = match parts.next() {
+      Some("guild") => 3,
+      Some("call") => 2,
+      _ => 0,
+   };
+   if count > 0
+      && (0..count).all(|_| {
+         parts
+            .next()
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+      })
+      && parts.next().is_none()
+   {
+      Ok(())
+   } else {
+      Err(DiscordError::UnknownStream {
+         key: key.to_owned(),
+      })
+   }
 }
 
 /// Rust-side filter for `phoenix.discord.onRequest` and `onResponse` so
@@ -139,9 +189,27 @@ impl RequestHook {
 /// request or response hook sees.
 #[must_use]
 pub fn private(path: &str) -> bool {
-   ["/auth/", "/oauth2/"]
-      .iter()
-      .any(|prefix| path.starts_with(prefix))
+   [
+      "/auth/",
+      "/mfa/",
+      "/oauth2/",
+      "/phone-verifications/",
+      "/users/@me/delete",
+      "/users/@me/disable",
+      "/users/@me/email/",
+      "/users/@me/mfa/",
+      "/users/@me/phone",
+   ]
+   .iter()
+   .any(|prefix| path.starts_with(prefix))
+}
+
+/// Whether `body` is an account edit carrying the password, or the reply
+/// with the token a password change returns. Avatar and banner edits share
+/// the path, and hooks still see those.
+fn private_edit(path: &str, body: &[u8]) -> bool {
+   path.split(['?', '#']).next() == Some("/users/@me")
+      && crate::traffic::secret(path, &String::from_utf8_lossy(body))
 }
 
 static REQUEST_HOOKS: LazyLock<Mutex<Vec<RequestHook>>> = LazyLock::new(Mutex::default);
@@ -156,10 +224,72 @@ pub enum RequestAction {
    Replace(Vec<u8>),
    /// Answer the request with this status and body instead of sending it.
    Respond { status: u16, body: Vec<u8> },
+   /// Send the request to `path` under the same API base, with `body`.
+   Rewrite { path: String, body: Vec<u8> },
+}
+
+/// The longest path an `onRequest` hook may send a request to.
+const MAX_REWRITE: usize = 2048;
+
+/// `path` with its `%XX` escapes decoded, for checks a server would make
+/// after decoding.
+fn unescaped(path: &str) -> String {
+   let bytes = path.as_bytes();
+   let mut out = Vec::with_capacity(bytes.len());
+   let mut at = 0;
+   while at < bytes.len() {
+      let escaped = (bytes[at] == b'%')
+         .then(|| bytes.get(at + 1..at + 3))
+         .flatten()
+         .and_then(|hex| u8::from_str_radix(str::from_utf8(hex).ok()?, 16).ok());
+      if let Some(byte) = escaped {
+         out.push(byte);
+         at += 3;
+      } else {
+         out.push(bytes[at]);
+         at += 1;
+      }
+   }
+   String::from_utf8_lossy(&out).to_ascii_lowercase()
+}
+
+/// Whether an `onRequest` hook may send a request for `from` to `to` under
+/// the same API base instead.
+///
+/// `to` must be an absolute path with no host, fragment, backslash, white
+/// space, dot segment or escaped slash, and neither path a private one. The
+/// host stays the API's, whatever the path holds.
+#[must_use]
+pub fn rewrite_allowed(from: &str, to: &str) -> bool {
+   let route = to.split('?').next().unwrap_or(to);
+   let plain = unescaped(route);
+   to.len() <= MAX_REWRITE
+      && route.starts_with('/')
+      && !route.starts_with("//")
+      && !to.contains(|char: char| {
+         matches!(char, '#' | '\\') || char.is_whitespace() || char.is_control()
+      })
+      && !plain.contains('\\')
+      && plain.matches('/').count() == route.matches('/').count()
+      && !plain
+         .split('/')
+         .any(|segment| matches!(segment, "." | ".."))
+      && !private(&unescaped(from))
+      && !private(&plain)
+}
+
+/// `url` with its path under the API base swapped for `path`, or `None` when
+/// `url` is not an API URL.
+#[must_use]
+pub fn rewritten_url(url: &str, path: &str) -> Option<String> {
+   Some(format!("{}{path}", api_base(url)?))
 }
 
 /// How long a request waits for `onRequest` promises before it is dropped.
 const REQUEST_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a response waits for its `onResponse` hooks before it goes on as it
+/// came.
+const RESPONSE_HOOK_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// What [`observe_request`] makes of a request: the hooks' action, or one
 /// still to come when a hook returned a promise.
@@ -189,6 +319,22 @@ impl Observed {
    }
 }
 
+impl Later {
+   /// The action for a request nothing can wait on: the hooks' if they
+   /// settled, else what a held request goes out as at its deadline.
+   #[must_use]
+   pub fn ended(self) -> RequestAction {
+      let js = {
+         let mut slot = self.verdict.lock();
+         let settled = slot.action.take();
+         let ended = settled.or_else(|| slot.expired.take());
+         drop(slot);
+         ended.unwrap_or(RequestAction::Pass)
+      };
+      crate::after_js_hooks(js, &self.wasm, &self.method, &self.path, &self.body)
+   }
+}
+
 #[derive(Default)]
 struct Slot {
    action:    Option<RequestAction>,
@@ -196,17 +342,40 @@ struct Slot {
    /// Nothing waits for the action anymore.
    abandoned: bool,
    waker:     Option<Waker>,
+   /// The action a request still waiting at its deadline takes, `None` for
+   /// [`RequestAction::Drop`].
+   expired:   Option<RequestAction>,
 }
 
 /// The JS hooks' action on a request, settled once.
 #[derive(Default)]
 pub struct Verdict {
-   slot: Mutex<Slot>,
+   slot:    Mutex<Slot>,
+   preview: Option<Condvar>,
 }
 
 impl Verdict {
    fn lock(&self) -> MutexGuard<'_, Slot> {
       self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+   }
+
+   /// A verdict that takes `expired` if nothing settles it in time, so a
+   /// request a plugin holds goes out rather than failing.
+   #[must_use]
+   pub fn expiring_as(expired: RequestAction) -> Self {
+      Self {
+         slot: Mutex::new(Slot {
+            expired: Some(expired),
+            ..Slot::default()
+         }),
+         preview: None,
+      }
+   }
+
+   /// Whether the request is dropped where nothing can wait for the hooks,
+   /// instead of sent as it was.
+   pub(crate) fn drop_unless_settled(&self, needed: bool) {
+      self.lock().expired = needed.then_some(RequestAction::Drop);
    }
 
    /// Settles the action, unless it already is.
@@ -219,16 +388,47 @@ impl Verdict {
       slot.action = Some(action);
       let waker = slot.waker.take();
       drop(slot);
+      if let Some(ready) = &self.preview {
+         ready.notify_one();
+      }
       if let Some(waker) = waker {
          waker.wake();
       }
    }
 
-   fn now(&self) -> Option<RequestAction> {
-      self.lock().action.take()
+   /// The synchronous part of the chain is still useful if a promise stalls.
+   pub(crate) fn before_promise(&self, body: &[u8]) {
+      if self.preview.is_some() {
+         self
+            .lock()
+            .action
+            .get_or_insert_with(|| RequestAction::Replace(body.to_vec()));
+      }
    }
 
-   fn waiting(&self) -> bool {
+   fn answer(&self, wait: Duration) -> Option<RequestAction> {
+      let mut slot = self.lock();
+      if let Some(ready) = &self.preview {
+         (slot, _) = ready
+            .wait_timeout_while(slot, wait, |slot| !slot.settled)
+            .unwrap_or_else(PoisonError::into_inner);
+         let unanswered = !slot.settled && matches!(slot.expired, Some(RequestAction::Drop));
+         slot.settled = true;
+         let action = slot.action.take().unwrap_or(RequestAction::Pass);
+         return Some(if unanswered {
+            RequestAction::Drop
+         } else {
+            action
+         });
+      }
+      slot.action.take()
+   }
+
+   pub(crate) fn expired(&self) -> bool {
+      self.preview.is_some() && self.lock().settled
+   }
+
+   pub(crate) fn waiting(&self) -> bool {
       let slot = self.lock();
       !slot.settled && !slot.abandoned
    }
@@ -236,62 +436,78 @@ impl Verdict {
    /// Drops the request if the hooks haven't settled by
    /// [`REQUEST_HOOK_TIMEOUT`], false when the thread that would drop it can't
    /// start.
-   fn expire_later(self: &Arc<Self>) -> bool {
-      static STARTED: OnceLock<bool> = OnceLock::new();
-      let started = STARTED.get_or_init(|| {
-         thread::Builder::new()
-            .name("sunbird-request-hook".to_owned())
-            .spawn(expire_pending)
-            .is_ok()
-      });
-      if !started {
-         return false;
-      }
-      PENDING
-         .queue
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .push_back((Instant::now() + REQUEST_HOOK_TIMEOUT, Arc::downgrade(self)));
-      PENDING.added.notify_one();
-      true
+   pub(crate) fn expire_later(self: &Arc<Self>) -> bool {
+      let verdict = Arc::downgrade(self);
+      end_after(REQUEST_HOOK_TIMEOUT, move || {
+         let Some(verdict) = verdict.upgrade().filter(|verdict| verdict.waiting()) else {
+            return;
+         };
+         let expired = verdict.lock().expired.take();
+         if let Some(expired) = expired.filter(|action| !matches!(action, RequestAction::Drop)) {
+            log::warn!("onRequest: a held request waited over 60s, sending it as it was");
+            verdict.settle(expired);
+         } else {
+            log::warn!("onRequest: a hook's promise took over 60s, dropping the request");
+            verdict.settle(RequestAction::Drop);
+         }
+      })
    }
 }
 
-/// Requests waiting on `onRequest` promises with their deadlines, oldest
-/// first. Every one waits the same timeout, so the front always expires first.
+/// What ends the waits on hooks, by when it does.
 #[derive(Default)]
 struct Pending {
-   queue: Mutex<VecDeque<(Instant, Weak<Verdict>)>>,
+   queue: Mutex<BTreeMap<(Instant, u64), crate::wasm::session::Work>>,
    added: Condvar,
 }
 
 static PENDING: LazyLock<Pending> = LazyLock::new(Pending::default);
 
-fn expire_pending() {
+/// Runs `end` after `wait`, on a thread no hook runs on, so none can delay it.
+/// False when that thread can't start, which the next call tries again.
+fn end_after(wait: Duration, end: impl FnOnce() + Send + 'static) -> bool {
+   static STARTED: Mutex<bool> = Mutex::new(false);
+   static NEXT: AtomicU64 = AtomicU64::new(0);
+   let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
+   if !*started {
+      *started = thread::Builder::new()
+         .name("sunbird-hook-timeout".to_owned())
+         .spawn(end_waits)
+         .is_ok();
+   }
+   if !*started {
+      return false;
+   }
+   drop(started);
+   let at = (Instant::now() + wait, NEXT.fetch_add(1, Ordering::Relaxed));
+   PENDING
+      .queue
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(at, Box::new(end));
+   PENDING.added.notify_one();
+   true
+}
+
+fn end_waits() {
    let added = &PENDING.added;
    let mut queue = PENDING.queue.lock().unwrap_or_else(PoisonError::into_inner);
    loop {
-      let Some((deadline, verdict)) = queue.front().map(|(at, verdict)| (*at, verdict.upgrade()))
-      else {
+      let Some(first) = queue.first_entry() else {
          queue = added.wait(queue).unwrap_or_else(PoisonError::into_inner);
          continue;
       };
-      let Some(verdict) = verdict.filter(|verdict| verdict.waiting()) else {
-         queue.pop_front();
-         continue;
-      };
-      let now = Instant::now();
-      if deadline > now {
+      let left = first.key().0.saturating_duration_since(Instant::now());
+      if !left.is_zero() {
          queue = added
-            .wait_timeout(queue, deadline - now)
+            .wait_timeout(queue, left)
             .unwrap_or_else(PoisonError::into_inner)
             .0;
          continue;
       }
-      queue.pop_front();
+      let end = first.remove();
       drop(queue);
-      log::warn!("onRequest: a hook's promise took over 60s, dropping the request");
-      verdict.settle(RequestAction::Drop);
+      end();
       queue = PENDING.queue.lock().unwrap_or_else(PoisonError::into_inner);
    }
 }
@@ -335,9 +551,24 @@ impl Later {
    }
 }
 
+#[cfg(test)]
+impl Later {
+   /// A request with no hooks beyond the hold `verdict` settles.
+   pub(crate) const fn held(verdict: Arc<Verdict>) -> Self {
+      Self {
+         verdict,
+         wasm: Vec::new(),
+         method: String::new(),
+         path: String::new(),
+         body: Vec::new(),
+      }
+   }
+}
+
 impl Drop for Later {
    fn drop(&mut self) {
       self.verdict.lock().abandoned = true;
+      crate::wasm::imports::forget_ended();
    }
 }
 
@@ -454,6 +685,58 @@ pub struct InFlight {
    logged:  Option<u64>,
    /// Callers of [`await_response`] it answers.
    awaited: Vec<mpsc::Sender<i32>>,
+   /// How Free Listen Along answers it, when it is a Spotify request.
+   spotify: SpotifyAnswer,
+}
+
+/// What Free Listen Along does to the answer of one of Discord's Spotify
+/// requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpotifyAnswer {
+   Untouched,
+   /// The profile, read as a Premium account's.
+   Premium,
+   /// Setting repeat, answered with `204` and no body.
+   Empty,
+}
+
+/// Where Discord reads the connected Spotify account's profile, whose
+/// `product` decides whether it offers Listen Along.
+const SPOTIFY_PROFILE: &str = "https://api.spotify.com/v1/me";
+/// Where Discord turns repeat off before following the host.
+const SPOTIFY_REPEAT: &str = "https://api.spotify.com/v1/me/player/repeat";
+
+static SPOTIFY_PREMIUM: AtomicBool = AtomicBool::new(false);
+
+/// Answers Discord's reads of the Spotify profile as a Premium account's.
+///
+/// Discord then offers Listen Along on a free account, as Vencord's
+/// `SpotifyCrack` makes it. It reads the profile at start, so a change shows
+/// from the next one.
+pub fn premium_spotify(on: bool) {
+   SPOTIFY_PREMIUM.store(on, Ordering::Relaxed);
+}
+
+/// How Free Listen Along answers `method url`, when it is on and that is one
+/// of the Spotify requests it changes.
+fn spotify_answer(method: &str, url: &str) -> Option<SpotifyAnswer> {
+   if !SPOTIFY_PREMIUM.load(Ordering::Relaxed) {
+      return None;
+   }
+   match (method, url.split(['?', '#']).next()?) {
+      ("GET", SPOTIFY_PROFILE) => Some(SpotifyAnswer::Premium),
+      ("PUT", SPOTIFY_REPEAT) => Some(SpotifyAnswer::Empty),
+      _ => None,
+   }
+}
+
+/// `profile` with its `product` set to `premium`, or `None` when it isn't a
+/// profile.
+fn premium_profile(profile: &[u8]) -> Option<Vec<u8>> {
+   let mut profile =
+      serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(profile).ok()?;
+   *profile.get_mut("product")? = "premium".into();
+   serde_json::to_vec(&profile).ok()
 }
 
 /// Callers of [`await_response`] whose request has not gone out yet.
@@ -530,22 +813,110 @@ pub fn observe_request(
       path: path.split('?').next().unwrap_or(path),
       bytes: body.len(),
    });
+   hooked(method, path, body, None)
+}
+
+/// Runs the request hooks without sending anything or recording a session.
+pub(crate) fn rehearse_request(path: &str, body: Vec<u8>) -> Option<Vec<u8>> {
+   hooked("POST", path, &body, Some(Duration::from_secs(15)))
+      .now_or_pass()
+      .outgoing(body)
+}
+
+impl RequestAction {
+   /// The outbound body, unless a hook cancelled or answered the request.
+   #[must_use]
+   pub fn outgoing(self, body: Vec<u8>) -> Option<Vec<u8>> {
+      match self {
+         Self::Pass => Some(body),
+         Self::Replace(body) | Self::Rewrite { body, .. } => Some(body),
+         Self::Drop | Self::Respond { .. } => None,
+      }
+   }
+}
+
+/// What the request of `later`, which a plugin holds, goes out as: waited for
+/// on this thread for `wait` at most, then as at its deadline.
+fn awaited(later: Later, wait: Duration) -> RequestAction {
+   struct Unpark(thread::Thread);
+
+   impl Wake for Unpark {
+      fn wake(self: Arc<Self>) {
+         self.0.unpark();
+      }
+   }
+
+   let waker = Waker::from(Arc::new(Unpark(thread::current())));
+   let deadline = Instant::now() + wait;
+   loop {
+      if let Some(action) = later.poll(&waker) {
+         return action;
+      }
+      let left = deadline.saturating_duration_since(Instant::now());
+      if left.is_zero() {
+         return later.ended();
+      }
+      thread::park_timeout(left);
+   }
+}
+
+fn hooked(method: &str, path: &str, body: &[u8], wait: Option<Duration>) -> Observed {
    let matched = matching_request_hooks(method, path);
-   if matched.is_empty() {
+   if matched.is_empty() || private_edit(path, body) {
       return Observed::Now(RequestAction::Pass);
    }
    let (wasm, js) = matched
       .into_iter()
       .partition::<Vec<u64>, _>(|id| *id & crate::wasm::OWNED != 0);
-   let verdict = Arc::new(Verdict::default());
+   let verdict = Arc::new(Verdict {
+      preview: wait.map(|_| Condvar::new()),
+      ..Verdict::default()
+   });
    if js.is_empty() {
-      verdict.settle(RequestAction::Pass);
+      // Only the wasm hooks, which may hold the request for the plugin to
+      // release once its async work is done.
+      return match crate::wasm::imports::intercept_request_holding(&wasm, method, path, body, true)
+      {
+         crate::wasm::imports::Intercepted::Now(action) => Observed::Now(action),
+         crate::wasm::imports::Intercepted::Held(held) => {
+            if let Some(wait) = wait {
+               return Observed::Now(awaited(
+                  Later {
+                     verdict: held,
+                     wasm:    Vec::new(),
+                     method:  method.to_owned(),
+                     path:    path.to_owned(),
+                     body:    body.to_vec(),
+                  },
+                  wait,
+               ));
+            }
+            if !held.expire_later() {
+               // Nothing can end the hold at its deadline, so it ends now.
+               // A release that already came is what it goes with.
+               let mut slot = held.lock();
+               slot.abandoned = true;
+               let settled = slot.action.take();
+               let unheld = settled.or_else(|| slot.expired.take());
+               drop(slot);
+               crate::wasm::imports::forget_ended();
+               return Observed::Now(unheld.unwrap_or(RequestAction::Pass));
+            }
+            Observed::Later(Later {
+               verdict: held,
+               wasm:    Vec::new(),
+               method:  method.to_owned(),
+               path:    path.to_owned(),
+               body:    body.to_vec(),
+            })
+         },
+      };
    } else if let Some(engine) = crate::engine() {
       engine.intercept_request(&js, method, path, body, &verdict);
    } else {
       verdict.settle(RequestAction::Pass);
    }
-   if let Some(js) = verdict.now() {
+   if let Some(js) = verdict.answer(wait.unwrap_or_default()) {
       return Observed::Now(crate::after_js_hooks(js, &wasm, method, path, body));
    }
    if !verdict.expire_later() {
@@ -563,6 +934,17 @@ pub fn observe_request(
 /// The `onResponse` hooks waiting for the response to `method url`, if any.
 #[must_use]
 pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
+   if let Some(spotify) = spotify_answer(method, url) {
+      return Some(InFlight {
+         method: method.to_owned(),
+         path: url.to_owned(),
+         hooks: Vec::new(),
+         at: Instant::now(),
+         logged: None,
+         awaited: Vec::new(),
+         spotify,
+      });
+   }
    let path = api_path(url)?;
    let hooks = matching_response_hooks(method, path);
    let bare = path.split('?').next().unwrap_or(path);
@@ -584,6 +966,7 @@ pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
          at: Instant::now(),
          logged: None,
          awaited,
+         spotify: SpotifyAnswer::Untouched,
       }
    })
 }
@@ -604,7 +987,7 @@ pub fn watch_logged(
    let Some(path) = api_path(url) else {
       return watched;
    };
-   let Some(id) = crate::traffic::start(method, path, headers, body) else {
+   let Some(id) = crate::traffic::start(method, url, headers, body) else {
       return watched;
    };
    let mut in_flight = watched.unwrap_or_else(|| {
@@ -615,6 +998,7 @@ pub fn watch_logged(
          at:      Instant::now(),
          logged:  None,
          awaited: Vec::new(),
+         spotify: SpotifyAnswer::Untouched,
       }
    });
    in_flight.logged = Some(id);
@@ -655,39 +1039,123 @@ pub fn take_response(id: u64) -> Option<InFlight> {
    in_flight
 }
 
+/// Takes the status and body a response goes on with.
+pub type Deliver = Box<dyn FnOnce(i32, Vec<u8>) + Send>;
+
+/// Runs `in_flight`'s `onResponse` hooks on `body` and hands `done` the status
+/// and body to deliver, later and on another thread when a hook takes its time.
+fn start_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>, done: Deliver) {
+   if let Some(id) = in_flight.logged {
+      crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
+   }
+   match in_flight.spotify {
+      SpotifyAnswer::Premium => return done(status, premium_profile(&body).unwrap_or(body)),
+      // A free account's repeat change came back as 200 with a body, and
+      // Listen Along then did not follow the host, so it gets the empty 204
+      // Spotify documents.
+      SpotifyAnswer::Empty if status == 200 => return done(204, Vec::new()),
+      SpotifyAnswer::Empty | SpotifyAnswer::Untouched => {},
+   }
+   if in_flight.hooks.is_empty() || private_edit(&in_flight.path, &body) {
+      return done(status, body);
+   }
+   crate::intercept_response(
+      in_flight.hooks,
+      in_flight.method,
+      in_flight.path,
+      status,
+      body,
+      done,
+   );
+}
+
 /// Runs `in_flight`'s `onResponse` hooks on `body` and returns the status and
 /// body to deliver, the originals when they take longer than 4 seconds. Blocks.
 #[must_use]
 pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
-   if let Some(id) = in_flight.logged {
-      crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
+   let (response, start) = HookedResponse::within(RESPONSE_HOOK_TIMEOUT, in_flight, status, body);
+   start();
+   response.wait()
+}
+
+/// [`run_response_hooks`] for a caller on one of the threads Discord's network
+/// runs on, which must not block: a request a plugin makes in its hook can wait
+/// for that very thread.
+#[must_use]
+pub fn hook_response(in_flight: InFlight, status: i32, body: Vec<u8>) -> HookedResponse {
+   let (response, start) = HookedResponse::within(RESPONSE_HOOK_TIMEOUT, in_flight, status, body);
+   crate::wasm::session::response_job(start);
+   response
+}
+
+/// A response waiting for its `onResponse` hooks.
+pub struct HookedResponse {
+   hooked:   oneshot::Receiver<(i32, Vec<u8>)>,
+   /// Canceled once the hooks took too long.
+   deadline: oneshot::Receiver<()>,
+   /// What to deliver when the hooks were cut short.
+   original: (i32, Vec<u8>),
+   request:  String,
+}
+
+impl HookedResponse {
+   /// One that waits for `wait` at most, counted from now, and what starts its
+   /// hooks.
+   fn within(
+      wait: Duration,
+      in_flight: InFlight,
+      status: i32,
+      body: Vec<u8>,
+   ) -> (Self, impl FnOnce() + Send) {
+      let started = Instant::now();
+      // Mark As Read needs the server's status even if no worker can run the hooks.
+      for awaited in &in_flight.awaited {
+         let _ = awaited.send(status);
+      }
+      let (sender, hooked) = oneshot::channel();
+      let (over, deadline) = oneshot::channel::<()>();
+      // Without a thread to keep it, the deadline is now.
+      end_after(wait, move || drop(over));
+      let response = Self {
+         hooked,
+         deadline,
+         original: (status, body.clone()),
+         request: format!("{} {}", in_flight.method, in_flight.path),
+      };
+      let done = Box::new(move |status, body| {
+         // A delayed poll can find both channels ready. Only accept an on-time answer.
+         if started.elapsed() < wait {
+            let _ = sender.send((status, body));
+         }
+      });
+      let start = move || start_response_hooks(in_flight, status, body, done);
+      (response, start)
    }
-   for awaited in &in_flight.awaited {
-      let _ = awaited.send(status);
+
+   /// The status and body to deliver once the hooks are done or took too long,
+   /// else `None`, and `waker` is woken when they are.
+   #[must_use]
+   pub fn poll(&mut self, waker: &Waker) -> Option<(i32, Vec<u8>)> {
+      let mut cx = Context::from_waker(waker);
+      match Pin::new(&mut self.hooked).poll(&mut cx) {
+         Poll::Ready(Ok(hooked)) => return Some(hooked),
+         Poll::Pending if Pin::new(&mut self.deadline).poll(&mut cx).is_pending() => return None,
+         Poll::Pending | Poll::Ready(Err(oneshot::Canceled)) => {},
+      }
+      log::warn!(
+         "discord onResponse: {} timed out, delivering original",
+         self.request
+      );
+      Some(mem::take(&mut self.original))
    }
-   if in_flight.hooks.is_empty() {
-      return (status, body);
+
+   /// Blocks the caller until the hooks answer or their deadline passes.
+   #[must_use]
+   pub fn wait(mut self) -> (i32, Vec<u8>) {
+      block_on(poll_fn(|cx| {
+         self.poll(cx.waker()).map_or(Poll::Pending, Poll::Ready)
+      }))
    }
-   let original = body.clone();
-   let (sender, receiver) = mpsc::channel::<(i32, Vec<u8>)>();
-   crate::intercept_response(
-      in_flight.hooks,
-      in_flight.method.clone(),
-      in_flight.path.clone(),
-      status,
-      body,
-      sender,
-   );
-   receiver
-      .recv_timeout(Duration::from_secs(4))
-      .unwrap_or_else(|_| {
-         log::warn!(
-            "discord onResponse: {} {} timed out, delivering original",
-            in_flight.method,
-            in_flight.path
-         );
-         (status, original)
-      })
 }
 
 /// The URL and headers of a plugin's request to `path` as `account`.
@@ -866,7 +1334,165 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
 
 #[cfg(test)]
 mod tests {
+   use rquickjs::{
+      CatchResultExt,
+      Function,
+   };
+
    use super::*;
+   use crate::permissions::Permissions;
+
+   #[test]
+   fn a_failed_request_hook_drops_the_request_only_when_it_asked_to() {
+      let engine =
+         crate::js::Engine::new(&phoenix_sigs::registry::GatewayRegistry::default()).unwrap();
+      let verdict = |handler: &str, options: &str| {
+         let path = "/cancel-on-error";
+         let code = format!("(discord) => discord.onRequest({{ pathPrefix: '{path}' }}, {handler}, {options})");
+         engine.with(|ctx| {
+            let console = Arc::new(Permissions::Console);
+            let discord = crate::js::http::discord_object(&ctx, "test", &console).unwrap();
+            ctx.eval::<Function<'_>, _>(code)
+               .and_then(|register| register.call::<_, Function<'_>>((discord,)))
+               .catch(&ctx)
+               .unwrap();
+         });
+         let matched = matching_request_hooks("POST", path);
+         let verdict = Arc::new(Verdict::default());
+         engine.intercept_request(&matched, "POST", path, b"{}", &verdict);
+         forget_request_hooks("test");
+         verdict.answer(Duration::ZERO)
+      };
+      let throws = "() => { throw new Error('boom'); }";
+      let rejects = "() => Promise.reject(new Error('boom'))";
+      for fails in [throws, rejects] {
+         assert!(matches!(verdict(fails, "undefined"), Some(RequestAction::Pass)));
+         assert!(matches!(
+            verdict(fails, "{ cancelOnError: true }"),
+            Some(RequestAction::Drop)
+         ));
+      }
+      assert!(matches!(
+         verdict("() => {}", "{ cancelOnError: true }"),
+         Some(RequestAction::Pass)
+      ));
+   }
+
+   #[test]
+   fn a_request_nothing_can_wait_on_goes_out_unless_its_hook_is_required() {
+      let ended = |required: bool| {
+         let verdict = Arc::new(Verdict::default());
+         verdict.drop_unless_settled(required);
+         Later::held(verdict).ended()
+      };
+      assert!(matches!(ended(false), RequestAction::Pass));
+      assert!(matches!(ended(true), RequestAction::Drop));
+   }
+
+   #[test]
+   fn a_pending_hook_does_not_let_a_required_one_be_skipped() {
+      let engine =
+         crate::js::Engine::new(&phoenix_sigs::registry::GatewayRegistry::default()).unwrap();
+      let path = "/pending-hooks";
+      let ended = |hooks: &str| {
+         let code = format!(
+            "(discord) => {{ const required = {{ cancelOnError: true }};
+             const never = new Promise(() => {{}}), pending = () => never;
+             for (const [hook, options] of {hooks})
+               discord.onRequest({{ pathPrefix: '{path}' }}, hook, options); }}"
+         );
+         engine.with(|ctx| {
+            let console = Arc::new(Permissions::Console);
+            let discord = crate::js::http::discord_object(&ctx, "pending", &console).unwrap();
+            ctx.eval::<Function<'_>, _>(code)
+               .and_then(|register| register.call::<_, ()>((discord,)))
+               .catch(&ctx)
+               .unwrap();
+         });
+         let matched = matching_request_hooks("POST", path);
+         let verdict = Arc::new(Verdict::default());
+         engine.intercept_request(&matched, "POST", path, b"{}", &verdict);
+         forget_request_hooks("pending");
+         Later::held(verdict).ended()
+      };
+      let behind = ended("[[pending], [() => {}, required]]");
+      assert!(matches!(behind, RequestAction::Drop));
+      let collected = ended("[[() => new Promise(() => {}), required]]");
+      assert!(matches!(collected, RequestAction::Drop));
+      let done = ended("[[() => Promise.resolve(), required], [pending]]");
+      assert!(matches!(done, RequestAction::Pass));
+   }
+
+   #[test]
+   fn a_preview_cancels_what_a_required_hook_never_settled() {
+      let verdict = Verdict {
+         preview: Some(Condvar::new()),
+         ..Verdict::default()
+      };
+      verdict.before_promise(b"first");
+      verdict.drop_unless_settled(true);
+      assert!(matches!(
+         verdict.answer(Duration::ZERO),
+         Some(RequestAction::Drop)
+      ));
+   }
+
+   #[test]
+   fn a_preview_keeps_the_first_rewrite_if_a_later_hook_times_out() {
+      let verdict = Verdict {
+         preview: Some(Condvar::new()),
+         ..Verdict::default()
+      };
+      verdict.before_promise(b"first");
+      verdict.before_promise(b"later");
+      assert!(
+         matches!(verdict.answer(Duration::ZERO), Some(RequestAction::Replace(body)) if body == b"first")
+      );
+      assert!(verdict.expired());
+   }
+
+   #[test]
+   fn a_preview_waits_for_a_late_cancellation() {
+      let verdict = Arc::new(Verdict {
+         preview: Some(Condvar::new()),
+         ..Verdict::default()
+      });
+      verdict.before_promise(b"first");
+      let answer = Arc::clone(&verdict);
+      let hook = thread::spawn(move || answer.settle(RequestAction::Drop));
+      assert!(matches!(
+         verdict.answer(Duration::from_secs(1)),
+         Some(RequestAction::Drop)
+      ));
+      hook.join().unwrap();
+   }
+
+   #[test]
+   fn spotify_profiles_read_as_premium() {
+      let profile = premium_profile(br#"{"id":"a","product":"free","country":"TR"}"#).unwrap();
+      let profile = serde_json::from_slice::<serde_json::Value>(&profile).unwrap();
+      assert_eq!(profile["product"], "premium");
+      assert_eq!(profile["country"], "TR");
+      assert_eq!(premium_profile(br#"{"error":{"status":401}}"#), None);
+      assert_eq!(premium_profile(b"not json"), None);
+   }
+
+   #[test]
+   fn a_preview_waits_for_the_plugin_holding_its_request() {
+      let held = |expired: &[u8]| Arc::new(Verdict::expiring_as(RequestAction::Replace(expired.to_vec())));
+      let verdict = held(b"as it was");
+      let settles = Arc::clone(&verdict);
+      let plugin = thread::spawn(move || {
+         thread::sleep(Duration::from_millis(20));
+         settles.settle(RequestAction::Replace(b"translated".to_vec()));
+      });
+      let action = awaited(Later::held(verdict), Duration::from_secs(30));
+      assert!(matches!(action, RequestAction::Replace(body) if body == b"translated"));
+      plugin.join().expect("the plugin settles it");
+
+      let action = awaited(Later::held(held(b"as it was")), Duration::ZERO);
+      assert!(matches!(action, RequestAction::Replace(body) if body == b"as it was"));
+   }
 
    #[test]
    fn a_held_request_waits_for_its_verdict() {
@@ -885,6 +1511,75 @@ mod tests {
          later.poll(Waker::noop()),
          Some(RequestAction::Drop)
       ));
+   }
+
+   #[test]
+   fn a_response_goes_on_though_no_thread_starts_its_hooks() {
+      // A held request, which has a minute, is ahead of it.
+      let held = Arc::new(Verdict::default());
+      assert!(held.expire_later());
+      let status = await_response("POST", "/test/ack");
+      let in_flight = watch_response("POST", "https://example.org/api/v9/test/ack").unwrap();
+      let wait = Duration::from_millis(50);
+      let handed_over = Instant::now();
+      let (response, start) = HookedResponse::within(wait, in_flight, 200, b"[]".to_vec());
+      assert_eq!(status.try_recv(), Ok(200));
+      assert_eq!(response.wait(), (200, b"[]".to_vec()));
+      let took = handed_over.elapsed();
+      assert!(took >= wait && took < REQUEST_HOOK_TIMEOUT / 2, "{took:?}");
+      drop(start);
+   }
+
+   #[test]
+   fn a_late_answer_is_discarded_before_the_first_poll() {
+      let _status = await_response("GET", "/test/late");
+      let in_flight = watch_response("GET", "https://example.org/api/v9/test/late").unwrap();
+      let (mut response, start) =
+         HookedResponse::within(Duration::ZERO, in_flight, 200, Vec::new());
+      start();
+      assert!(response.hooked.try_recv().is_err());
+   }
+
+   #[test]
+   fn a_hook_may_send_a_request_to_another_api_path() {
+      let from = "/channels/1/messages/2/reactions/%F0%9F%91%8D/@me";
+      for to in [
+         "/channels/3/messages/2/reactions/%F0%9F%91%8D/@me",
+         "/channels/3/messages/2/reactions/blob:4/@me",
+         "/channels/3/messages?limit=50",
+      ] {
+         assert!(rewrite_allowed(from, to), "{to}");
+      }
+      for to in [
+         "channels/3",
+         "//evil.example/channels/3",
+         "/channels/3#x",
+         "/channels/3/../../users/@me",
+         "/channels/3/%2E%2E/users/@me",
+         "/channels/3%2Fmessages",
+         "/channels\\3",
+         "/channels/3 /messages",
+         "/channels/3\n",
+         "/auth/login",
+         "/%61uth/login",
+         "/OAuth2/authorize",
+      ] {
+         assert!(!rewrite_allowed(from, to), "{to}");
+      }
+      assert!(!rewrite_allowed("/auth/login", "/channels/3/messages"));
+      assert!(!rewrite_allowed(
+         from,
+         &format!("/{}", "a".repeat(MAX_REWRITE))
+      ));
+      assert_eq!(
+         rewritten_url(
+            "https://discord.com/api/v9/channels/1/messages",
+            "/channels/3/messages"
+         )
+         .as_deref(),
+         Some("https://discord.com/api/v9/channels/3/messages")
+      );
+      assert_eq!(rewritten_url("https://example.com/x", "/channels/3"), None);
    }
 
    const BASE: &str = "https://discord.com/api/v9";
@@ -1001,6 +1696,19 @@ mod tests {
    }
 
    #[test]
+   fn only_account_edits_with_credentials_are_private() {
+      for body in [
+         r#"{"password":"a","new_password":"b"}"#,
+         r#"{"username":"c","password":"a"}"#,
+         r#"{"id":"1","token":"d"}"#,
+      ] {
+         assert!(private_edit("/users/@me", body.as_bytes()), "{body}");
+      }
+      assert!(!private_edit("/users/@me", br#"{"avatar":null,"banner":null}"#));
+      assert!(!private_edit("/channels/1/webhooks", br#"{"token":"d"}"#));
+   }
+
+   #[test]
    fn hooks_never_see_credential_paths() {
       let permissions = Arc::new(Permissions::Declared(
          [Permission::DiscordRead, Permission::DiscordWrite].into(),
@@ -1022,7 +1730,14 @@ mod tests {
       for path in [
          "/auth/login",
          "/auth/mfa/totp",
+         "/mfa/finish",
          "/oauth2/authorize?client_id=1",
+         "/phone-verifications/verify",
+         "/users/@me/delete",
+         "/users/@me/disable",
+         "/users/@me/email/verify-code",
+         "/users/@me/mfa/totp/enable",
+         "/users/@me/phone",
       ] {
          assert!(
             !matching_request_hooks("POST", path).contains(&id),
@@ -1037,5 +1752,24 @@ mod tests {
       assert!(matching_response_hooks("GET", "/users/@me").contains(&id));
       remove_request_hook(id);
       remove_response_hook(id);
+   }
+}
+
+#[cfg(test)]
+mod stream_tests {
+   #[test]
+   fn takes_only_stream_keys() {
+      assert!(super::check_stream_key("guild:1:2:3").is_ok());
+      assert!(super::check_stream_key("call:2:3").is_ok());
+      for key in [
+         "guild:1:2:",
+         "guild:1:2",
+         "call:2:3:4",
+         "guild:1:2:x",
+         "screen-handle:1",
+         "",
+      ] {
+         assert!(super::check_stream_key(key).is_err(), "{key}");
+      }
    }
 }
