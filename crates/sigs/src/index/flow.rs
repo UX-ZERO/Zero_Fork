@@ -34,6 +34,8 @@ pub enum Val {
    },
    Addr(usize),
    Imm(u64),
+   /// What the first call returned plus this, in [`walk_returned`].
+   Returned(isize),
 }
 
 impl Val {
@@ -47,6 +49,12 @@ impl Val {
             }
          },
          Self::Addr(at) => Self::Addr(at.wrapping_add_signed(by)),
+         Self::Returned(at) => {
+            match at.checked_add(by) {
+               Some(at) => Self::Returned(at),
+               None => Self::Unknown,
+            }
+         },
          Self::Unknown | Self::Imm(_) => Self::Unknown,
       }
    }
@@ -67,9 +75,24 @@ impl Val {
 /// Each register's value, indexed by [`Reg`].
 pub type Regs = [Val; 32];
 
+/// The immediate a store of `value` writes, as far as `regs` tell.
+#[cfg(desktop_locators)]
+pub(crate) fn imm_of(value: Value, regs: &Regs) -> Option<u64> {
+   match value {
+      Value::Imm(imm) => Some(imm),
+      Value::Reg(reg) => {
+         match regs[usize::from(reg)] {
+            Val::Imm(imm) => Some(imm),
+            _ => None,
+         }
+      },
+   }
+}
+
 /// A direct call, or one [`Op`] leaves as [`Op::Other`] since its target
 /// is only in a register or memory.
-pub(crate) const fn calls(step: &Step) -> bool {
+#[must_use]
+pub const fn calls(step: &Step) -> bool {
    match step.native {
       _ if matches!(step.op, Op::Call(_)) => true,
       #[cfg(desktop_locators)]
@@ -83,7 +106,7 @@ pub(crate) const fn calls(step: &Step) -> bool {
 
 /// An indirect jump, a jump table or a tail call through a register, which
 /// [`Op`] leaves as [`Op::Other`].
-const fn jumps_away(step: &Step) -> bool {
+pub(crate) const fn jumps_away(step: &Step) -> bool {
    match step.native {
       #[cfg(desktop_locators)]
       Native::X86(iced_x86::Mnemonic::Jmp) => matches!(step.op, Op::Other),
@@ -104,7 +127,21 @@ fn meet(into: &mut Regs, other: &Regs) {
 
 /// Calls `visit(index, step, regs)` for each step with the registers before
 /// it, `sp` starting at `Val::Stack(0)`.
-pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)) {
+pub fn walk(isa: Isa, steps: &[Step], visit: impl FnMut(usize, &Step, &Regs)) {
+   walk_from(isa, steps, false, visit);
+}
+
+/// [`walk`], with the first call's return register as `Val::Returned(0)`.
+pub fn walk_returned(isa: Isa, steps: &[Step], visit: impl FnMut(usize, &Step, &Regs)) {
+   walk_from(isa, steps, true, visit);
+}
+
+fn walk_from(
+   isa: Isa,
+   steps: &[Step],
+   mut returned: bool,
+   mut visit: impl FnMut(usize, &Step, &Regs),
+) {
    let sp = usize::from(isa.sp());
    let mut regs = [Val::Unknown; 32];
    regs[sp] = Val::Stack(0);
@@ -137,6 +174,7 @@ pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)
          Op::Load {
             reg, base, offset, ..
          } => set(reg, of(base).loaded(offset)),
+         Op::LoadIndexed { reg, .. } => set(reg, Val::Unknown),
          Op::LoadPair {
             regs: [first, second],
             base,
@@ -162,11 +200,15 @@ pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)
          Op::Ret => ended = true,
          _ => ended = jumps_away(step),
       }
-      if calls(step) {
+      if calls(step) && !probes_stack(isa, steps, index) {
          for (reg, val) in regs.iter_mut().enumerate() {
             if isa.caller_saved() & 1 << reg != 0 {
                *val = Val::Unknown;
             }
+         }
+         if returned {
+            returned = false;
+            regs[usize::from(isa.ret())] = Val::Returned(0);
          }
       }
       if let Some((reg, by)) = step.writeback {
@@ -179,7 +221,7 @@ pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)
 ///
 /// `holds(reg)` tells whether `reg` carries the value `entry` held on entry: a
 /// copy of it, or a reload of a slot it was spilled to through a base register
-/// left alone since. A call clobbers the caller-saved copies.
+/// left alone since (pairs included). A call clobbers the caller-saved copies.
 pub fn follow(
    isa: Isa,
    steps: &[Step],
@@ -198,6 +240,17 @@ pub fn follow(
             offset,
             size: 8,
          } if holds(value) => (Some((base, offset)), None),
+         Op::StorePair {
+            values: [first, second],
+            base,
+            offset,
+            size: 8,
+         } if holds(first) || holds(second) => {
+            (
+               Some((base, if holds(first) { offset } else { offset + 8 })),
+               None,
+            )
+         },
          Op::Move { dst, src } if holds(src) => (None, Some(dst)),
          Op::Load {
             reg,
@@ -205,8 +258,36 @@ pub fn follow(
             offset,
             size: 8,
          } if spills.contains(&(base, offset)) => (None, Some(reg)),
+         Op::LoadPair {
+            regs: [first, second],
+            base,
+            offset,
+            size: 8,
+         } => {
+            let slot = |at| spills.contains(&(base, at));
+            let reg = if slot(offset) {
+               Some(first)
+            } else {
+               slot(offset + 8).then_some(second)
+            };
+            (None, reg)
+         },
          _ => (None, None),
       };
+      // A pair of W registers writes eight bytes total. A spill immediately
+      // past them survives, but a write to either half of the spill kills it.
+      let written = match step.op {
+         Op::Store {
+            base, offset, size, ..
+         } => Some((base, offset, isize::from(size))),
+         Op::StorePair {
+            base, offset, size, ..
+         } => Some((base, offset, 2 * isize::from(size))),
+         _ => None,
+      };
+      if let Some((base, offset, bytes)) = written {
+         spills.retain(|&(reg, slot)| reg != base || slot + 8 <= offset || offset + bytes <= slot);
+      }
       copies &= !step.writes;
       if calls(step) && !probes_stack(isa, steps, index) {
          copies &= !isa.caller_saved();
@@ -219,19 +300,81 @@ pub fn follow(
    }
 }
 
-/// Whether the call at `steps[index]` is Win64's `__chkstk`, which a frame over
-/// a page opens with as `mov eax, size; call __chkstk` and which keeps every
-/// register but `rax`.
+/// Whether the call at `steps[index]` is Windows' `__chkstk`, which a frame
+/// over a page opens with as `mov eax, size; call __chkstk` on x86-64 (keeping
+/// every register but `rax`) and `mov x15, size / 16; bl __chkstk` on arm64
+/// (keeping all but `x16` and `x17`).
 #[cfg(desktop_locators)]
-fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
-   isa == (Isa::X86_64 { win64: true })
-      && index
-         .checked_sub(1)
-         .and_then(|at| steps.get(at))
-         .is_some_and(|before| matches!(before.op, Op::Imm { reg, .. } if reg == isa.ret()))
+pub(crate) fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
+   let size = match isa {
+      Isa::X86_64 { win64: true } => isa.ret(),
+      Isa::Aarch64 => 15,
+      _ => return false,
+   };
+   index
+      .checked_sub(1)
+      .and_then(|at| steps.get(at))
+      .is_some_and(|before| matches!(before.op, Op::Imm { reg, .. } if reg == size))
 }
 
 #[cfg(not(desktop_locators))]
-const fn probes_stack(_isa: Isa, _steps: &[Step], _index: usize) -> bool {
+pub(crate) const fn probes_stack(_isa: Isa, _steps: &[Step], _index: usize) -> bool {
    false
+}
+
+/// Where `steps` first read or write through what `entry` held on entry.
+#[must_use]
+pub fn dereferenced(isa: Isa, steps: &[Step], entry: Reg) -> Option<usize> {
+   let mut found = None;
+   follow(isa, steps, entry, |step, holds| {
+      if found.is_none() && base(step.op).is_some_and(holds) {
+         found = Some(step.at);
+      }
+   });
+   found
+}
+
+/// The register `op` reads or writes memory through.
+#[must_use]
+pub const fn base(op: Op) -> Option<Reg> {
+   match op {
+      Op::Load { base, .. }
+      | Op::LoadIndexed { base, .. }
+      | Op::Store { base, .. }
+      | Op::LoadPair { base, .. }
+      | Op::StorePair { base, .. }
+      | Op::VecLoad { base, .. }
+      | Op::VecStore { base, .. }
+      | Op::VecLoadPair { base, .. }
+      | Op::VecStorePair { base, .. }
+      | Op::CmpMem { base, .. }
+      | Op::TestMem { base, .. }
+      | Op::Atomic { base, .. } => Some(base),
+      _ => None,
+   }
+}
+
+#[test]
+fn paired_word_store_only_kills_overlapping_spills() {
+   use crate::index::test_image::{BASE, arm64};
+
+   for (pair, survives) in [(0x2905_5A77, true), (0x2905_DA77, false)] {
+      let code = [
+         0xF900_1A68, // str x8, [x19, #48]
+         0x9400_0010, // bl
+         pair,        // stp w23, w22, [x19, #40] or [x19, #44]
+         0xF940_1A68, // ldr x8, [x19, #48]
+         0xD65F_03C0, // ret
+      ];
+      arm64(&code, |ix| {
+         let steps = ix.func(BASE).unwrap().steps();
+         let mut held = None;
+         follow(ix.isa, &steps, 8, |step, holds| {
+            if step.op == Op::Ret {
+               held = Some(holds(8));
+            }
+         });
+         assert_eq!(held, Some(survives));
+      });
+   }
 }

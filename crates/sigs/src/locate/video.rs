@@ -1,4 +1,4 @@
-//! The software video decoders Linux playback allows under its hardware ones.
+//! Linux video playback's decoder allowlist and HTTP source check.
 
 use iced_x86::Mnemonic;
 use phoenix_hook::{
@@ -27,11 +27,58 @@ use crate::{
    one,
 };
 
-/// The allowed `(plugin, element)` fallbacks, in Discord's order.
-const FALLBACKS: [(&[u8], &[u8]); 3] = [
-   (b"vpx", b"vp8dec"),
-   (b"vpx", b"vp9dec"),
-   (b"dav1d", b"dav1ddec"),
+/// `mov edi, <type>`, the URI type Discord passes to
+/// `gst_uri_protocol_is_supported` before it falls back to downloading.
+const MOV_EDI: u8 = 0xbf;
+const GST_URI_SINK: u8 = 1;
+const GST_URI_SRC: u8 = 2;
+
+/// The URI type the HTTP fallback asks `GStreamer` about, as a patch to 2.
+///
+/// Discord passes 1, `GST_URI_SINK`, so no HTTP source ever matches and every
+/// video downloads whole before it plays. 2 is `GST_URI_SRC`, which 2.0.101557
+/// passes itself, and then the patch writes what is already there.
+pub fn http_source_check(ix: &Index<'_>) -> Found<CodePatch> {
+   let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
+   let fallback = ix.literal(
+      b"video: GStreamer has no http(s) source plugin (souphttpsrc); fetching through the app's HTTP client",
+   );
+   let sites = fallback
+      .iter()
+      .flat_map(|func| {
+         func
+            .steps()
+            .windows(4)
+            .filter_map(|window| {
+               let [kind, rest @ ..] = window else {
+                  return None;
+               };
+               let call = rest.iter().position(flow::calls)?;
+               let passes_type = matches!(kind.op, Op::Imm { reg, .. } if reg == arg0)
+                  && matches!(
+                     ix.image.read(kind.at, 5),
+                     Some([MOV_EDI, GST_URI_SINK | GST_URI_SRC, 0, 0, 0])
+                  );
+               (passes_type
+                  && rest[call].op == Op::Other
+                  && rest[..call].iter().all(|step| step.writes & 1 << arg0 == 0))
+               .then_some(kind.at + 1)
+            })
+            .collect::<Vec<_>>()
+      })
+      .collect::<Vec<_>>();
+   CodePatch::at(ix, one("HTTP video source check", &sites)?, &[GST_URI_SRC])
+}
+
+/// The allowed `(plugin, element)` fallbacks, in Discord's order. Newer
+/// builds dropped `vp9dec`.
+const FALLBACKS: [&[(&[u8], &[u8])]; 2] = [
+   &[
+      (b"vpx", b"vp8dec"),
+      (b"vpx", b"vp9dec"),
+      (b"dav1d", b"dav1ddec"),
+   ],
+   &[(b"vpx", b"vp8dec"), (b"dav1d", b"dav1ddec")],
 ];
 /// The other table `contains` checks: the demuxers, parsers and audio
 /// decoders playback allows.
@@ -43,7 +90,7 @@ const ENTRY: usize = 32;
 /// `GStreamer` `(plugin, element)` against it.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VideoFallbacks {
-   /// `[(plugin, element); 3]`, ending in `("dav1d", "dav1ddec")`.
+   /// `[(plugin, element); N]`, ending in `("dav1d", "dav1ddec")`.
    pub table:    usize,
    /// `fn(key: &(&str, &str), table, len) -> bool`.
    pub contains: usize,
@@ -51,12 +98,13 @@ pub struct VideoFallbacks {
 
 /// The table and `contains`.
 ///
-/// Every check of the table loads it into the second argument with the length
-/// 3 in the third, then calls `contains`. Every caller of `contains` passes 3
-/// or the allowlist's 22, so the hook lands on the playback allowlist's check
-/// alone.
+/// Every check of the table loads it into the second argument with its length
+/// in the third, then calls `contains`. Every caller of `contains` passes that
+/// length, the allowlist's 22, or a slice it read from memory, so the hook
+/// lands on `(&str, &str)` checks alone.
 pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
-   let table = fallback_table(ix.image)?;
+   let (table, len) = fallback_table(ix.image)?;
+   let len = Val::Imm(len as u64);
    let checks = calls_passing(ix, ix.loaders(table..table + 1), |passed| {
       passed == Val::Addr(table)
    })?;
@@ -68,7 +116,7 @@ pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
    let mut callees = checks
       .iter()
       .map(|call| {
-         if call.len == Val::Imm(FALLBACKS.len() as u64) {
+         if call.len == len {
             Ok(call.callee)
          } else {
             Err(format!(
@@ -90,7 +138,10 @@ pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
          missing.site
       ));
    }
-   let mut users = sites
+   // ELF arm64 reaches `contains` through a linker veneer, whose callers hold
+   // the calls.
+   let flat = ix.func(contains)?.flat_call_sites();
+   let mut users = flat
       .iter()
       .filter_map(|&site| ix.function(site))
       .collect::<Vec<_>>();
@@ -100,16 +151,21 @@ pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
       .into_iter()
       .filter(|call| call.callee == contains)
       .collect::<Vec<_>>();
-   if calls.len() != sites.len() {
+   if calls.len() != flat.len() {
       return Err(format!(
          "{} of {contains:#x}'s {} calls decode",
          calls.len(),
-         sites.len()
+         flat.len()
       ));
    }
-   if let Some(other) = calls.iter().find(|call| {
-      call.len != Val::Imm(FALLBACKS.len() as u64) && call.len != Val::Imm(ALLOWLIST_LEN)
-   }) {
+   // 2.0.100825 also checks a slice read from memory, whose length is only
+   // known at run time. The detour tells the tables apart by address.
+   let runtime_slice =
+      |call: &Check| !matches!(call.table, Val::Addr(_)) && !matches!(call.len, Val::Imm(_));
+   if let Some(other) = calls
+      .iter()
+      .find(|call| call.len != len && call.len != Val::Imm(ALLOWLIST_LEN) && !runtime_slice(call))
+   {
       return Err(format!(
          "{:#x} calls {contains:#x} with length {:?}, not an allowlist check",
          other.site, other.len
@@ -122,9 +178,9 @@ pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
    })
 }
 
-/// The `[(&str, &str); 3]` holding [`FALLBACKS`], found through its
-/// relocated string slices.
-fn fallback_table(image: &Image<'_>) -> Found<usize> {
+/// The `[(&str, &str); N]` holding one of [`FALLBACKS`] and its length, found
+/// through its relocated string slices.
+fn fallback_table(image: &Image<'_>) -> Found<(usize, usize)> {
    // The length is checked before the read, since a slot that isn't a slice
    // can hold any length and `Image::read` adds it to the offset unchecked.
    let holds = |slot: usize, text: &[u8]| {
@@ -134,32 +190,39 @@ fn fallback_table(image: &Image<'_>) -> Found<usize> {
             .and_then(|ptr| image.read(ptr, text.len()))
             == Some(text)
    };
-   let is_table = |table: usize| {
-      FALLBACKS
-         .iter()
-         .enumerate()
-         .all(|(index, &(plugin, element))| {
-            let entry = table + index * ENTRY;
-            holds(entry, plugin) && holds(entry + 16, element)
-         })
+   let is_table = |table: usize, entries: &[(&[u8], &[u8])]| {
+      entries.iter().enumerate().all(|(index, &(plugin, element))| {
+         let entry = table + index * ENTRY;
+         holds(entry, plugin) && holds(entry + 16, element)
+      })
    };
-   let last = (FALLBACKS.len() - 1) * ENTRY + 16;
-   let mut tables = image
+   let slots = image
       .find_data(b"dav1ddec")
       .into_iter()
       .flat_map(|name| image.pointers_to(name))
-      .filter_map(|slot| slot.checked_sub(last))
-      .filter(|&table| is_table(table))
+      .collect::<Vec<_>>();
+   let mut tables = FALLBACKS
+      .iter()
+      .flat_map(|entries| {
+         let last = (entries.len() - 1) * ENTRY + 16;
+         slots
+            .iter()
+            .filter_map(move |slot| slot.checked_sub(last))
+            .filter(|&table| is_table(table, entries))
+            .map(|table| (table, entries.len()))
+      })
       .collect::<Vec<_>>();
    tables.sort_unstable();
    tables.dedup();
    one("video fallback table", &tables)
 }
 
-/// A direct call and what its third argument, the length, holds.
+/// A direct call and what its second and third arguments, the table and its
+/// length, hold.
 struct Check {
    site:   usize,
    callee: usize,
+   table:  Val,
    len:    Val,
 }
 
@@ -177,10 +240,12 @@ fn calls_passing<'ix>(
          let Op::Call(callee) = step.op else {
             return;
          };
-         if keep(regs[usize::from(table_arg)]) {
+         let table = regs[usize::from(table_arg)];
+         if keep(table) {
             checks.push(Check {
                site: step.at,
                callee,
+               table,
                len: regs[usize::from(len_arg)],
             });
          }

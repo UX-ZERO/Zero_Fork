@@ -2,12 +2,15 @@
 //! gate or a build expiry and loads the plugin runtime, the build the site
 //! hands the user to sideload.
 
+mod plist;
+
 use std::{
    borrow::Cow,
    collections::BTreeMap,
    ops::Range,
 };
 
+use phoenix_icon::Shape;
 use phoenix_sigs::{
    PLUGIN_BUNDLE,
    file::MachOFile,
@@ -22,8 +25,12 @@ use phoenix_sigs::{
 use crate::{
    Bundled,
    Error,
+   Icon,
+   icon_aliases,
+   ios::plist::Value,
    zip::{
       self,
+      Attributes,
       Entry,
       Source,
       Writer,
@@ -41,11 +48,39 @@ const FRAMEWORK: &str = "PhoenixFatClient.framework/PhoenixFatClient";
 const JS_BUNDLE: &str = "Payload/Discord.app/main.jsbundle";
 /// The app's executable, which gets the load command for [`LOADER`].
 const EXECUTABLE: &str = "Payload/Discord.app/Discord";
+/// The app's `Info.plist`, where thinned IPAs list `UISupportedDevices`.
+const INFO_PLIST: &str = "Payload/Discord.app/Info.plist";
 /// Where the loader and, beside it, [`PLUGIN_BUNDLE`] go.
 const FRAMEWORKS: &str = "Payload/Discord.app/Frameworks/";
 const LOADER: &str = "libphoenix.dylib";
 /// The path [`EXECUTABLE`] loads [`LOADER`] from.
 const LOADER_PATH: &str = "@executable_path/Frameworks/libphoenix.dylib";
+/// Discord 358.0 asks for iOS 18.0 in its `Info.plist`, but every Mach-O in
+/// the app is built for 16.0 and weak-links the newer frameworks.
+const MINIMUM_OS: &str = "16.0";
+/// Where the app's loose icon files go.
+const APP: &str = "Payload/Discord.app/";
+/// The files a chosen icon is drawn into, with each one's side in pixels:
+/// the Home Screen icon of an iPhone at 2x and 3x, an iPad and an iPad Pro.
+/// iOS adds the scale and `~ipad` to an [`ICON_LISTS`] name itself. The names
+/// are Xcode's but for the last, since iOS 27 finds no file for a name with a
+/// dot in it like `AppIcon83.5x83.5`.
+const ICON_FILES: [(&str, u16); 4] = [
+   ("AppIcon60x60@2x.png", 120),
+   ("AppIcon60x60@3x.png", 180),
+   ("AppIcon76x76@2x~ipad.png", 152),
+   ("AppIcon83x83@2x~ipad.png", 167),
+];
+/// The `Info.plist` dictionaries an iPhone and an iPad read their icon from,
+/// and the [`ICON_FILES`] each one's `CFBundleIconFiles` lists.
+const ICON_LISTS: [(&str, &[&str]); 2] = [
+   ("CFBundleIcons", &["AppIcon60x60"]),
+   ("CFBundleIcons~ipad", &[
+      "AppIcon60x60",
+      "AppIcon76x76",
+      "AppIcon83x83",
+   ]),
+];
 
 /// A piece of the patched IPA, in file order.
 pub enum Part<'a> {
@@ -59,16 +94,23 @@ enum Target {
    Framework,
    Bundle,
    Executable,
+   InfoPlist,
+   /// Absent from builds that predate it, so not required.
+   Aliases,
 }
 
 impl Target {
-   const ALL: [Self; 3] = [Self::Framework, Self::Bundle, Self::Executable];
+   const REQUIRED: [Self; 3] = [Self::Framework, Self::Bundle, Self::Executable];
 
    fn of(name: &str) -> Option<Self> {
       match name {
          JS_BUNDLE => Some(Self::Bundle),
          EXECUTABLE => Some(Self::Executable),
+         INFO_PLIST => Some(Self::InfoPlist),
          _ if name.contains("/Frameworks/") && name.ends_with(FRAMEWORK) => Some(Self::Framework),
+         _ if name.contains("/Frameworks/") && name.ends_with(icon_aliases::IOS_PATH) => {
+            Some(Self::Aliases)
+         },
          _ => None,
       }
    }
@@ -78,12 +120,15 @@ impl Target {
          Self::Framework => FRAMEWORK,
          Self::Bundle => JS_BUNDLE,
          Self::Executable => EXECUTABLE,
+         Self::InfoPlist => INFO_PLIST,
+         Self::Aliases => icon_aliases::IOS_PATH,
       }
    }
 }
 
 /// Opens the access gate, offers the Phoenix switch and adds `loader` with
-/// `plugins` to a decrypted IPA, handing the result to `emit` in order.
+/// `plugins` to a decrypted IPA, handing the result to `emit` in order. An
+/// `icon` becomes the app's icon in place of Discord's.
 ///
 /// The patched and added files are stored uncompressed, and every other entry
 /// is a [`Part::Copy`] of its bytes in `ipa`. Only one patched file is in
@@ -92,11 +137,17 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
    ipa: &S,
    loader: &'a [u8],
    plugins: &BTreeMap<String, Bundled>,
+   icon: Option<&Icon>,
    mut emit: impl FnMut(Part<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
    let records = zip::read_from(ipa)?;
    let added = [LOADER, PLUGIN_BUNDLE].map(|name| format!("{FRAMEWORKS}{name}"));
-   for target in Target::ALL {
+   let icons = icon.map(icon_files).transpose()?.unwrap_or_default();
+   // Without its `Info.plist` edit the icon files would go unused.
+   for target in Target::REQUIRED
+      .into_iter()
+      .chain(icon.map(|_| Target::InfoPlist))
+   {
       if !records
          .iter()
          .any(|record| Target::of(&record.name) == Some(target))
@@ -108,18 +159,28 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
       }
    }
 
-   let mut writer = Writer::default();
-   for record in records
+   let shared = records
       .iter()
-      .filter(|record| !added.contains(&record.name))
-   {
+      .find(|record| {
+         record.name.contains("/Frameworks/") && record.name.ends_with(icon_aliases::IOS_SHARED)
+      })
+      .map(|record| record.contents(ipa))
+      .transpose()?
+      .unwrap_or_default();
+   let shared = String::from_utf8_lossy(&shared);
+
+   let mut writer = Writer::unaligned();
+   for record in records.iter().filter(|record| {
+      !added.contains(&record.name) && icons.iter().all(|icon| icon.name != record.name)
+   }) {
       let Some(target) = Target::of(&record.name) else {
-         let local = writer.local(
+         let local = writer.local_with_attrs(
             &record.name,
             record.method,
             record.crc,
             record.size,
             record.data.len(),
+            record.attrs,
          )?;
          emit(Part::Bytes(Cow::Owned(local)))?;
          emit(Part::Copy(record.data.clone()))?;
@@ -130,18 +191,43 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
          Target::Framework => patch_framework(&record.name, &mut data)?,
          Target::Bundle => offer_switch(&mut data),
          Target::Executable => load_weak(&record.name, &mut data, LOADER_PATH)?,
+         Target::InfoPlist => {
+            strip_supported_devices(&mut data);
+            lower_minimum_os(&mut data);
+            if icon.is_some() {
+               data = list_icon_files(&data)?;
+            }
+         },
+         Target::Aliases => {
+            if let Some(restored) =
+               icon_aliases::restore(&data, icon_aliases::Format::Ios { shared: &shared })
+            {
+               data = restored;
+            }
+         },
       }
       stored(
          &mut writer,
-         Entry::stored(record.name.clone(), data)?,
+         Entry::stored(record.name.clone(), data)?.with_attrs(record.attrs),
          &mut emit,
       )?;
    }
 
    let bundle = crate::bundle(plugins)?;
    let [loader_name, bundle_name] = added;
-   stored(&mut writer, Entry::stored(loader_name, loader)?, &mut emit)?;
-   stored(&mut writer, Entry::stored(bundle_name, bundle)?, &mut emit)?;
+   stored(
+      &mut writer,
+      Entry::stored(loader_name, loader)?.with_attrs(Attributes::unix(0o100_755)),
+      &mut emit,
+   )?;
+   stored(
+      &mut writer,
+      Entry::stored(bundle_name, bundle)?.with_attrs(Attributes::unix(0o100_644)),
+      &mut emit,
+   )?;
+   for icon in icons {
+      stored(&mut writer, icon, &mut emit)?;
+   }
 
    for part in writer.finish()? {
       emit(Part::Bytes(Cow::Owned(part)))?;
@@ -154,15 +240,48 @@ fn stored<'a>(
    entry: Entry<'a>,
    emit: &mut impl FnMut(Part<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
-   let local = writer.local(
+   let local = writer.local_with_attrs(
       &entry.name,
       entry.method,
       entry.crc,
       entry.size,
       entry.raw.len(),
+      entry.attrs,
    )?;
    emit(Part::Bytes(Cow::Owned(local)))?;
    emit(Part::Bytes(entry.raw))
+}
+
+/// `icon` drawn as each of [`ICON_FILES`], which replace the IPA's own files
+/// of those names. Opaque, since iOS shows an icon's clear pixels black.
+fn icon_files(icon: &Icon) -> Result<Vec<Entry<'static>>, Error> {
+   ICON_FILES
+      .into_iter()
+      .map(|(name, side)| {
+         let png = icon.render(Shape::Opaque, side)?;
+         Ok(Entry::stored(format!("{APP}{name}"), png)?.with_attrs(Attributes::unix(0o100_644)))
+      })
+      .collect()
+}
+
+/// Points an `Info.plist`'s primary icon at [`ICON_FILES`] in place of the
+/// asset catalog's icon, which `CFBundleIconName` names and iOS prefers. The
+/// alternate icons Discord's own picker offers stay in the catalog.
+fn list_icon_files(data: &[u8]) -> Result<Vec<u8>, Error> {
+   let edit = || {
+      let (mut info, format) = plist::parse(data)?;
+      for (icons, files) in ICON_LISTS {
+         let primary = info.dict(icons)?.dict("CFBundlePrimaryIcon")?;
+         primary.remove("CFBundleIconName")?;
+         let files = files
+            .iter()
+            .map(|&file| Value::String(file.to_owned()))
+            .collect();
+         primary.set("CFBundleIconFiles", Value::Array(files))?;
+      }
+      plist::write(&info, format)
+   };
+   edit().map_err(|err: plist::Error| Error::Icon(format!("Info.plist: {err}")))
 }
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
@@ -264,24 +383,34 @@ fn offer_switch(data: &mut [u8]) {
 /// check report a valid build in a thin arm64 `PhoenixFatClient`. Both
 /// evaluators are patched because they share a lock and patching one crashes
 /// the client. A canary build otherwise disconnects and shows "Build expired"
-/// 14 days after it was built.
+/// 14 days after it was built. The media viewer's favorite star patches go in
+/// too, since signed iOS code cannot be patched at runtime, and a build they
+/// miss on is left without them.
 fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
    let writes = {
       let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
       let ix = Index::new(&file.image, Isa::Aarch64);
       let gates = locate::mobile::access_gate(&ix).map_err(Error::Host)?;
       let expiry = locate::mobile::build_expiry(&ix).map_err(Error::Host)?;
+      let star = locate::mobile::viewer_star(&ix).map_or_else(|_| Vec::new(), Vec::from);
       [
-         ("access gate", gates[0], RETURN_TRUE),
-         ("access gate", gates[1], RETURN_TRUE),
-         ("build expiry", expiry, RETURN_VALID),
+         ("access gate", gates[0], &RETURN_TRUE[..]),
+         ("access gate", gates[1], &RETURN_TRUE[..]),
+         ("build expiry", expiry, &RETURN_VALID[..]),
       ]
+      .into_iter()
+      .chain(
+         star
+            .iter()
+            .map(|patch| ("viewer star", patch.site, &patch.patched[..patch.len])),
+      )
       .map(|(what, vaddr, code)| {
          file
             .file_offset(vaddr)
-            .map(|at| (what, at, code))
+            .map(|at| (what, at, code.to_vec()))
             .ok_or_else(|| Error::Host(format!("{path}: {what} {vaddr:#x} has no file backing")))
       })
+      .collect::<Vec<_>>()
    };
 
    for write in writes {
@@ -292,4 +421,323 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
          .copy_from_slice(&code);
    }
    Ok(())
+}
+
+/// Removes `UISupportedDevices` from an XML `Info.plist` so thinned iPad IPAs
+/// can be sideloaded onto iPhones (which `UIDeviceFamily` already allows).
+fn strip_supported_devices(data: &mut Vec<u8>) {
+   let Ok(text) = std::str::from_utf8(data) else {
+      return;
+   };
+   let Some(key_at) = text.find("<key>UISupportedDevices</key>") else {
+      return;
+   };
+   let line_start = text[..key_at].rfind('\n').map_or(key_at, |pos| pos + 1);
+   let rest = &text[key_at..];
+   let Some(end_rel) = rest.find("</array>") else {
+      return;
+   };
+   let mut remove_end = key_at + end_rel + "</array>".len();
+   if text[remove_end..].starts_with('\r') {
+      remove_end += 1;
+   }
+   if text[remove_end..].starts_with('\n') {
+      remove_end += 1;
+   }
+   data.drain(line_start..remove_end);
+}
+
+/// Sets `MinimumOSVersion` in an XML `Info.plist` to [`MINIMUM_OS`] when it
+/// asks for a newer iOS.
+fn lower_minimum_os(data: &mut Vec<u8>) {
+   let Ok(text) = std::str::from_utf8(data) else {
+      return;
+   };
+   let Some(key_at) = text.find("<key>MinimumOSVersion</key>") else {
+      return;
+   };
+   let Some(open) = text[key_at..].find("<string>").map(|pos| key_at + pos + "<string>".len())
+   else {
+      return;
+   };
+   let Some(close) = text[open..].find("</string>").map(|pos| open + pos) else {
+      return;
+   };
+   let major = |version: &str| version.split('.').next()?.trim().parse::<u32>().ok();
+   if major(&text[open..close]) <= major(MINIMUM_OS) {
+      return;
+   }
+   data.splice(open..close, MINIMUM_OS.bytes());
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const INFO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundleAlternateIcons</key>
+		<dict>
+			<key>AngryIcon</key>
+			<dict>
+				<key>CFBundleIconName</key>
+				<string>AngryIcon</string>
+			</dict>
+		</dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleIconFiles</key>
+			<array>
+				<string>AppIcon60x60</string>
+			</array>
+			<key>CFBundleIconName</key>
+			<string>AppIcon</string>
+			<key>UIPrerenderedIcon</key>
+			<false/>
+		</dict>
+	</dict>
+	<key>CFBundleName</key>
+	<string>Discord</string>
+</dict>
+</plist>
+"#;
+
+   /// A PNG that is clear on its left half.
+   fn half_clear() -> Vec<u8> {
+      let mut png = Vec::new();
+      let mut encoder = png::Encoder::new(&mut png, 64, 64);
+      encoder.set_color(png::ColorType::Rgba);
+      let mut writer = encoder.write_header().unwrap();
+      let pixels = (0..64 * 64)
+         .flat_map(|at| {
+            if at % 64 < 32 {
+               [0; 4]
+            } else {
+               [200, 40, 40, 255]
+            }
+         })
+         .collect::<Vec<_>>();
+      writer.write_image_data(&pixels).unwrap();
+      writer.finish().unwrap();
+      png
+   }
+
+   /// A PNG's side and RGBA pixels.
+   fn decode(png: &[u8]) -> (u32, Vec<[u8; 4]>) {
+      let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+         .read_info()
+         .unwrap();
+      let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+      let frame = reader.next_frame(&mut buffer).unwrap();
+      assert_eq!(frame.color_type, png::ColorType::Rgba);
+      assert_eq!(frame.width, frame.height);
+      (frame.width, buffer.as_chunks::<4>().0.to_vec())
+   }
+
+   fn strings(names: &[&str]) -> Value {
+      Value::Array(
+         names
+            .iter()
+            .map(|&name| Value::String(name.to_owned()))
+            .collect(),
+      )
+   }
+
+   /// What `CFBundlePrimaryIcon` holds under `icons` once the files are listed.
+   fn primary(info: &Value, icons: &str) -> Value {
+      info
+         .get(icons)
+         .and_then(|icons| icons.get("CFBundlePrimaryIcon"))
+         .unwrap()
+         .clone()
+   }
+
+   #[test]
+   fn lists_the_icon_files_in_xml_and_binary_plists() {
+      let (parsed, _) = plist::parse(INFO.as_bytes()).unwrap();
+      let binary = plist::write(&parsed, plist::Format::Binary).unwrap();
+      for (info, format) in [
+         (INFO.as_bytes(), plist::Format::Xml),
+         (&binary[..], plist::Format::Binary),
+      ] {
+         let listed = list_icon_files(info).unwrap();
+         let (listed, written) = plist::parse(&listed).unwrap();
+         assert_eq!(written, format);
+         assert_eq!(
+            primary(&listed, "CFBundleIcons"),
+            Value::Dict(vec![
+               ("CFBundleIconFiles".to_owned(), strings(&["AppIcon60x60"])),
+               ("UIPrerenderedIcon".to_owned(), Value::Bool(false)),
+            ])
+         );
+         // The dictionary iPads read was missing.
+         assert_eq!(
+            primary(&listed, "CFBundleIcons~ipad"),
+            Value::Dict(vec![(
+               "CFBundleIconFiles".to_owned(),
+               strings(&["AppIcon60x60", "AppIcon76x76", "AppIcon83x83"])
+            )])
+         );
+         let icons = |info: &Value| info.get("CFBundleIcons").cloned().unwrap();
+         assert_eq!(
+            icons(&listed).get("CFBundleAlternateIcons"),
+            icons(&parsed).get("CFBundleAlternateIcons")
+         );
+         assert_eq!(listed.get("CFBundleName"), parsed.get("CFBundleName"));
+      }
+   }
+
+   #[test]
+   fn every_listed_name_has_a_file() {
+      for (_, names) in ICON_LISTS {
+         for name in names {
+            assert!(!name.contains('.'));
+            assert!(ICON_FILES.iter().any(|(file, _)| {
+               file
+                  .strip_prefix(name)
+                  .is_some_and(|rest| rest.starts_with('@'))
+            }));
+         }
+      }
+   }
+
+   #[test]
+   fn refuses_an_info_plist_it_cannot_edit() {
+      let message = |info: &[u8]| list_icon_files(info).unwrap_err().to_string();
+      assert_eq!(
+         message(b"{ CFBundleName = Discord; }"),
+         "icon: Info.plist: neither an XML nor a bplist00 property list"
+      );
+      assert_eq!(
+         message(b"<plist><dict><key>CFBundleIcons</key><string/></dict></plist>"),
+         "icon: Info.plist: CFBundleIcons is not a dictionary"
+      );
+   }
+
+   #[test]
+   fn draws_each_icon_file_opaque_at_its_size() {
+      let icon = Icon::from_png(half_clear()).unwrap();
+      let files = icon_files(&icon).unwrap();
+      assert_eq!(
+         files
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect::<Vec<_>>(),
+         [
+            "Payload/Discord.app/AppIcon60x60@2x.png",
+            "Payload/Discord.app/AppIcon60x60@3x.png",
+            "Payload/Discord.app/AppIcon76x76@2x~ipad.png",
+            "Payload/Discord.app/AppIcon83x83@2x~ipad.png",
+         ]
+      );
+      for (file, (_, side)) in files.iter().zip(ICON_FILES) {
+         let (drawn, pixels) = decode(&file.data().unwrap());
+         assert_eq!(drawn, u32::from(side));
+         // The clear half is white, not the black iOS would show.
+         assert_eq!(pixels[0], [255; 4]);
+         assert_eq!(pixels[pixels.len() - 1], [200, 40, 40, 255]);
+         assert!(pixels.iter().all(|pixel| pixel[3] == 255));
+      }
+   }
+
+   /// `PHOENIX_IPA=<ipa> cargo test -p patcher -- --ignored ipa` patches a
+   /// decrypted IPA with and without an icon. `PHOENIX_ICON=<png>` is the
+   /// icon to draw, and `PHOENIX_IPA_OUT=<ipa>` keeps the IPA with the icon.
+   #[test]
+   #[ignore = "needs a decrypted Discord IPA"]
+   fn draws_the_icon_into_an_ipa() {
+      let ipa = std::fs::read(std::env::var("PHOENIX_IPA").unwrap()).unwrap();
+      let png = std::env::var("PHOENIX_ICON")
+         .map_or_else(|_| half_clear(), |path| std::fs::read(path).unwrap());
+      let icon = Icon::from_png(png).unwrap();
+      let loader = b"loader";
+      let patched = |icon| {
+         let mut out = Vec::new();
+         build_patched_ipa(&ipa[..], loader, &BTreeMap::new(), icon, |part| {
+            match part {
+               Part::Copy(range) => out.extend_from_slice(&ipa[range]),
+               Part::Bytes(bytes) => out.extend_from_slice(&bytes),
+            }
+            Ok(())
+         })
+         .unwrap();
+         out
+      };
+      let (plain, drawn) = (patched(None), patched(Some(&icon)));
+      if let Ok(path) = std::env::var("PHOENIX_IPA_OUT") {
+         std::fs::write(path, &drawn).unwrap();
+      }
+
+      let contents = |archive: &[u8]| {
+         zip::read(archive)
+            .unwrap()
+            .into_iter()
+            .map(|record| (record.name.clone(), record.contents(archive).unwrap()))
+            .collect::<BTreeMap<_, _>>()
+      };
+      let (plain, mut drawn) = (contents(&plain), contents(&drawn));
+      for (name, side) in ICON_FILES {
+         let file = drawn.remove(&format!("{APP}{name}")).unwrap();
+         assert_eq!(decode(&file).0, u32::from(side));
+      }
+      let info = drawn.remove(INFO_PLIST).unwrap();
+      assert_eq!(info, list_icon_files(&plain[INFO_PLIST]).unwrap());
+      let (before, format) = plist::parse(&plain[INFO_PLIST]).unwrap();
+      let (after, written) = plist::parse(&info).unwrap();
+      assert_eq!(written, format);
+      for (icons, names) in ICON_LISTS {
+         let primary = primary(&after, icons);
+         assert_eq!(primary.get("CFBundleIconFiles"), Some(&strings(names)));
+         assert_eq!(primary.get("CFBundleIconName"), None);
+         let alternates = |info: &Value| {
+            info
+               .get(icons)
+               .and_then(|icons| icons.get("CFBundleAlternateIcons"))
+               .cloned()
+         };
+         assert_eq!(alternates(&after), alternates(&before));
+      }
+      // Nothing else differs, apart from the files the icon replaced.
+      for (name, bytes) in &drawn {
+         assert!(plain.get(name) == Some(bytes), "{name} changed");
+      }
+      for name in plain.keys() {
+         assert!(
+            drawn.contains_key(name)
+               || name == INFO_PLIST
+               || ICON_FILES
+                  .iter()
+                  .any(|(file, _)| name.strip_prefix(APP) == Some(file)),
+            "{name} is gone"
+         );
+      }
+   }
+
+   #[test]
+   fn strips_ui_supported_devices_from_xml_plist() {
+      let mut plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<dict>
+	<key>CFBundleName</key>
+	<string>Discord</string>
+	<key>UISupportedDevices</key>
+	<array>
+		<string>iPad14,1</string>
+	</array>
+	<key>UIDeviceFamily</key>
+	<array>
+		<integer>1</integer>
+	</array>
+</dict>
+"#
+      .to_vec();
+      strip_supported_devices(&mut plist);
+      let out = String::from_utf8(plist).unwrap();
+      assert!(!out.contains("UISupportedDevices"));
+      assert!(!out.contains("iPad14,1"));
+      assert!(out.contains("UIDeviceFamily"));
+   }
 }
