@@ -1,12 +1,9 @@
 //! x86-64 disassembly, and on Windows and Linux live entry hooks that report a
 //! call's argument registers, for the debug tools.
 
+#[cfg(any(x86_desktop, windows))] use std::ffi::c_void;
 use std::ops::Range;
-#[cfg(x86_desktop)]
-use std::{
-   ffi::c_void,
-   sync::atomic::AtomicPtr,
-};
+#[cfg(x86_desktop)] use std::sync::atomic::AtomicPtr;
 
 pub use iced_x86::Register;
 use iced_x86::{
@@ -670,87 +667,6 @@ pub fn sret_stores(abi: Abi, code: &[u8], ip: usize) -> Vec<(usize, usize)> {
    stores
 }
 
-/// `(offset, value)` of each `mov byte [..], imm8` into the struct a call
-/// just returned through its hidden return pointer.
-///
-/// `before` ends at the call and holds that pointer's `lea arg0, [base +
-/// disp]`; `after` starts right behind it and is read up to the next branch
-/// or call, through registers loaded with `lea reg, [base + disp]`.
-#[must_use]
-pub fn sret_byte_stores(
-   abi: Abi,
-   before: &[u8],
-   before_ip: usize,
-   after: &[u8],
-   after_ip: usize,
-) -> Vec<(usize, u8)> {
-   use std::collections::HashMap;
-
-   use iced_x86::{
-      FlowControl,
-      Mnemonic,
-      OpKind,
-   };
-
-   let mut out = None;
-   let mut decoder = Decoder::with_ip(64, before, before_ip as u64, DecoderOptions::NONE);
-   while decoder.can_decode() {
-      let ins = decoder.decode();
-      if ins.is_invalid() {
-         continue;
-      }
-      let writes_sret = ins.op_count() > 0
-         && ins.op0_kind() == OpKind::Register
-         && ins.op0_register().full_register() == abi.arg(0);
-      if writes_sret {
-         out = (ins.mnemonic() == Mnemonic::Lea
-            && !ins.is_ip_rel_memory_operand()
-            && ins.memory_index() == Register::None)
-            .then(|| (ins.memory_base(), ins.memory_displacement64().cast_signed()));
-      }
-   }
-   let Some((base, disp)) = out else {
-      return Vec::new();
-   };
-
-   let mut aliases: HashMap<Register, i64> = HashMap::from([(base, 0)]);
-   let mut stores = Vec::new();
-   let mut decoder = Decoder::with_ip(64, after, after_ip as u64, DecoderOptions::NONE);
-   while decoder.can_decode() {
-      let ins = decoder.decode();
-      if ins.is_invalid() || ins.flow_control() != FlowControl::Next {
-         break;
-      }
-      if ins.op_count() > 0 && ins.op0_kind() == OpKind::Register {
-         let dst = ins.op0_register().full_register();
-         if dst != base {
-            aliases.remove(&dst);
-            if ins.mnemonic() == Mnemonic::Lea
-               && ins.memory_base() == base
-               && ins.memory_index() == Register::None
-            {
-               aliases.insert(dst, ins.memory_displacement64().cast_signed() - disp);
-            }
-         }
-         continue;
-      }
-      if ins.mnemonic() == Mnemonic::Mov
-         && ins.op0_kind() == OpKind::Memory
-         && ins.memory_size().size() == 1
-         && ins.op1_kind() == OpKind::Immediate8
-         && ins.memory_index() == Register::None
-         && let Some(&delta) = aliases.get(&ins.memory_base())
-      {
-         let at = ins.memory_displacement64().cast_signed() + delta
-            - if ins.memory_base() == base { disp } else { 0 };
-         if let Ok(at) = usize::try_from(at) {
-            stores.push((at, ins.immediate8()));
-         }
-      }
-   }
-   stores
-}
-
 /// The length and callee of the call starting `code`, which sits at `ip`:
 /// `call rel32`, or `call [rip + slot]` through a pointer to code, the form
 /// ELF builds without a PLT take for most calls.
@@ -913,7 +829,7 @@ pub fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
 }
 
 /// The registers at a hooked function's entry, as the stub saved them.
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 #[repr(C)]
 pub struct Regs {
    pub r9:  u64,
@@ -924,7 +840,7 @@ pub struct Regs {
    pub ret: u64,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 impl Regs {
    /// The first four integer arguments, `rcx`, `rdx`, `r8` and `r9`.
    #[must_use]
@@ -935,7 +851,7 @@ impl Regs {
 
 /// The registers at a hooked function's entry, as the stub saved them. `rax`
 /// carries the vector register count into variadic functions.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
 #[repr(C)]
 pub struct Regs {
    pub r9:  u64,
@@ -949,7 +865,7 @@ pub struct Regs {
    pub ret: u64,
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
 impl Regs {
    /// The first four integer arguments, `rdi`, `rsi`, `rdx` and `rcx`.
    #[must_use]
@@ -1005,7 +921,7 @@ pub unsafe fn observe(
 
 /// Saves the argument registers and `rax`, calls `observer(ctx, &regs)` on a
 /// 16-byte aligned stack and restores them.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
 fn stub(observer: Observer, ctx: usize) -> Vec<u8> {
    // push rax, rdi, rsi, rdx, rcx, r8, r9; sub rsp, 0x80
    let mut code = vec![
@@ -1034,7 +950,7 @@ fn stub(observer: Observer, ctx: usize) -> Vec<u8> {
 
 /// Saves the argument registers, calls `observer(ctx, &regs)` on a 16-byte
 /// aligned stack with its shadow space and restores them.
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn stub(observer: Observer, ctx: usize) -> Vec<u8> {
    let mut code = vec![
       0x51, 0x52, 0x41, 0x50, 0x41, 0x51, // push rcx, rdx, r8, r9

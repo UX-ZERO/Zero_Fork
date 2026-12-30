@@ -25,7 +25,7 @@ const fn sext(value: u32, bits: u32) -> i32 {
 }
 
 /// `ThumbExpandImm` of the 12-bit `i:imm3:imm8`.
-const fn expand(imm12: u32) -> u32 {
+pub const fn expand(imm12: u32) -> u32 {
    let imm8 = imm12 & 0xFF;
    if imm12 >> 10 == 0 {
       match (imm12 >> 8) & 3 {
@@ -101,7 +101,10 @@ pub fn decode(image: &Image<'_>, code: &[u8], start: usize, steps: &mut Vec<Step
          )
       };
       let by_op = match op {
-         Op::Imm { reg, .. } | Op::Addr { reg, .. } | Op::Load { reg, .. } => 1 << reg,
+         Op::Imm { reg, .. }
+         | Op::Addr { reg, .. }
+         | Op::Load { reg, .. }
+         | Op::LoadIndexed { reg, .. } => 1 << reg,
          Op::Move { dst, .. } => 1 << dst,
          Op::LoadPair { regs, .. } => 1 << regs[0] | 1 << regs[1],
          Op::Offset { reg, .. } if reg != SP => 1 << reg,
@@ -261,6 +264,21 @@ fn narrow_op(
          Op::Global {
             target: target as usize,
             store:  false,
+         }
+      },
+      // `ldr`, `ldrh`, `ldrb`, `ldrsb` and `ldrsh` of `[rn, rm]`.
+      _ if hw & 0xF000 == 0x5000 && hw & 0xE00 >= 0x600 => {
+         Op::LoadIndexed {
+            reg:    low3(0),
+            base:   low3(3),
+            index:  low3(6),
+            scale:  1,
+            offset: 0,
+            size:   match hw & 0xE00 {
+               0x800 => 4,
+               0xA00 | 0xE00 => 2,
+               _ => 1,
+            },
          }
       },
       _ if hw & 0xF800 == 0x6800 => load(4, 4),
@@ -500,6 +518,17 @@ fn wide_op(
                offset,
                size,
             }
+         }
+      },
+      // `ldr.w`, `ldrb.w` and `ldrh.w` of `[rn, rm, lsl #imm2]`.
+      _ if matches!(hw1 & 0xFFF0, 0xF810 | 0xF830 | 0xF850) && hw2 & 0x0FC0 == 0 && rn != 15 => {
+         Op::LoadIndexed {
+            reg:    rt as Reg,
+            base:   rn as Reg,
+            index:  (hw2 & 0xF) as Reg,
+            scale:  1 << ((hw2 >> 4) & 3),
+            offset: 0,
+            size:   1 << ((hw1 >> 5) & 3),
          }
       },
       _ if hw1 & 0xFFF0 == 0xF8D0 => mem(4, false),
