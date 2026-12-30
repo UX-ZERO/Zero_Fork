@@ -30,8 +30,8 @@ use crate::banner;
 #[derive(Debug, flub::Error)]
 pub enum PermissionError {
    #[error(
-      "@permissions: {0} is not one of gateway, rewrite, discord, discord-read, discord-write, \
-       http, messages, hooks"
+      "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
+       discord-write, http, database, files, file-picker, messages, global-shortcuts, hooks, native"
    )]
    Unknown(String),
 }
@@ -43,6 +43,9 @@ pub enum Permission {
    Gateway,
    /// Changing or dropping gateway events before Discord handles them.
    Rewrite,
+   /// Changing or dropping the gateway frames the client sends, like presence
+   /// and voice state.
+   GatewaySend,
    /// Discord API reads as the user, and seeing the client's own requests.
    DiscordRead,
    /// Discord API writes as the user, and changing the client's requests and
@@ -50,11 +53,22 @@ pub enum Permission {
    DiscordWrite,
    /// `phoenix.fetch` to any host, and images and links from any host.
    Http,
+   /// A private SQLite database managed by the host.
+   Database,
+   /// Create new files, without read access.
+   Files,
+   /// Read one file the user chooses, never a path supplied by a plugin.
+   FilePicker,
    /// Reading and rewriting message and composer text.
    Messages,
-   /// Host modules, the raw view tree and outgoing gateway frames. Implies the
-   /// rest.
+   /// Shortcuts pressed in any app, and recording one, which takes the next key
+   /// pressed anywhere.
+   GlobalShortcuts,
+   /// Host modules and the raw view tree.
    Hooks,
+   /// `phoenix.native` and the plugin's own native library, which reaches
+   /// anything. Granted only once the user accepts it (`crate::native`).
+   Native,
 }
 
 impl Permission {
@@ -63,11 +77,17 @@ impl Permission {
       match self {
          Self::Gateway => "Gateway events",
          Self::Rewrite => "Event rewrites",
+         Self::GatewaySend => "Gateway sends",
          Self::DiscordRead => "Discord API reads",
          Self::DiscordWrite => "Discord API writes",
          Self::Http => "Web requests",
+         Self::Database => "Plugin database",
+         Self::Files => "Save files",
+         Self::FilePicker => "Pick files",
          Self::Messages => "Messages",
+         Self::GlobalShortcuts => "Global shortcuts",
          Self::Hooks => "Hooks",
+         Self::Native => "Native code",
       }
    }
 
@@ -76,11 +96,17 @@ impl Permission {
       match self {
          Self::Gateway => "every event and the message cache",
          Self::Rewrite => "change or drop events",
+         Self::GatewaySend => "change or drop what Discord sends, like presence and voice",
          Self::DiscordRead => "read anything as you",
          Self::DiscordWrite => "change anything as you",
          Self::Http => "any host",
+         Self::Database => "read and write its own SQLite database",
+         Self::Files => "save new files on your device",
+         Self::FilePicker => "read files you choose on a phone",
          Self::Messages => "read and rewrite",
+         Self::GlobalShortcuts => "keys pressed in any app",
          Self::Hooks => "full access",
+         Self::Native => "runs its own code, unchecked",
       }
    }
 }
@@ -90,11 +116,17 @@ impl fmt::Display for Permission {
       formatter.write_str(match self {
          Self::Gateway => "gateway",
          Self::Rewrite => "rewrite",
+         Self::GatewaySend => "gateway-send",
          Self::DiscordRead => "discord-read",
          Self::DiscordWrite => "discord-write",
          Self::Http => "http",
+         Self::Database => "database",
+         Self::Files => "files",
+         Self::FilePicker => "file-picker",
          Self::Messages => "messages",
+         Self::GlobalShortcuts => "global-shortcuts",
          Self::Hooks => "hooks",
+         Self::Native => "native",
       })
    }
 }
@@ -106,11 +138,17 @@ impl FromStr for Permission {
       match name {
          "gateway" => Ok(Self::Gateway),
          "rewrite" => Ok(Self::Rewrite),
+         "gateway-send" => Ok(Self::GatewaySend),
          "discord-read" => Ok(Self::DiscordRead),
          "discord-write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
+         "database" => Ok(Self::Database),
+         "files" => Ok(Self::Files),
+         "file-picker" => Ok(Self::FilePicker),
          "messages" => Ok(Self::Messages),
+         "global-shortcuts" => Ok(Self::GlobalShortcuts),
          "hooks" => Ok(Self::Hooks),
+         "native" => Ok(Self::Native),
          _ => Err(PermissionError::Unknown(name.to_owned())),
       }
    }
@@ -251,6 +289,16 @@ pub fn url_hosts(url: &str) -> Option<BTreeSet<UrlHost>> {
    Some(readings(rest)).filter(|found| !found.is_empty())
 }
 
+/// Whether `url` starts `http://` or `https://`. Discord reads any other text
+/// it draws as an image as a path to one of its own assets.
+#[must_use]
+pub fn web_url(url: &str) -> bool {
+   ["http://", "https://"].iter().any(|scheme| {
+      url.get(..scheme.len())
+         .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+   })
+}
+
 /// The first host name `url` reaches, for messages.
 #[must_use]
 pub fn url_host(url: &str) -> Option<String> {
@@ -262,8 +310,15 @@ pub fn url_host(url: &str) -> Option<String> {
    })
 }
 
+/// The sentence punctuation a link in text does not end in.
+const CLOSING: [char; 13] = [
+   '.', ',', '!', '?', ';', ':', ']', ')', '>', '"', '\'', '*', '~',
+];
+
 /// Whether `url` is `original` with query pairs dropped, as tracker stripping
-/// leaves it. Which pairs go is still a choice an attacker's link offers.
+/// leaves it. Which pairs go is still a choice an attacker's link offers. So
+/// is a `/ref=` end of the path, which Amazon tracks with. A path that lost its
+/// whole query has also lost the [`CLOSING`] it ended in to [`Links::plain`].
 fn trimmed(original: &str, url: &str) -> bool {
    fn split(text: &str) -> (&str, &str, Option<&str>) {
       let (rest, fragment) = text
@@ -275,7 +330,12 @@ fn trimmed(original: &str, url: &str) -> bool {
 
    let (base, query, fragment) = split(original);
    let (trimmed_base, trimmed_query, trimmed_fragment) = split(url);
-   if base != trimmed_base || fragment != trimmed_fragment {
+   let same = base == trimmed_base
+      || (trimmed_query.is_empty() && base.trim_end_matches(CLOSING) == trimmed_base);
+   let referred = base
+      .strip_prefix(trimmed_base)
+      .is_some_and(|cut| cut.starts_with("/ref="));
+   if !(same || referred) || fragment != trimmed_fragment {
       return false;
    }
    let mut pairs = query.split('&');
@@ -292,6 +352,17 @@ fn trimmed(original: &str, url: &str) -> bool {
 pub struct Links(BTreeMap<String, BTreeSet<UrlHost>>);
 
 impl Links {
+   /// Links in the effective JSON value, excluding overwritten object members.
+   pub(crate) fn in_payload(text: &str) -> Self {
+      let mut links = Self::default();
+      if let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+         && Strings(&mut links).deserialize(value).is_ok()
+      {
+         return links;
+      }
+      Self::default()
+   }
+
    #[must_use]
    pub fn scan(text: &str) -> Self {
       let mut links = Self::default();
@@ -324,9 +395,7 @@ impl Links {
          let end = text[start..]
             .find(char::is_whitespace)
             .map_or(text.len(), |length| start + length);
-         let url = text[start..end].trim_end_matches([
-            '.', ',', '!', '?', ';', ':', ']', ')', '>', '"', '\'', '*', '~',
-         ]);
+         let url = text[start..end].trim_end_matches(CLOSING);
          self.0.entry(url.to_owned()).or_default().extend(found);
       }
       for (at, _) in text.match_indices(BADGE) {
@@ -416,7 +485,15 @@ impl Permissions {
       match self {
          Self::Console => true,
          Self::Declared(declared) => {
-            declared.contains(&permission) || declared.contains(&Permission::Hooks)
+            declared.contains(&permission)
+               || (!matches!(
+                  permission,
+                  Permission::Native
+                     | Permission::GlobalShortcuts
+                     | Permission::Files
+                     | Permission::FilePicker
+                     | Permission::Database
+               ) && declared.contains(&Permission::Hooks))
          },
       }
    }
@@ -446,16 +523,44 @@ impl Permissions {
    /// `res://ic_mana_id` and inline SVG paths load nothing.
    #[must_use]
    pub fn image(&self, uri: &str) -> bool {
-      let lower = uri.trim_start().to_ascii_lowercase();
-      if !["http:", "https:", "//"]
-         .iter()
-         .any(|scheme| lower.starts_with(scheme))
-      {
+      // Only the scan for embedded links copies a suffix per scheme.
+      const MAX_SCAN: usize = 4 << 10;
+      if self.points_anywhere() {
          return true;
       }
+      // URL parsers ignore leading C0 controls and spaces, and tabs and
+      // newlines anywhere. Borrow ordinary image and data URIs unchanged.
+      let uri = uri.trim_start_matches(|c: char| c <= ' ' || c.is_whitespace());
+      let cleaned;
+      let uri = if uri.contains(['\t', '\n', '\r']) {
+         cleaned = uri.replace(['\t', '\n', '\r'], "");
+         &cleaned
+      } else {
+         uri
+      };
+      let rest = if uri.starts_with("//") {
+         uri
+      } else if let Some((scheme, rest)) = uri.split_once(':')
+         && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+      {
+         rest
+      } else {
+         return true;
+      };
+      let hosts = readings(rest);
+      if hosts.is_empty() || self.refused(&hosts).is_some() {
+         return false;
+      }
+      // A plain CDN path needs no link map, however long its query.
+      if !rest.contains(':') && !rest.contains(BADGE) {
+         return true;
+      }
+      if rest.len() > MAX_SCAN {
+         return false;
+      }
       let mut links = Links::default();
-      links.plain(uri);
-      !links.0.is_empty() && links.0.values().all(|found| self.refused(found).is_none())
+      links.plain(rest);
+      links.0.values().all(|found| self.refused(found).is_none())
    }
 
    /// Whether the plugin may open `url` in the browser: Discord's own links,
@@ -464,6 +569,15 @@ impl Permissions {
    pub fn link(&self, url: &str) -> bool {
       url.starts_with("discord://")
          || url_hosts(url).is_some_and(|found| self.refused(&found).is_none())
+   }
+
+   /// A magnet hands off to another application. Only a decoration click can open it.
+   pub(crate) fn magnet(&self, url: &str) -> bool {
+      self.allows(Permission::Http)
+         && url.strip_prefix("magnet:?").is_some_and(|query| {
+            !query.chars().any(|c| c.is_control() || c.is_whitespace())
+               && query.split('&').any(|p| p.strip_prefix("xt=").is_some_and(|v| !v.is_empty()))
+         })
    }
 
    /// The first host a URL in `after` reaches that the plugin may not point
@@ -481,6 +595,13 @@ impl Permissions {
             || before.urls().any(|original| trimmed(original, url))
             || seen(url)
       })
+   }
+
+   /// Whether the plugin may point Discord at any host, so [`Self::added`]
+   /// never refuses it and its rewrites need no scan.
+   #[must_use]
+   pub fn points_anywhere(&self) -> bool {
+      self.allows(Permission::Http)
    }
 
    /// The first host a URL in `links` reaches that the plugin may not point
@@ -521,5 +642,100 @@ mod tests {
       assert!(!none.link("file:///C:/Windows/notepad.exe"));
       let http = Permissions::Declared(BTreeSet::from([Permission::Http]));
       assert!(http.link("https://lens.google.com/uploadbyurl?url=x"));
+      let magnet = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
+      assert!(!none.magnet(magnet));
+      assert!(!http.link(magnet));
+      assert!(http.magnet(magnet));
+      assert!(!http.magnet("magnet:?xt=&dn=x"));
+      assert!(!http.magnet("magnet:?xt=abc def"));
+      assert!(!http.magnet("magnet:?xt=abc\nfoo"));
+   }
+
+   #[test]
+   fn web_images_need_http_however_the_scheme_is_split() {
+      let none = Permissions::Declared(BTreeSet::new());
+      assert!(none.image("res://ic_mana_id"));
+      assert!(!none.image("https://example.org/cover.png"));
+      // URL parsers drop tabs and newlines anywhere in a URL.
+      assert!(!none.image("h\nttps://example.org/cover.png"));
+      assert!(!none.image("ht\ttp://example.org/cover.png"));
+      assert!(!none.image("/\r\n/example.org/cover.png"));
+      assert!(!none.image("//example.org/icon.png#https://discord.com/"));
+      assert!(none.image("/\r\n/cdn.discordapp.com/icon.png"));
+      // They also drop leading C0 controls and spaces.
+      assert!(!none.image("\u{1}https://example.org/cover.png"));
+      assert!(!none.image("\u{1f} //example.org/cover.png"));
+      // The hosts are read from the same string the scheme is, so a Discord
+      // link later on doesn't vouch for a split one before it.
+      assert!(!none.image("h\nttps://example.org/cover.png#https://discord.com/"));
+      let http = Permissions::Declared(BTreeSet::from([Permission::Http]));
+      assert!(http.image("https://example.org/cover.png"));
+      assert!(http.image("h\nttps://example.org/cover.png"));
+   }
+
+   #[test]
+   fn long_cdn_images_skip_the_embedded_link_scan() {
+      let run = format!("https://discord.com/{}", "https:".repeat(700));
+      let own = format!(
+         "https://cdn.discordapp.com/icons/1/2.png?{}",
+         "a".repeat(8 << 10)
+      );
+      let none = Permissions::Declared(BTreeSet::new());
+      assert!(!none.image(&run));
+      assert!(none.image(&own));
+      let http = Permissions::Declared(BTreeSet::from([Permission::Http]));
+      assert!(http.image(&run));
+   }
+
+   #[test]
+   fn a_plugin_that_points_anywhere_is_never_refused_a_link() {
+      let before = Links::scan(r#"{"content":"hi"}"#);
+      let after = Links::scan(
+         r#"{"content":"https://example.org/ https://exa%6dple.org/ https://[::1]/ http://x.y"}"#,
+      );
+      for declared in [vec![], vec![Permission::Http], vec![Permission::Hooks]] {
+         let permissions = Permissions::Declared(declared.into_iter().collect());
+         assert_eq!(
+            permissions.points_anywhere(),
+            permissions.added(&before, &after, |_| false).is_none(),
+            "{:?}",
+            permissions.declared()
+         );
+      }
+      assert!(Permissions::Console.points_anywhere());
+   }
+
+   #[test]
+   fn file_access_is_separate_in_both_directions() {
+      let picker: Permissions = "// @permissions file-picker".parse().unwrap();
+      let save: Permissions = "// @permissions files".parse().unwrap();
+      assert_eq!(picker.widened(&save), [Permission::Files]);
+      assert_eq!(save.widened(&picker), [Permission::FilePicker]);
+   }
+
+   #[test]
+   fn hooks_do_not_imply_separate_grants() {
+      let hooks = Permissions::Declared(BTreeSet::from([Permission::Hooks]));
+      assert!(hooks.allows(Permission::Http));
+      for grant in [
+         Permission::Files,
+         Permission::FilePicker,
+         Permission::Database,
+         Permission::GlobalShortcuts,
+         Permission::Native,
+      ] {
+         assert!(!hooks.allows(grant));
+         let updated = format!("// @permissions hooks {grant}").parse().unwrap();
+         assert_eq!(hooks.widened(&updated), [grant]);
+      }
+   }
+
+   #[test]
+   fn only_web_urls_count_as_pictures() {
+      assert!(web_url("https://example.com/a.png"));
+      assert!(web_url("HTTP://example.com/a.png"));
+      assert!(!web_url("//example.com/a.png"));
+      assert!(!web_url("images/folder.png"));
+      assert!(!web_url("http:"));
    }
 }

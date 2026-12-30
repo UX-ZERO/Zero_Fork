@@ -114,16 +114,6 @@ impl Abi {
       self.regs
    }
 
-   /// Argument `n`'s number in [`Val::Arg`], with `floats` float parameters
-   /// before it: its position on Win64, its integer index on System V.
-   pub const fn arg(self, n: usize, floats: usize) -> Option<usize> {
-      if self.positional {
-         Some(n)
-      } else {
-         n.checked_sub(floats)
-      }
-   }
-
    /// Where [`Val::Arg`] `n` arrives on the stack, from the entry stack
    /// pointer, if past the registers.
    pub fn stack(self, n: usize) -> Option<i64> {
@@ -145,12 +135,15 @@ impl Abi {
 /// A value the tracker can name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Val {
-   /// Argument `n` as it arrived ([`Abi::arg`]).
+   /// Argument `n` as it arrived.
    Arg(usize),
    /// What `[arg + offset]` held, for argument `arg`.
    Field(usize, i64),
    /// `arg + offset`, a field's address.
    FieldAddr(usize, i64),
+   /// What `[[arg + field] + offset]` held, such as a method in the vtable of
+   /// a `dyn` field.
+   Inner(usize, i64, i64),
    /// A frame slot's address, from the entry stack pointer.
    Frame(i64),
    /// A fixed address in the image.
@@ -167,12 +160,15 @@ pub struct Call {
    /// The call's index in [`Body::code`].
    pub index:  usize,
    pub target: Option<usize>,
+   /// What an indirect call jumps to, `rax` for a call to Windows' CFG
+   /// dispatch (`jmp rax`).
+   pub via:    Option<Val>,
    ints:       Vec<Option<Val>>,
    floats:     Vec<Option<Val>>,
 }
 
 impl Call {
-   /// Integer argument `n` ([`Abi::arg`]).
+   /// Integer argument `n`.
    pub fn int(&self, n: usize) -> Option<Val> {
       self.ints.get(n).copied().flatten()
    }
@@ -213,12 +209,21 @@ pub struct Store {
    pub size:   usize,
 }
 
+/// A store of a named value into a frame slot.
+pub struct Fill {
+   pub index: usize,
+   pub slot:  i64,
+   pub value: Val,
+   pub size:  usize,
+}
+
 #[derive(Default)]
 pub struct Flow {
    pub calls:    Vec<Call>,
    pub copies:   Vec<Copy>,
    pub compares: Vec<Compare>,
    pub stores:   Vec<Store>,
+   pub fills:    Vec<Fill>,
 }
 
 #[derive(Default)]
@@ -251,6 +256,24 @@ pub fn callee(ix: &Index<'_>, insn: &Instruction) -> Option<usize> {
    ix.image.is_code(target).then_some(target)
 }
 
+/// Whether `insn` calls through Windows' CFG dispatch slot.
+fn dispatches_rax(ix: &Index<'_>, insn: &Instruction) -> bool {
+   insn.is_ip_rel_memory_operand()
+      && ix
+         .image
+         .guard_dispatch
+         .is_some_and(|slot| slot as u64 == insn.ip_rel_memory_address())
+}
+
+pub fn decode(ix: &Index<'_>, func: Func<'_>) -> Option<Vec<Instruction>> {
+   let bytes = ix.image.read(func.start, func.size())?;
+   Some(
+      Decoder::with_ip(64, bytes, func.start as u64, DecoderOptions::NONE)
+         .into_iter()
+         .collect(),
+   )
+}
+
 pub fn is_call(insn: &Instruction) -> bool {
    matches!(
       insn.flow_control(),
@@ -260,10 +283,7 @@ pub fn is_call(insn: &Instruction) -> bool {
 
 impl Body {
    pub fn new(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<Self> {
-      let bytes = ix.image.read(func.start, func.size())?;
-      let code = Decoder::with_ip(64, bytes, func.start as u64, DecoderOptions::NONE)
-         .into_iter()
-         .collect::<Vec<_>>();
+      let code = decode(ix, func)?;
       let (depth, rbp) = depths(&code);
       Some(Self {
          code,
@@ -312,7 +332,17 @@ impl Body {
       let mut info = InstructionInfoFactory::new();
       for (n, insn) in self.code.iter().enumerate() {
          let depth = self.depth.get(n).copied().flatten();
-         let slot = self.slot(n);
+         // A struct built in the frame is often filled through a register
+         // holding its address.
+         let slot = self.slot(n).or_else(|| {
+            let memory = (0..insn.op_count()).any(|op| insn.op_kind(op) == OpKind::Memory);
+            match state.regs.get(&insn.memory_base().full_register()) {
+               Some(&Val::Frame(at)) if memory && insn.memory_index() == Register::None => {
+                  Some(at + insn.memory_displacement64().cast_signed())
+               },
+               _ => None,
+            }
+         });
          let read = |state: &State, op: u32| -> Option<Val> {
             match insn.op_kind(op) {
                OpKind::Register => {
@@ -325,13 +355,13 @@ impl Body {
                   if let Some(slot) = slot {
                      return state.slots.get(&slot).copied();
                   }
+                  if insn.memory_index() != Register::None || insn.is_ip_rel_memory_operand() {
+                     return None;
+                  }
+                  let offset = insn.memory_displacement64().cast_signed();
                   match state.regs.get(&insn.memory_base().full_register()) {
-                     Some(&Val::Arg(arg))
-                        if insn.memory_index() == Register::None
-                           && !insn.is_ip_rel_memory_operand() =>
-                     {
-                        Some(Val::Field(arg, insn.memory_displacement64().cast_signed()))
-                     },
+                     Some(&Val::Arg(arg)) => Some(Val::Field(arg, offset)),
+                     Some(&Val::Field(arg, field)) => Some(Val::Inner(arg, field, offset)),
                      _ => None,
                   }
                },
@@ -372,9 +402,18 @@ impl Body {
                Some(&Some(Val::Ret(handle))) => Val::Ret(handle),
                _ => Val::Ret(flow.calls.len()),
             };
+            let target = callee(ix, insn);
+            let via = match insn.flow_control() {
+               FlowControl::IndirectCall if dispatches_rax(ix, insn) => {
+                  state.regs.get(&Register::RAX).copied()
+               },
+               FlowControl::IndirectCall if target.is_none() => read(&state, 0),
+               _ => None,
+            };
             flow.calls.push(Call {
                index: n,
-               target: callee(ix, insn),
+               target,
+               via,
                ints,
                floats,
             });
@@ -454,6 +493,14 @@ impl Body {
             {
                Some(Val::Imm(0))
             },
+            // Moving a value into a zeroed register under a condition makes
+            // the `Option` of it a getter would return (build 2498 inlines
+            // the accessory context's).
+            Mnemonic::Cmove | Mnemonic::Cmovne
+               if state.regs.get(&insn.op0_register().full_register()) == Some(&Val::Imm(0)) =>
+            {
+               read(&state, 1)
+            },
             Mnemonic::Push => read(&state, 0),
             Mnemonic::Pop => depth.and_then(|d| state.slots.get(&-d).copied()),
             _ => None,
@@ -494,7 +541,15 @@ impl Body {
             && !matches!(mnemonic, Mnemonic::Cmp | Mnemonic::Test)
          {
             match value {
-               Some(value) => state.slots.insert(slot, value),
+               Some(value) => {
+                  flow.fills.push(Fill {
+                     index: n,
+                     slot,
+                     value,
+                     size,
+                  });
+                  state.slots.insert(slot, value)
+               },
                None => state.slots.remove(&slot),
             };
          }

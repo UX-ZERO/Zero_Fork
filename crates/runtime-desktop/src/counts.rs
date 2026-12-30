@@ -5,9 +5,12 @@
 //! the DM list's Friends row and the inbox's Friends tab, and taken out of the
 //! Home button's count and the badge built like it. The Friends page's Pending
 //! tab reads it from a tally of every relationship type, where it moves into a
-//! count that is only ever added to it, so the tab itself stays. The message
-//! requests count also decides whether the Message Requests row shows, so only
-//! the DM list's badge for it draws 0.
+//! count that is only ever added to it, so the tab itself stays.
+//!
+//! The message requests count also decides whether the Message Requests row
+//! shows, so it stays unhooked. Only the DM list's badge for it draws 0, and
+//! the Home button's count takes it out. The badge built like that count never
+//! includes it.
 
 use std::{
    str::FromStr,
@@ -25,7 +28,9 @@ use phoenix_sigs::{
    Found,
    locate::counts::{
       self,
+      Badges,
       FRIENDS_BADGE,
+      FriendRequests,
       MESSAGE_REQUESTS_BADGE,
       TALLIES,
    },
@@ -33,6 +38,8 @@ use phoenix_sigs::{
 
 /// The DM list's row badge, `fn(out, id: &str, count: u32, _, _) -> out`.
 type BadgeFn = unsafe extern "C" fn(*mut u8, *const u8, usize, u32, usize, usize) -> *mut u8;
+/// One row's badge since 2.0.101321, `fn(out, count: u32, _) -> out`.
+type RowBadgeFn = unsafe extern "C" fn(*mut u8, u32, usize) -> *mut u8;
 /// `u32 f(&RelationshipStore)`.
 type CountFn = unsafe extern "C" fn(*const u8) -> u32;
 /// `fn(out: &mut [u64; 8], &RelationshipStore) -> out`.
@@ -54,8 +61,12 @@ static HIDE_MESSAGE_REQUESTS: AtomicBool = AtomicBool::new(false);
 const BADGES: usize = 2;
 static BADGE: [OnceLock<BadgeFn>; BADGES] = [const { OnceLock::new() }; BADGES];
 const BADGE_DETOURS: [BadgeFn; BADGES] = [badge::<0>, badge::<1>];
+static ROW_BADGE: [OnceLock<RowBadgeFn>; BADGES] = [const { OnceLock::new() }; BADGES];
 static FRIEND_REQUESTS: OnceLock<CountFn> = OnceLock::new();
+static MESSAGE_REQUESTS: OnceLock<CountFn> = OnceLock::new();
 static HOME_COUNT: OnceLock<CountFn> = OnceLock::new();
+/// Whether the Home count counts the friend requests past their hook.
+static HOME_INLINES_FRIENDS: AtomicBool = AtomicBool::new(false);
 static TALLY: [OnceLock<TallyFn>; TALLIES] = [const { OnceLock::new() }; TALLIES];
 const TALLY_DETOURS: [TallyFn; TALLIES] = [tally::<0>, tally::<1>];
 
@@ -99,29 +110,16 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // They read the friend requests count's code, so they look before it is
    // hooked.
    let home = crate::located::get("counts::home_count", || {
-      counts::home_count(ix, found.friend_requests)
+      counts::home_count(ix, &found)
    });
    let home_state = crate::located::get("counts::home_badge", || {
-      counts::home_badge(ix, found.friend_requests)
+      counts::home_badge(ix, &found)
    });
    let tallies = crate::located::get("counts::relationship_counts", || {
       counts::relationship_counts(ix)
    });
 
-   for (index, &func) in found.badges.iter().take(BADGES).enumerate() {
-      // SAFETY: runs before Discord's threads, and the detour has the badge's
-      // ABI.
-      if let Some(original) = unsafe {
-         attach::<BadgeFn>(
-            image,
-            Ok(func),
-            BADGE_DETOURS[index] as usize,
-            Returns::Slot,
-         )
-      } {
-         let _ = BADGE[index].set(original);
-      }
-   }
+   attach_badges(image, &found.badges);
    // SAFETY: as above, for the count's ABI.
    if let Some(original) = unsafe {
       attach::<CountFn>(
@@ -133,26 +131,42 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    } {
       let _ = FRIEND_REQUESTS.set(original);
    }
+   // SAFETY: the locator found the count with this signature on this build.
+   let _ = MESSAGE_REQUESTS
+      .set(unsafe { std::mem::transmute::<usize, CountFn>(found.message_requests) });
+   if let Ok(home) = &home {
+      let subtracts = match home.friend_requests {
+         FriendRequests::Inlined | FriendRequests::Tallied => true,
+         FriendRequests::Called => false,
+      };
+      HOME_INLINES_FRIENDS.store(subtracts, Ordering::Release);
+   }
    // SAFETY: as above, for the count's ABI.
    if let Some(original) = unsafe {
       attach::<CountFn>(
          image,
-         home,
+         home.map(|home| home.func),
          home_count as *const () as usize,
          Returns::Registers,
       )
    } {
       let _ = HOME_COUNT.set(original);
    }
+   // A badge calling the friend requests count already gets the hooked count.
+   let calls_friends = home_state
+      .as_ref()
+      .is_ok_and(|home| home.friend_requests == FriendRequests::Called);
    // SAFETY: as above, for the Home badge's ABI.
-   if let Some(original) = unsafe {
-      attach::<home_badge::Original>(
-         image,
-         home_state,
-         home_badge::detour_addr(),
-         Returns::Registers,
-      )
-   } {
+   if !calls_friends
+      && let Some(original) = unsafe {
+         attach::<home_badge::Original>(
+            image,
+            home_state.map(|home| home.func),
+            home_badge::detour_addr(),
+            Returns::Registers,
+         )
+      }
+   {
       home_badge::set(original);
    }
    let tallies = match tallies {
@@ -174,6 +188,45 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       } {
          let _ = TALLY[index].set(original);
       }
+   }
+}
+
+/// Hooks the DM list's row badges.
+fn attach_badges(image: &Image<'static>, badges: &Badges) {
+   match badges {
+      Badges::ById(funcs) => {
+         for (index, &func) in funcs.iter().take(BADGES).enumerate() {
+            // SAFETY: runs before Discord's threads, and the detour has the
+            // badge's ABI.
+            if let Some(original) = unsafe {
+               attach::<BadgeFn>(
+                  image,
+                  Ok(func),
+                  BADGE_DETOURS[index] as usize,
+                  Returns::Slot,
+               )
+            } {
+               let _ = BADGE[index].set(original);
+            }
+         }
+      },
+      &Badges::PerRow {
+         friends,
+         message_requests,
+      } => {
+         let rows: [(usize, RowBadgeFn); BADGES] = [
+            (friends, row_badge::<FRIENDS_ROW>),
+            (message_requests, row_badge::<MESSAGE_REQUESTS_ROW>),
+         ];
+         for (index, (func, detour)) in rows.into_iter().enumerate() {
+            // SAFETY: as above, for the row badge's ABI.
+            if let Some(original) =
+               unsafe { attach::<RowBadgeFn>(image, Ok(func), detour as usize, Returns::Slot) }
+            {
+               let _ = ROW_BADGE[index].set(original);
+            }
+         }
+      },
    }
 }
 
@@ -236,6 +289,18 @@ extern "C" fn badge<const N: usize>(
    unsafe { original(out, id, id_len, count, cx, window) }
 }
 
+const FRIENDS_ROW: usize = 0;
+const MESSAGE_REQUESTS_ROW: usize = 1;
+
+extern "C" fn row_badge<const ROW: usize>(out: *mut u8, count: u32, flag: usize) -> *mut u8 {
+   // The jump is written just before `ROW_BADGE` is set, all before Discord runs.
+   let original = *ROW_BADGE[ROW].wait();
+   let hide = if ROW == FRIENDS_ROW { &HIDE_FRIEND_REQUESTS } else { &HIDE_MESSAGE_REQUESTS };
+   let count = if hide.load(Ordering::Acquire) { 0 } else { count };
+   // SAFETY: the trampoline runs the original with Phoenix's arguments.
+   unsafe { original(out, count, flag) }
+}
+
 extern "C" fn friend_requests(store: *const u8) -> u32 {
    if HIDE_FRIEND_REQUESTS.load(Ordering::Acquire) {
       return 0;
@@ -248,7 +313,12 @@ extern "C" fn friend_requests(store: *const u8) -> u32 {
 extern "C" fn home_count(store: *const u8) -> u32 {
    // SAFETY: the trampoline runs the original with Phoenix's argument.
    let count = unsafe { (*HOME_COUNT.wait())(store) };
-   without_friend_requests(store, count)
+   let count = if HOME_INLINES_FRIENDS.load(Ordering::Acquire) {
+      without_friend_requests(store, count)
+   } else {
+      count
+   };
+   without_message_requests(store, count)
 }
 
 extern "C" fn tally<const N: usize>(out: *mut u64, store: *const u8) -> *mut u64 {
@@ -275,6 +345,17 @@ fn without_friend_requests(store: *const u8, count: u32) -> u32 {
    }
 }
 
+/// `count` less the message requests while they are hidden.
+fn without_message_requests(store: *const u8, count: u32) -> u32 {
+   match MESSAGE_REQUESTS.get() {
+      Some(requests) if HIDE_MESSAGE_REQUESTS.load(Ordering::Acquire) => {
+         // SAFETY: Phoenix passed the store the count came from.
+         count.saturating_sub(unsafe { requests(store) })
+      },
+      _ => count,
+   }
+}
+
 /// Takes the friend requests out of a Home badge's `(state, count)`.
 fn badge_without_friend_requests(store: *const u8, state: u32, count: u32) -> (u32, u32) {
    if state != STATE_COUNT {
@@ -288,7 +369,7 @@ fn badge_without_friend_requests(store: *const u8, state: u32, count: u32) -> (u
 
 /// The Home badge, `(state, count) f(&Store, _)`, which returns its pair in
 /// the first two return registers.
-#[cfg(not(windows))]
+#[cfg(not(all(windows, target_arch = "x86_64")))]
 mod home_badge {
    use std::sync::OnceLock;
 
@@ -330,7 +411,7 @@ mod home_badge {
 
 /// The Home badge on Win64, which returns `(state, count)` in `eax` and `edx`.
 /// Win64 returns a 16-byte pair through a slot, so a shim takes `edx`.
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod home_badge {
    use std::sync::atomic::{
       AtomicUsize,
