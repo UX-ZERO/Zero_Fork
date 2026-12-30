@@ -26,6 +26,19 @@ use crate::{
          self,
          Val,
       },
+      op::decode_head,
+   },
+   locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
+      ARG,
+      regs_of,
+      seeded_steps,
    },
 };
 
@@ -224,10 +237,9 @@ pub(crate) fn anchored<'ix>(
 
 /// The builders, read off the order of calls.
 ///
-/// - `div_new` is `#[track_caller]`, so its call before the row's literal loads
-///   a `Location`, and `flex` and `flex_col` follow it.
-/// - Past `Switch::new`, the i18n lookups pass keys from the page's literal
-///   blob and glue is short. The four calls left are the setters.
+/// - `div_new`, `flex` and `flex_col` come from the upload-logs row
+///   ([`div_builders`]).
+/// - `Switch::new` and its setters come from a settings row ([`switch_row`]).
 /// - `ActionRow` opens with `div_new` and `flex`. Its two blocks each end in
 ///   `div_child_div`, the first with the text column three calls before.
 /// - `div_style_mut` is the first call most style setters make.
@@ -236,71 +248,22 @@ pub(crate) fn anchored<'ix>(
 ///   (`None`) and then 0x19 (`Arc`).
 #[expect(clippy::too_many_lines, reason = "one block per builder")]
 pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
-   let (page, anchor, hit) = anchored(ix, b"set-devmodeDeveloper Mode")?;
-   let steps = page.steps();
-   let calls = page.calls_at();
-   let gap_loads = |at: usize| {
-      let previous = calls
-         .iter()
-         .map(|&(site, _)| site)
-         .take_while(|&site| site < at)
-         .last()
-         .unwrap_or(page.start);
-      steps
-         .iter()
-         .filter(move |step| (previous..at).contains(&step.at))
-         .filter_map(|step| pick_addr(step.op))
-   };
-   let split = calls.partition_point(|&(site, _)| site < anchor);
-   let (before, after) = calls.split_at(split);
+   let (logs, logs_anchor, _) = anchored(ix, b"phoenix-upload-logs")?;
+   let (caller_loc, div_new, div_flex, div_flex_col) = div_builders(ix, &logs)?;
 
-   let (new_at, caller_loc) = before
-      .iter()
-      .enumerate()
-      .rev()
-      .find_map(|(at, &(site, _))| {
-         gap_loads(site)
-            .find(|&target| ix.location_at(target).is_some())
-            .map(|loc| (at, loc))
-      })
-      .ok_or("div_new Location not found")?;
-   let [(_, div_new), (_, div_flex), (_, div_flex_col), ..] = before[new_at..] else {
-      return Err("Developer Mode row has no flex column before it".to_owned());
-   };
-
-   let &[(_, switch_new), ref rest @ ..] = after else {
-      return Err("Developer Mode row makes no calls".to_owned());
-   };
-   let setters = rest
-      .iter()
-      .filter(|&&(site, callee)| {
-         ix.function(callee).is_some_and(|func| func.size() > GLUE)
-            && !ix.is_block_copy(callee)
-            && !gap_loads(site).any(|target| (hit..hit + BLOB).contains(&target))
-      })
-      .map(|&(_, callee)| callee)
-      .collect::<Vec<usize>>();
-   let [
+   let SwitchRow {
+      switch_new,
       switch_label,
       switch_desc,
       switch_on_change,
       switch_into_div,
-      ..,
-   ] = setters[..]
-   else {
-      return Err(format!("{} Developer Mode row setters", setters.len()));
-   };
-   let alloc_or_oom = *ix
-      .func(switch_on_change)?
-      .calls()
-      .first()
-      .ok_or("alloc_or_oom not found in Switch::on_change")?;
+      alloc_or_oom,
+   } = first_switch_row(ix)?;
 
-   let (logs, anchor, _) = anchored(ix, b"phoenix-upload-logs")?;
    let after_btn = logs
       .calls_at()
       .into_iter()
-      .filter(|&(site, _)| site > anchor)
+      .filter(|&(site, _)| site > logs_anchor)
       .map(|(_, callee)| callee)
       .collect::<Vec<usize>>();
    let button_new = *after_btn.first().ok_or("Button::new not found")?;
@@ -327,22 +290,25 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
             .func(callee)
             .is_ok_and(|func| func.size() == alloc.size() && func.calls() == alloc_calls)
    };
+   // 2.0.101557 boxes the click handler through an `Rc::new` that no longer
+   // calls `alloc_or_oom`, so the handler's store is what's left to find.
    let button_on_click = *after_btn[1..row_at]
       .iter()
       .find(|&&callee| {
-         ix.func(callee).is_ok_and(|func| {
-            func
-               .flat_steps()
-               .iter()
-               .filter_map(|step| {
-                  match step.op {
-                     Op::Call(target) => Some(target),
-                     _ => None,
-                  }
-               })
-               .take(3)
-               .any(allocates)
-         })
+         super::gpui_layout::handler_store(ix, callee).is_some()
+            || ix.func(callee).is_ok_and(|func| {
+               func
+                  .flat_steps()
+                  .iter()
+                  .filter_map(|step| {
+                     match step.op {
+                        Op::Call(target) => Some(target),
+                        _ => None,
+                     }
+                  })
+                  .take(3)
+                  .any(allocates)
+            })
       })
       .ok_or("Button::on_click not found before ActionRow")?;
    // The logs row goes into `div_child_div`, other rows into
@@ -480,6 +446,26 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       _ => None,
    };
 
+   Abi::sret(&[Ptr]).check(ix, "Div::new", div_new)?;
+   Abi::sret(&[Ptr]).check(ix, "Div::flex", div_flex)?;
+   Abi::sret(&[Ptr]).check(ix, "Div::flex_col", div_flex_col)?;
+   Abi::plain(&[Ptr]).check(ix, "Div::style_mut", div_style_mut)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Div::child<Div>", div_child_div)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Div::child<Button>", div_child_button)?;
+   Abi::sret(&[Ptr]).check(ix, "Div::into_any", div_into_any)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "text block", text_block)?;
+   Abi::sret(&[Ptr, Scalar, Scalar]).check(ix, "Switch::new", switch_new)?;
+   Abi::sret(&[Ptr]).check(ix, "Switch into Div", switch_into_div)?;
+   Abi::sret(&[Ptr, Scalar, Ptr]).check(ix, "Button::new", button_new)?;
+   Abi::sret(&[Ptr, Ptr, Ptr]).check(ix, "action row", action_row)?;
+   Abi::plain(&[Scalar, Scalar]).check(ix, "alloc_or_oom", alloc_or_oom)?;
+   if let Some(func) = div_push_any {
+      Abi::plain(&[Ptr, Ptr]).check(ix, "Vec<AnyElement>::push", func)?;
+   }
+   if let Some(func) = str_into_any {
+      Abi::sret(&[Ptr]).check(ix, "SharedString::into_any", func)?;
+   }
+
    Ok(Gpui {
       caller_loc,
       div_new,
@@ -504,6 +490,256 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
    })
 }
 
+/// Settings rows that build a Mana `Switch` and then set its label,
+/// description and `on_change` and turn it into a `Div`, in that order.
+/// 2.0.101557 moved the Developer Mode row to a new component that builds no
+/// `Switch`, and 2.0.101989 builds the System rows through another one.
+const SWITCH_ROWS: [&[u8]; 3] = [
+   b"set-devmode",
+   b"system-start-minimized",
+   b"a11y-desaturate",
+];
+
+/// The first of [`SWITCH_ROWS`] that builds a `Switch`.
+fn first_switch_row(ix: &Index<'_>) -> Found<SwitchRow> {
+   let mut why = Vec::new();
+   for needle in SWITCH_ROWS {
+      match switch_row(ix, needle) {
+         Ok(row) => return Ok(row),
+         Err(err) => why.push(err),
+      }
+   }
+   Err(why.join("; "))
+}
+
+/// `Switch::new`, its setters and the allocator `on_change` boxes its handler
+/// with.
+struct SwitchRow {
+   switch_new:       usize,
+   switch_label:     usize,
+   switch_desc:      usize,
+   switch_on_change: usize,
+   switch_into_div:  usize,
+   alloc_or_oom:     usize,
+}
+
+/// The `Switch` a settings row builds right after loading its id `needle`.
+///
+/// Past `Switch::new`, the i18n lookups pass keys from the row's literal blob
+/// and glue is short. The four calls left are the setters, which a row that
+/// builds no `Switch` repeats or shares with `Switch::new`.
+fn switch_row(ix: &Index<'_>, needle: &[u8]) -> Found<SwitchRow> {
+   let what = String::from_utf8_lossy(needle);
+   let (page, anchor, hit) = anchored(ix, needle)?;
+   let steps = page.steps();
+   let calls = page.calls_at();
+   let gap_loads = |at: usize| {
+      let previous = calls
+         .iter()
+         .map(|&(site, _)| site)
+         .take_while(|&site| site < at)
+         .last()
+         .unwrap_or(page.start);
+      steps
+         .iter()
+         .filter(move |step| (previous..at).contains(&step.at))
+         .filter_map(|step| pick_addr(step.op))
+   };
+   let after = &calls[calls.partition_point(|&(site, _)| site < anchor)..];
+   let &[(_, switch_new), ref rest @ ..] = after else {
+      return Err(format!("{what} row makes no calls"));
+   };
+   if !stores_id(ix, switch_new) {
+      return Err(format!("the {what} row's first call {switch_new:#x} builds no Switch"));
+   }
+   let page_regs = regs_of(ix, &steps);
+   let setters = rest
+      .iter()
+      .filter(|&&(site, callee)| {
+         ix.function(callee).is_some_and(|func| func.size() > GLUE)
+            && !ix.is_block_copy(callee)
+            && !copies(ix, &steps, &page_regs, site)
+            && !gap_loads(site).any(|target| (hit..hit + BLOB).contains(&target))
+      })
+      .map(|&(_, callee)| callee)
+      .collect::<Vec<usize>>();
+   // macOS x86-64 2.0.101557 sets the Switch's disabled flag through a call
+   // that only copies the Switch, before `on_change`.
+   let boxes = |setter: usize| {
+      let func = ix.func(setter).ok()?;
+      let steps = func.steps();
+      let regs = regs_of(ix, &steps);
+      func
+         .calls_at()
+         .into_iter()
+         .find(|&(site, callee)| !ix.is_block_copy(callee) && !copies(ix, &steps, &regs, site))
+         .map(|(_, callee)| callee)
+   };
+   let [switch_label, switch_desc, ref later @ ..] = setters[..] else {
+      return Err(format!("{} {what} row setters", setters.len()));
+   };
+   let on = later
+      .iter()
+      .position(|&setter| boxes(setter).is_some())
+      .ok_or_else(|| format!("the {what} row sets no Switch::on_change"))?;
+   let [switch_on_change, switch_into_div, ..] = later[on..] else {
+      return Err(format!("the {what} row turns no Switch into a Div"));
+   };
+   let alloc_or_oom = alloc_or_oom(ix, switch_on_change)?;
+   let mut distinct = [switch_new, switch_label, switch_desc, switch_on_change, switch_into_div];
+   distinct.sort_unstable();
+   if distinct.windows(2).any(|pair| pair[0] == pair[1]) {
+      return Err(format!("{what} row builds no Switch"));
+   }
+   Ok(SwitchRow {
+      switch_new,
+      switch_label,
+      switch_desc,
+      switch_on_change,
+      switch_into_div,
+      alloc_or_oom,
+   })
+}
+
+/// `alloc_or_oom(align, size)`, which `Switch::on_change` boxes its handler
+/// with, its first call where x86 builds pass the constants through the stack.
+/// Since 2.0.101557 the handler is a ZST and `on_change`, or the `Rc::new` it
+/// calls, goes to `__rust_alloc(size, align)` directly, so the wrapper is the
+/// most called small caller of it that swaps its two arguments (several
+/// monomorphizations do, and the runtime needs one).
+fn alloc_or_oom(ix: &Index<'_>, on_change: usize) -> Found<usize> {
+   const ALIGN: u64 = 8;
+   const WRAPPER: usize = 0x80;
+   let (Some(arg0), Some(arg1)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("no argument registers".to_owned());
+   };
+   let const_call = |func: &Func<'_>| {
+      let steps = func.steps();
+      let regs = regs_of(ix, &steps);
+      steps.iter().enumerate().find_map(|(at, step)| {
+         let Op::Call(callee) = step.op else {
+            return None;
+         };
+         match (regs[at][usize::from(arg0)], regs[at][usize::from(arg1)]) {
+            (Val::Imm(first), Val::Imm(second)) => Some((callee, first, second)),
+            _ => None,
+         }
+      })
+   };
+   let func = ix.func(on_change)?;
+   let found = const_call(&func).or_else(|| {
+      func.calls().into_iter().find_map(|callee| const_call(&ix.func(callee).ok()?))
+   });
+   let rust_alloc = match found {
+      Some((alloc, size, ALIGN)) if size > ALIGN => alloc,
+      Some((alloc, ALIGN, _)) => return Ok(alloc),
+      _ => {
+         return func
+            .calls()
+            .first()
+            .copied()
+            .ok_or_else(|| "alloc_or_oom not found in Switch::on_change".to_owned());
+      },
+   };
+   let swaps = |func: &Func<'_>| {
+      let steps = seeded_steps(ix, func.steps(), &[(arg0, 0), (arg1, 1)]);
+      let regs = regs_of(ix, &steps);
+      steps.iter().enumerate().any(|(at, step)| {
+         step.op == Op::Call(rust_alloc)
+            && regs[at][usize::from(arg0)] == Val::Stack(ARG + 1)
+            && regs[at][usize::from(arg1)] == Val::Stack(ARG)
+      })
+   };
+   let mut wrappers = ix
+      .funcs(ix.call_sites(rust_alloc))
+      .into_iter()
+      .filter(|func| func.size() <= WRAPPER && swaps(func))
+      .map(|func| (ix.call_sites(func.start).len(), func.start))
+      .collect::<Vec<(usize, usize)>>();
+   wrappers.sort_unstable_by(|a, b| b.cmp(a));
+   match wrappers[..] {
+      [(top, wrapper), (next, _), ..] if top > next => Ok(wrapper),
+      [(_, wrapper)] => Ok(wrapper),
+      _ => Err(format!("alloc_or_oom has no clear winner among {wrappers:x?}")),
+   }
+}
+
+/// Whether `ctor` keeps its id, the string it takes after its return slot, as
+/// `Switch::new` does when it builds the `ElementId` inline.
+fn stores_id(ix: &Index<'_>, ctor: usize) -> bool {
+   const HEAD: usize = 16;
+   // arm64 returns through x8, so the id comes first there.
+   let first = usize::from(ix.isa != Isa::Aarch64);
+   let (Some(ptr), Some(len)) = (ix.isa.arg(first), ix.isa.arg(first + 1)) else {
+      return false;
+   };
+   let Ok(func) = ix.func(ctor) else {
+      return false;
+   };
+   let mut kept = [false; 2];
+   for step in func.flat_steps().iter().take(HEAD) {
+      let stored: &[Reg] = match &step.op {
+         Op::Store { value: Value::Reg(reg), size: 8, .. } => std::slice::from_ref(reg),
+         Op::StorePair { values, size: 8, .. } => values,
+         _ => continue,
+      };
+      for (at, arg) in [ptr, len].into_iter().enumerate() {
+         kept[at] |= stored.contains(&arg);
+      }
+   }
+   kept == [true; 2]
+}
+
+/// Whether the call at `site` passes a constant third argument, the length of
+/// a `memcpy` that Windows x86-64 links statically and Mach-O reaches through
+/// a stub. Setters take a pointer there.
+fn copies(ix: &Index<'_>, steps: &[Step], regs: &[flow::Regs], site: usize) -> bool {
+   let Some(len) = ix.isa.arg(2) else {
+      return false;
+   };
+   steps
+      .iter()
+      .position(|step| step.at == site)
+      .is_some_and(|at| matches!(regs[at][usize::from(len)], Val::Imm(_)))
+}
+
+/// `div_new`, `flex` and `flex_col` with the `Location` `div_new` takes, read
+/// off the upload-logs row, which opens both of its columns with them.
+///
+/// `div_new` is `#[track_caller]`, so its call loads a `Location`. The three
+/// calls repeat as a run there, where the Developer Mode row stopped building
+/// its own `Div` in 2.0.101557.
+fn div_builders(ix: &Index<'_>, logs: &Func<'_>) -> Found<(usize, usize, usize, usize)> {
+   let steps = logs.steps();
+   let calls = logs.calls_at();
+   let mut runs = HashMap::<[usize; 3], (usize, usize)>::new();
+   for (at, window) in calls.windows(3).enumerate() {
+      let previous = at.checked_sub(1).map_or(logs.start, |before| calls[before].0);
+      let Some(loc) = steps
+         .iter()
+         .filter(|step| (previous..window[0].0).contains(&step.at))
+         .filter_map(|step| pick_addr(step.op))
+         .find(|&target| ix.location_at(target).is_some())
+      else {
+         continue;
+      };
+      let run = [window[0].1, window[1].1, window[2].1];
+      runs.entry(run).or_insert((0, loc)).0 += 1;
+   }
+   let mut ranked = runs
+      .into_iter()
+      .filter(|&(_, (count, _))| count >= 2)
+      .collect::<Vec<([usize; 3], (usize, usize))>>();
+   match ranked[..] {
+      [([div_new, div_flex, div_flex_col], (_, loc))] => Ok((loc, div_new, div_flex, div_flex_col)),
+      [] => Err("upload-logs row repeats no Div::new, flex, flex_col run".to_owned()),
+      _ => {
+         ranked.sort_unstable();
+         Err(format!("upload-logs row repeats {} Div::new runs: {ranked:x?}", ranked.len()))
+      },
+   }
+}
+
 const fn pick_addr(op: Op) -> Option<usize> {
    match op {
       Op::Addr { target, .. } => Some(target),
@@ -511,42 +747,54 @@ const fn pick_addr(op: Op) -> Option<usize> {
    }
 }
 
-/// The field GPUI's `Zed::Window` `WndProc` checks `wParam` against, as
-/// `wParam == *(rc + disp32)`. Only Windows builds have the window procedure.
-///
-/// Its messages from `WM_USER+1`, `WM_GPUI_FORCE_UPDATE_WINDOW` (`0x405`) among
-/// them, share one check: `msg - 0x401`, bounded, picked out of a bit mask by
-/// `bt`, then `cmp wparam, [rc + disp32]`.
-pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
-   use iced_x86::{
-      Decoder,
-      DecoderOptions,
-      Instruction,
-      Mnemonic,
-      OpKind,
-      Register,
-   };
+/// What a forced redraw posts to a GPUI window on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForceUpdate {
+   /// `WM_GPUI_FORCE_UPDATE_WINDOW`: `WM_USER + 5` up to 2.0.101321 and
+   /// `WM_USER + 4` on 2.0.101989, where GPUI renumbered its messages.
+   pub message:    u32,
+   /// Where the window's state keeps the token `wParam` has to carry.
+   pub validation: usize,
+}
 
+/// [`ForceUpdate`] from GPUI's `Zed::Window` `WndProc`. Only Windows builds
+/// have the window procedure.
+///
+/// Its `WM_USER` messages share one check: `msg - 0x401`, bounded, picked out
+/// of a bit mask by `bt`, then `cmp wparam, [rc + disp32]`. 2.0.101989 moved
+/// the compare into a handler it calls with `rc + 0x10`. A jump table after
+/// the compare picks each message's case, and the forced update's case starts
+/// by calling `draw_window` with `force` set.
+pub fn force_update(ix: &Index<'_>) -> Found<ForceUpdate> {
    const BIAS: isize = -0x401;
-   const FORCE_UPDATE: u64 = 0x405 - 0x401;
-   // The `bt` and the compare follow the bias within this many steps.
+   // The `bt` follows the bias within this many steps, and the compare or the
+   // handler's call follows the `bt`.
    const REACH: usize = 8;
    if ix.isa == Isa::Aarch64 && ix.image.format == Format::Pe {
-      return window_validation_arm64(ix);
+      return force_update_arm64(ix);
    }
    if ix.isa != (Isa::X86_64 { win64: true }) {
       return Err("GPUI's window procedure is Windows only".to_owned());
    }
-   let decode = |at: usize| -> Option<Instruction> {
-      let code = ix.image.read(at, 15)?;
-      let insn = Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE).decode();
-      (!insn.is_invalid()).then_some(insn)
+   // `bt mask, index` with the mask's register loaded last before it.
+   let mask_of = |steps: &[Step], index: Reg| {
+      let bt = steps
+         .iter()
+         .position(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Bt)))?;
+      let insn = x86_insn(ix, &steps[bt])?;
+      if gpr(insn.op1_register()) != Some(index) {
+         return None;
+      }
+      let mask = steps[..bt].iter().rev().find_map(|step| {
+         match step.op {
+            Op::Imm { reg, value } if gpr(insn.op0_register()) == Some(reg) => Some(value),
+            _ => None,
+         }
+      })?;
+      Some((bt, mask))
    };
-   let gpr = |reg: Register| {
-      let full = reg.full_register();
-      full.is_gpr64().then(|| full.number())
-   };
-   let steps = window_proc(ix)?.steps();
+   let proc = window_proc(ix)?;
+   let steps = proc.steps();
    let mut found = Vec::new();
    for (at, step) in steps.iter().enumerate() {
       let Op::Offset {
@@ -558,13 +806,7 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
          continue;
       };
       let near = &steps[at + 1..steps.len().min(at + 1 + REACH)];
-      let Some(bt) = near
-         .iter()
-         .position(|step| matches!(step.native, Native::X86(Mnemonic::Bt)))
-      else {
-         continue;
-      };
-      let Some(bt_insn) = decode(near[bt].at) else {
+      let Some((bt, mut mask)) = mask_of(near, index) else {
          continue;
       };
       let bound = near[..bt].iter().find_map(|step| {
@@ -573,72 +815,193 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
             _ => None,
          }
       });
-      // `bt mask, index`, the mask's register loaded last before it.
-      let mask = near[..bt].iter().rev().find_map(|step| {
-         match step.op {
-            Op::Imm { reg, value } if gpr(bt_insn.op0_register()) == Some(usize::from(reg)) => {
-               Some(value)
-            },
-            _ => None,
-         }
-      });
-      let (Some(bound), Some(mask)) = (bound, mask) else {
+      // Every bit of the mask is a message the bound lets through.
+      let Some(bound) = bound.filter(|&bound| bound < 64 && mask >> bound <= 1) else {
          continue;
       };
-      // Every bit of the mask is a message the bound lets through.
-      if gpr(bt_insn.op1_register()) != Some(usize::from(index))
-         || !(FORCE_UPDATE..64).contains(&bound)
-         || mask >> FORCE_UPDATE & 1 == 0
-         || mask >> bound > 1
+      let bt = at + 1 + bt;
+      let after = &steps[bt + 1..steps.len().min(bt + 1 + REACH)];
+      // 2.0.101989 tests a second mask where the `bt`'s branch goes.
+      if let Some(&Step {
+         op: Op::Branch(miss),
+         ..
+      }) = after.first()
+         && let Some((_, more)) = mask_of(&decode_head(ix.image, ix.isa, miss, proc.end, 2), index)
+         && more >> bound <= 1
       {
-         continue;
+         mask |= more;
       }
-      // The first instruction past the `bt` and its branch, and past the
-      // reload of the window's state from the frame that build 2383 puts there.
-      let Some(check) = near[bt + 1..]
+      // The first instruction past the branch and past the reload of the
+      // window's state from the frame that build 2383 puts there.
+      let inline = after
          .iter()
          .find(|step| {
             !matches!(step.op, Op::Branch(_))
                && !matches!(step.op, Op::Load { base, .. } if base == 4 || base == 5)
          })
-         .and_then(|step| decode(step.at))
-      else {
+         .and_then(|step| Some((proc, step.at, field_compare(ix, step)?.2)));
+      let Some((holder, compare, validation)) = inline.or_else(|| handler_check(ix, after)) else {
          continue;
       };
-      let base = check.memory_base();
-      if check.mnemonic() == Mnemonic::Cmp
-         && check.op_count() == 2
-         && check.op0_kind() == OpKind::Register
-         && gpr(check.op0_register()).is_some()
-         && check.op1_kind() == OpKind::Memory
-         && check.memory_size().size() == 8
-         && check.memory_index() == Register::None
-         && gpr(base).is_some()
-         && !matches!(base, Register::RSP | Register::RBP)
-      {
-         found.push(usize::try_from(check.memory_displacement64()).unwrap_or(usize::MAX));
+      if let Some(message) = forced_case(ix, &holder, compare, bound, mask) {
+         found.push(ForceUpdate {
+            message,
+            validation,
+         });
       }
    }
-   validation_offset(&found)
+   checked(&found)
 }
 
-fn validation_offset(found: &[usize]) -> Found<usize> {
-   let offset = crate::one("GPUI window validation check", found)?;
-   if !(0x400..=0x4000).contains(&offset) {
+/// The compare in the handler 2.0.101989 calls after the `bt`, as
+/// `cmp wparam, [this + disp32]`, its offset counted from the window state
+/// the procedure added to before the call.
+fn handler_check<'ix>(ix: &'ix Index<'_>, after: &[Step]) -> Option<(Func<'ix>, usize, usize)> {
+   // The handler's prologue before its compare.
+   const PROLOGUE: usize = 16;
+   let (this, wparam) = (ix.isa.arg(0)?, ix.isa.arg(3)?);
+   let call = after
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(_)))?;
+   let Op::Call(handler) = after[call].op else {
+      return None;
+   };
+   let moved = after[..call]
+      .iter()
+      .rev()
+      .find(|step| step.writes & 1 << this != 0)
+      .map_or(Some(0), |step| {
+         match step.op {
+            Op::Offset { reg, offset, .. } if reg == this => usize::try_from(offset).ok(),
+            _ => None,
+         }
+      })?;
+   let handler = ix.function(handler).filter(|func| func.start == handler)?;
+   let head = decode_head(ix.image, ix.isa, handler.start, handler.end, PROLOGUE);
+   let cmp = head
+      .iter()
+      .position(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Cmp)))?;
+   let (reg, base, offset) = field_compare(ix, &head[cmp])?;
+   (reg == wparam && base == this && head[..cmp].iter().all(|step| step.writes & 1 << this == 0))
+      .then_some((handler, head[cmp].at, moved + offset))
+}
+
+/// `cmp reg, [base + disp32]` at `step`, 8 bytes off a pointer rather than the
+/// frame, as its two registers and displacement.
+fn field_compare(ix: &Index<'_>, step: &Step) -> Option<(Reg, Reg, usize)> {
+   use iced_x86::{
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+   let check = x86_insn(ix, step).filter(|insn| !insn.is_invalid())?;
+   let base = check.memory_base();
+   if check.mnemonic() != Mnemonic::Cmp
+      || check.op_count() != 2
+      || check.op0_kind() != OpKind::Register
+      || check.op1_kind() != OpKind::Memory
+      || check.memory_size().size() != 8
+      || check.memory_index() != Register::None
+      || matches!(base, Register::RSP | Register::RBP)
+   {
+      return None;
+   }
+   Some((
+      gpr(check.op0_register())?,
+      gpr(base)?,
+      usize::try_from(check.memory_displacement64()).ok()?,
+   ))
+}
+
+/// The one message `mask` lets through whose case, in the first jump table in
+/// `holder` past `compare`, forces a redraw. Windows x86-64 tables hold each
+/// case's offset from the table as an `i32`.
+fn forced_case(
+   ix: &Index<'_>,
+   holder: &Func<'_>,
+   compare: usize,
+   bound: u64,
+   mask: u64,
+) -> Option<u32> {
+   let steps = holder.steps();
+   let steps = &steps[steps.iter().position(|step| step.at > compare)?..];
+   let table = steps.iter().enumerate().find_map(|(at, step)| {
+      let Op::Addr { reg, target } = step.op else {
+         return None;
+      };
+      steps[at + 1..]
+         .iter()
+         .take(3)
+         .any(|step| {
+            matches!(step.op, Op::LoadIndexed { base, scale: 4, size: 4, .. } if base == reg)
+         })
+         .then_some(target)
+   })?;
+   let mut forced = Vec::new();
+   for case in (0..=bound).filter(|case| mask >> case & 1 != 0) {
+      let entry = table + 4 * usize::try_from(case).ok()?;
+      let offset = i32::from_le_bytes(ix.image.read(entry, 4)?.try_into().ok()?);
+      let target = table.checked_add_signed(isize::try_from(offset).ok()?)?;
+      if !(holder.start..holder.end).contains(&target) {
+         return None;
+      }
+      if forces(ix, target, holder.end) {
+         forced.push(case);
+      }
+   }
+   match forced[..] {
+      [case] => u32::try_from(0x401 + case).ok(),
+      _ => None,
+   }
+}
+
+/// Whether the code at `case` starts by calling a function with 1 in its
+/// third argument, as `draw_window(handle, force: true)`, before any branch.
+fn forces(ix: &Index<'_>, case: usize, end: usize) -> bool {
+   const HEAD: usize = 8;
+   let Some(arg) = ix.isa.arg(2) else {
+      return false;
+   };
+   let head = decode_head(ix.image, ix.isa, case, end, HEAD);
+   let Some(call) = head
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(_) | Op::Branch(_) | Op::Jump(_) | Op::Ret))
+   else {
+      return false;
+   };
+   matches!(head[call].op, Op::Call(_))
+      && head[..call]
+         .iter()
+         .rev()
+         .find(|step| step.writes & 1 << arg != 0)
+         .is_some_and(|step| {
+            step.op
+               == (Op::Imm {
+                  reg:   arg,
+                  value: 1,
+               })
+         })
+}
+
+fn checked(found: &[ForceUpdate]) -> Found<ForceUpdate> {
+   let found = crate::one("GPUI window validation check", found)?;
+   if !(0x400..=0x4000).contains(&found.validation) {
       return Err(format!(
-         "GPUI window validation offset out of range ({offset:#x})"
+         "GPUI window validation offset out of range ({:#x})",
+         found.validation
       ));
    }
-   Ok(offset)
+   Ok(found)
 }
 
-/// [`window_validation`] on Windows arm64: `sub index, msg, #0x401`, the
-/// bound, `lsl bit, #1, index` tested against the mask, then `ldr field,
-/// [rc, #offset]` and `cmp wparam, field`.
-fn window_validation_arm64(ix: &Index<'_>) -> Found<usize> {
-   const FORCE_UPDATE: u64 = 0x405 - 0x401;
+/// [`force_update`] on Windows arm64: `sub index, msg, #0x401`, the bound,
+/// `lsl bit, #1, index` tested against the mask, then `ldr field, [rc,
+/// #offset]` and `cmp wparam, field`. The messages' cases follow as a chain of
+/// `cmp msg, #message` and conditional branches.
+fn force_update_arm64(ix: &Index<'_>) -> Found<ForceUpdate> {
    const REACH: usize = 10;
-   let steps = window_proc(ix)?.steps();
+   let proc = window_proc(ix)?;
+   let steps = proc.steps();
    let mut found = Vec::new();
    for (at, step) in steps.iter().enumerate() {
       let Native::Arm64(Insn::Other(word)) = step.native else {
@@ -648,12 +1011,13 @@ fn window_validation_arm64(ix: &Index<'_>) -> Found<usize> {
          continue;
       }
       let index = (word & 0x1F) as Reg;
+      let msg = ((word >> 5) & 0x1F) as Reg;
       let near = &steps[at + 1..steps.len().min(at + 1 + REACH)];
-      let bounded = near.iter().any(|step| {
-         matches!(
-            step.op,
-            Op::Cmp { reg, value } if reg == index && (FORCE_UPDATE..64).contains(&value)
-         )
+      let bound = near.iter().find_map(|step| {
+         match step.op {
+            Op::Cmp { reg, value } if reg == index && value < 64 => Some(value),
+            _ => None,
+         }
       });
       // `lslv` of one by the index, or `lsrv` of the mask by it.
       let Some(shift) = near.iter().position(|step| {
@@ -684,14 +1048,42 @@ fn window_validation_arm64(ix: &Index<'_>) -> Found<usize> {
             })
             .then_some((base, offset))
       });
-      if let (true, Some((base, offset))) = (bounded, check)
-         && base != 31
-         && base != 29
+      let (Some(bound), Some((base, offset))) = (bound, check) else {
+         continue;
+      };
+      if base == 31 || base == 29 {
+         continue;
+      }
+      let mut forced = steps[at..]
+         .windows(2)
+         .filter_map(|pair| {
+            let Op::Cmp { reg, value } = pair[0].op else {
+               return None;
+            };
+            let Native::Arm64(Insn::BCond { cond, target }) = pair[1].native else {
+               return None;
+            };
+            let case = match cond {
+               0 => target,
+               1 => pair[1].at + 4,
+               _ => return None,
+            };
+            (reg == msg && (0x401..=0x401 + bound).contains(&value) && forces(ix, case, proc.end))
+               .then_some(value)
+         })
+         .collect::<Vec<u64>>();
+      forced.sort_unstable();
+      forced.dedup();
+      if let [message] = forced[..]
+         && let (Ok(message), Ok(validation)) = (u32::try_from(message), usize::try_from(offset))
       {
-         found.push(usize::try_from(offset).unwrap_or(usize::MAX));
+         found.push(ForceUpdate {
+            message,
+            validation,
+         });
       }
    }
-   validation_offset(&found)
+   checked(&found)
 }
 
 /// The window procedure in GPUI's `WNDCLASSW { lpfnWndProc, ..,
@@ -752,7 +1144,7 @@ fn window_proc<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
 /// `PlatformInput::KeyDown` as each platform's synthetic keystroke builds it:
 /// its tag, `keystroke.key` and `keystroke.key_char` as `(cap, ptr, len)`,
 /// the modifier bytes, and `is_held`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeyDown {
    pub tag:      u32,
    pub key:      usize,
@@ -766,12 +1158,55 @@ pub struct KeyDown {
 
 /// The translated keyboard dispatcher, its owned `PlatformInput` destructor,
 /// and the key-down layout the locators matched.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeystrokeDispatch {
    pub dispatch:   usize,
    pub drop_event: usize,
    pub key_down:   KeyDown,
 }
+
+/// The mouse variants of `PlatformInput`, as the dispatcher reads them.
+///
+/// `PlatformInput` keeps its tag in the first `u32` (a key-down is 7), so a
+/// variant's fields sit at the same offsets on every 64-bit target. Measured
+/// on build 2498 (0.1.0.2498) from `Window::dispatch_event`, which copies each
+/// variant's position into the window's mouse position.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerInput {
+   /// `MouseDown` and `MouseUp`: `position` then the `MouseButton` byte.
+   pub down:            u32,
+   pub up:              u32,
+   pub press_position:  usize,
+   pub button:          usize,
+   /// `MouseMove`: `position`.
+   pub moved:           u32,
+   pub move_position:   usize,
+   /// `Scroll`: `delta: ScrollDelta` (a `u32` tag, 0 for pixels, then `x` and
+   /// `y`), `position`, the five modifier bytes, `source` and `touch_phase`.
+   pub scroll:          u32,
+   pub delta:           usize,
+   pub scroll_position: usize,
+   pub source:          usize,
+   pub touch_phase:     usize,
+   /// `MouseButton::Middle`, past the two `Navigate` niches, `Left` and
+   /// `Right`.
+   pub middle:          u8,
+}
+
+pub const POINTER_INPUT: PointerInput = PointerInput {
+   down:            10,
+   up:              11,
+   press_position:  0x08,
+   button:          0x18,
+   moved:           13,
+   move_position:   0x04,
+   scroll:          15,
+   delta:           0x04,
+   scroll_position: 0x10,
+   source:          0x1D,
+   touch_phase:     0x1E,
+   middle:          4,
+};
 
 pub fn keystroke_dispatch(ix: &Index<'_>) -> Found<KeystrokeDispatch> {
    let (dispatch, drop_event) = match (ix.isa, ix.image.format) {
@@ -902,57 +1337,112 @@ fn macos_keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
    let mut found = Vec::new();
    for text in ix.text(arena) {
       for caller in ix.loaders(text..text + 1).iter() {
-         let Some(code) = ix.image.read(caller.start, caller.size()) else {
-            continue;
-         };
-         for (site, dispatch) in caller.calls_at() {
-            let Some(offset) = site.checked_sub(caller.start) else { continue };
-            let constructs_key = if arm64 {
-               macos_arm64_key_input(code, offset)
-            } else {
-               macos_x64_key_input(code, offset)
-            };
-            if !constructs_key {
+         let calls = if arm64 {
+            macos_arm64_key_calls(ix, caller)
+         } else {
+            let Some(code) = ix.image.read(caller.start, caller.size()) else {
                continue;
-            }
+            };
+            caller
+               .calls_at()
+               .into_iter()
+               .filter_map(|(site, target)| {
+                  macos_x64_key_input(code, site.checked_sub(caller.start)?).then_some(target)
+               })
+               .collect()
+         };
+         for dispatch in calls {
             let Ok(dispatch) = ix.func(dispatch) else { continue };
             for drop_event in dispatch.calls() {
-               let signature: &[u8] = if arm64 {
-                  // ldr w8,[x0]; sub w9,w8,#7; mov w10,#13; cmp w8,#6
-                  &[0x08, 0x00, 0x40, 0xB9, 0x09, 0x1D, 0x00, 0x51, 0xAA, 0x01, 0x80, 0x52,
-                    0x1F, 0x19, 0x00, 0x71]
+               let drops_input = if arm64 {
+                  macos_arm64_drop(ix, drop_event)
                } else {
                   // push rbp; mov rbp,rsp; mov eax,[rdi]; mov edx,eax; sub edx,7
-                  &[0x55, 0x48, 0x89, 0xE5, 0x8B, 0x07, 0x89, 0xC2, 0x83, 0xEA, 7]
+                  let head = [0x55, 0x48, 0x89, 0xE5, 0x8B, 0x07, 0x89, 0xC2, 0x83, 0xEA, 7];
+                  ix.image.read(drop_event, head.len()) == Some(&head)
                };
-               if ix.image.read(drop_event, signature.len()) == Some(signature) {
+               if drops_input {
                   found.push((dispatch.start, drop_event));
                }
             }
          }
       }
    }
-   found.sort_unstable();
-   found.dedup();
-   match found.as_slice() {
-      [found] => Ok(*found),
-      _ => Err(format!("macOS key dispatch matched {} times", found.len())),
-   }
+   crate::only(found, "macOS key dispatch")
 }
 
-fn macos_arm64_key_input(code: &[u8], call: usize) -> bool {
-   // The event starts at fp-0xf0. The two string stores land at +8 and +32,
-   // modifiers at +56, and the repeat and IME flags at +64.
-   const WORDS: [u32; 15] = [
-      0xB814_83A9, 0x3940_F3E9, 0x3814_C3A9, 0x3DC0_2EE0, 0x3C80_82C0,
-      0xF940_93E9, 0x3DC0_1BE0, 0x3C82_82C0, 0xA932_A3A9, 0x7815_03BF,
-      0x5280_00E8, 0xB811_03A8, 0xD103_C3A1, 0xAA14_03E0, 0xAA15_03E2,
-   ];
-   call.checked_sub(WORDS.len() * 4)
-      .and_then(|start| code.get(start..call))
-      .is_some_and(|bytes| {
-         bytes.as_chunks::<4>().0.iter().zip(WORDS).all(|(bytes, word)| *bytes == word.to_le_bytes())
-      })
+/// The synthetic key-down forwards Window and App and constructs the input on
+/// its stack. Follow the event pointer in x1 as the compiler moves the frame
+/// and chooses different registers for the strings.
+fn macos_arm64_key_calls(ix: &Index<'_>, caller: &Func<'_>) -> Vec<usize> {
+   let steps = seeded_steps(ix, caller.steps(), &[(0, 0), (2, 1)]);
+   let regs = regs_of(ix, &steps);
+   let mut calls = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      let Op::Call(target) = step.op else { continue };
+      let [Val::Stack(ARG), Val::Stack(event), Val::Stack(app), ..] = regs[at] else {
+         continue;
+      };
+      if app != ARG + 1 || !matches!(regs[at][31], Val::Stack(sp) if (sp..=-66).contains(&event)) {
+         continue;
+      }
+      let mut stores = steps[..at]
+         .iter()
+         .zip(&regs)
+         .rev()
+         .take_while(|(step, _)| {
+            !flow::calls(step) && !matches!(step.op, Op::Branch(_) | Op::Jump(_) | Op::Ret)
+         })
+         .filter_map(|(step, regs)| {
+            let (base, offset, size, value) = match step.op {
+               Op::Store { base, offset, size, value } => {
+                  let imm = if ix.isa.is_zero(value) { Some(0) } else { flow::imm_of(value, regs) };
+                  (base, offset, size, imm)
+               },
+               Op::StorePair { base, offset, size: 8, .. }
+               | Op::VecStore { base, offset, size: 16, .. } => (base, offset, 16, None),
+               _ => return None,
+            };
+            let Val::Stack(slot) = regs[usize::from(base)] else {
+               return None;
+            };
+            let field = slot + offset - event;
+            (0..66).contains(&field).then_some((field, size, value))
+         })
+         .collect::<Vec<_>>();
+      stores.sort_unstable();
+      // Tag, two strings, modifiers and cleared repeat and IME flags.
+      if matches!(stores.as_slice(), [
+         (0, 4, Some(7)),
+         (8, 16, _), (24, 16, _), (40, 16, _),
+         (56, 4, _), (60, 1, _),
+         (64, 2, Some(0))
+      ]) {
+         calls.push(target);
+      }
+   }
+   calls
+}
+
+/// The input destructor branches on the key-down/up pair. Some builds save
+/// their registers before reading the tag. Keep the entry as the callable.
+fn macos_arm64_drop(ix: &Index<'_>, entry: usize) -> bool {
+   let Ok(func) = ix.func(entry) else {
+      return false;
+   };
+   let head = func.head(8);
+   let mut body = head.iter().map(|step| step.op).skip_while(|op| {
+      matches!(op, Op::StorePair { base: 31, .. } | Op::Offset { reg: 29, base: 31, .. })
+   });
+   matches!(std::array::from_fn(|_| body.next().unwrap_or(Op::Other)), [
+      Op::Load { base: 0, offset: 0, size: 4, reg },
+      Op::Offset { reg: delta, base, offset: -7 },
+      Op::Imm { reg: other, value: 13 },
+      Op::Cmp { reg: tested, value: 6 },
+      Op::Select {
+         cond: crate::index::op::Cond::Hi, if_true, if_false, increment: false, size: 4, ..
+      },
+   ] if reg == base && reg == tested && if_true == delta && if_false == other)
 }
 
 fn macos_x64_key_input(code: &[u8], call: usize) -> bool {
@@ -988,13 +1478,47 @@ pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
    let calls = frame.calls();
    let (current_view, entity_stack_ptr, entity_stack_len) = current_view_in(ix, &calls)?;
    let composer_window = composer_window(ix, current_view)?;
+   let (_, _, notify) = scheduled_notify(ix, calls)?;
+   Ok(ViewNotify {
+      notify,
+      entity_stack_ptr,
+      entity_stack_len,
+      composer_window,
+   })
+}
+
+/// `Window::on_next_frame` as `request_animation_frame` calls it, with the
+/// closure it queues. GPUI runs queued closures before it draws the frame,
+/// with the window and app it hands input to.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct NextFrame {
+   /// `fn(&Window, generation: u32, idx: u32)`: queues a closure that
+   /// notifies the entity, and wakes the window for another frame.
+   pub schedule:  usize,
+   /// The closure's `call_once(*mut {generation, idx, _}, &mut Window, &mut
+   /// App)`, which calls `App::notify` with the captured entity.
+   pub call_once: usize,
+}
+
+pub fn next_frame(ix: &Index<'_>) -> Found<NextFrame> {
+   let frame = ix.func(super::modal::animation_frame(ix)?)?;
+   let (schedule, call_once, _) = scheduled_notify(ix, frame.calls())?;
+   Ok(NextFrame {
+      schedule,
+      call_once,
+   })
+}
+
+/// The next-frame scheduler among `calls`, its closure's `call_once`, and the
+/// `App::notify` that calls.
+fn scheduled_notify(ix: &Index<'_>, calls: Vec<usize>) -> Found<(usize, usize, usize)> {
    let scheduler = unique(
       calls
          .into_iter()
          .filter(|&callee| super::modal::notifies(ix, callee)),
       "next-frame notification scheduler",
    )?;
-   let notify = unique(
+   let (call_once, notify) = unique(
       ix.func(scheduler)?.loads().into_iter().filter_map(|table| {
          // Rust's FnOnce vtable starts with drop, size, alignment and call_once.
          if ix.image.read_usize(table.checked_add(8)?)? != 12
@@ -1002,16 +1526,12 @@ pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
          {
             return None;
          }
-         closure_notify(ix, ix.image.read_usize(table.checked_add(24)?)?)
+         let call_once = ix.image.read_usize(table.checked_add(24)?)?;
+         Some((call_once, closure_notify(ix, call_once)?))
       }),
       "next-frame FnOnce App::notify",
    )?;
-   Ok(ViewNotify {
-      notify,
-      entity_stack_ptr,
-      entity_stack_len,
-      composer_window,
-   })
+   Ok((scheduler, call_once, notify))
 }
 
 pub(super) fn current_view(ix: &Index<'_>) -> Found<usize> {
@@ -1127,6 +1647,60 @@ pub(super) fn argument_spill(
       }
    });
    found
+}
+
+/// A register the callee keeps that holds an incoming register's value at the
+/// call site, for a render that never spills it.
+pub(super) fn argument_kept(
+   ix: &Index<'_>,
+   steps: &[Step],
+   at: usize,
+   incoming: Reg,
+) -> Option<Reg> {
+   let kept = !ix.isa.caller_saved() & !(1 << ix.isa.sp());
+   let mut found = None;
+   trace(ix, steps.get(..=at)?, |step, regs| {
+      if step.at == steps[at].at {
+         found = (0..16).find(|&reg| kept & 1 << reg != 0 && regs.get(reg) == Expr::Arg(incoming));
+      }
+   });
+   found
+}
+
+/// Where a render keeps its Window at the call `at`, off `frame`: the argument
+/// slot before the Context whose App one of its first calls takes, spilled
+/// from its register or still where the caller passed it.
+pub(super) fn window_slot(ix: &Index<'_>, steps: &[Step], at: usize, frame: Reg) -> Option<usize> {
+   let early = steps.get(at.min(63))?.at;
+   let mut context = None;
+   let mut base = None;
+   trace(ix, steps.get(..=at)?, |step, regs| {
+      if context.is_none() && step.at <= early && flow::calls(step) {
+         context = (1..7).find(|&slot| {
+            slot_expr(ix.isa, slot).is_some_and(|cx| {
+               let app = cx.field(0, 8);
+               (0..4)
+                  .filter_map(|n| ix.isa.arg(n))
+                  .any(|reg| regs.get(reg) == app)
+            })
+         });
+      }
+      if step.at == steps[at].at
+         && let Expr::Stack(at) = regs.get(frame)
+      {
+         base = Some(at);
+      }
+   });
+   match slot_expr(ix.isa, context? - 1)? {
+      Expr::Arg(incoming) => argument_spill(ix, steps, at, frame, incoming),
+      Expr::Field(passed, 0, 8) => {
+         let Expr::Stack(passed) = *passed else {
+            return None;
+         };
+         usize::try_from(passed - base?).ok()
+      },
+      _ => None,
+   }
 }
 
 fn view_stack(ix: &Index<'_>, func: usize) -> Option<(usize, usize)> {
@@ -2160,4 +2734,42 @@ fn passes_first(ix: &Index<'_>, func: &Func<'_>, callee: usize, arg: Reg) -> boo
       matched |= step.op == Op::Call(callee) && holds(arg);
    });
    matched
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::index::test_image::{BASE, arm64};
+
+   #[test]
+   fn key_input_is_relative_to_the_dispatched_event() {
+      let calls = |code: &[u32]| {
+         arm64(code, |ix| {
+            macos_arm64_key_calls(ix, &ix.func(BASE).unwrap())
+         })
+      };
+      // Reserve 80 bytes, then write modifiers, strings, flags and the tag at x1.
+      let mut code = [
+         0xD101_43FF, 0x9100_03E1, // reserve stack and pass event
+         0xB900_3829, 0x3900_F029, // modifiers
+         0x3C80_8020, 0x3C82_8020, 0xA901_A029, // two strings
+         0x7900_803F, 0x5280_00E8, 0xB900_0028, // flags and key-down tag
+         0x9400_0010, 0xD65F_03C0, // dispatch, ret
+      ];
+      assert_eq!(calls(&code), [BASE + 10 * 4 + 0x40]);
+      code[8] = 0x5280_0108; // Key up instead of key down.
+      assert_eq!(calls(&code), []);
+   }
+
+   #[test]
+   fn input_drop_may_save_its_frame_before_reading_the_tag() {
+      let code = [
+         0xA9BE_4FF4, 0xA901_7BFD, 0x9100_43FD, // save frame
+         0xB940_0008, 0x5100_1D09, 0x5280_01AA, // load tag and prepare cases
+         0x7100_191F, 0x1A8A_8129, 0xD65F_03C0, // compare, select, ret
+      ];
+      for entry in [&code[..], &code[3..]] {
+         assert!(arm64(entry, |ix| macos_arm64_drop(ix, BASE)));
+      }
+   }
 }

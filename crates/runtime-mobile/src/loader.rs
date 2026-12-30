@@ -36,6 +36,8 @@ const UPDATE_APK: &str = "phoenix-update.apk";
 /// Where a Discord update waits, apart from the loader's so neither updater
 /// overwrites what the other handed to the installer.
 pub const DISCORD_UPDATE_APK: &str = "discord-update.apk";
+/// Where the APK with another launcher icon waits, apart for the same reason.
+pub const ICON_UPDATE_APK: &str = "icon-update.apk";
 
 /// Named as `loader_crcs` lists it, without the `plugins/` prefix.
 const LOADER_ASSET: &str = if cfg!(target_arch = "x86_64") {
@@ -81,8 +83,10 @@ fn self_update(
    slot: &Slot,
    loader: impl FnOnce() -> Result<patcher::Library, String>,
 ) -> Result<(), String> {
-   if !sunbird_signed() {
-      return Err(format!("Signed with another key, {REPATCH}"));
+   match signer() {
+      Signer::Sunbird => {},
+      Signer::Other => return Err(format!("Signed with another key, {REPATCH}")),
+      Signer::Unknown => return Err(format!("Could not verify the APK's signer, {REPATCH}")),
    }
    slot.step("Downloading loader...");
    let _ = crate::picker::toast("Downloading Sunbird update...");
@@ -120,22 +124,34 @@ pub fn download() -> Result<patcher::Library, String> {
    library(bytes)
 }
 
-/// Whether the installed APK is signed with Sunbird's key. Android refuses an
-/// update signed with another key than the installed one, and Morphe Manager
-/// signs with the user's own.
-pub fn sunbird_signed() -> bool {
-   static SIGNED: OnceLock<bool> = OnceLock::new();
-   *SIGNED.get_or_init(|| {
+/// Who signed the installed APK. Android refuses an update signed with another
+/// key than the installed one, and Morphe Manager signs with the user's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signer {
+   Sunbird,
+   Other,
+   Unknown,
+}
+
+/// Inspects the installed APK's signing block once for the process lifetime,
+/// failing closed to [`Signer::Unknown`] on read errors.
+pub fn signer() -> Signer {
+   static SIGNER: OnceLock<Signer> = OnceLock::new();
+   *SIGNER.get_or_init(|| {
       let signed = crate::host::base_apk()
          .map_err(|err| err.to_string())
          .and_then(|base| {
             let map = crate::host::Map::open(&base).map_err(|err| format!("{base}: {err}"))?;
             patcher::signed_by_sunbird(map.bytes()).map_err(|err| err.to_string())
          });
-      signed.unwrap_or_else(|err| {
-         log::warn!("reading the APK's signer: {err}");
-         true
-      })
+      match signed {
+         Ok(true) => Signer::Sunbird,
+         Ok(false) => Signer::Other,
+         Err(err) => {
+            log::warn!("reading the APK's signer: {err}");
+            Signer::Unknown
+         },
+      }
    })
 }
 
@@ -154,7 +170,7 @@ pub fn update_path(name: &str) -> Result<PathBuf, String> {
 }
 
 /// Whether the app runs from split APKs, which sit next to `base`.
-fn installed_from_splits(base: &str) -> bool {
+pub fn installed_from_splits(base: &str) -> bool {
    Path::new(base)
       .parent()
       .and_then(|dir| fs::read_dir(dir).ok())
@@ -192,7 +208,7 @@ pub fn write_apk(apk: &patcher::Apk<'_>, path: &Path) -> Result<(), String> {
 pub fn forget_update(files: &Path) {
    let real = crate::install::files_dir().filter(|real| real != files);
    for dir in [Some(files), real.as_deref()].into_iter().flatten() {
-      for name in [UPDATE_APK, DISCORD_UPDATE_APK] {
+      for name in [UPDATE_APK, DISCORD_UPDATE_APK, ICON_UPDATE_APK] {
          let _ = fs::remove_file(dir.join(name));
       }
    }

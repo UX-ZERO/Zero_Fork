@@ -153,16 +153,18 @@ struct SilentTyping;
    settings: Options,
    grants: [discord_write],
    description: "Prevents Discord from sending typing indicators",
-   version: "1.3.0",
+   version: "1.3.2",
    author: "mantikafasi, TANK-49",
 )]
 impl Plugin for SilentTyping {
    async fn init() -> Result<(), String> {
       let options = Options::load();
-      ON.set(options.enabled);
+      // The chat bar button saves here and cannot change the setting.
+      let on = storage::get(KEY).map_or(options.enabled, |saved| saved == "true");
+      ON.set(on);
 
       if options.show_button {
-         mount_button(options.enabled)?;
+         mount_button(on)?;
       }
 
       TYPING.set(Some(intercept_requests(0, &Route {
@@ -184,8 +186,10 @@ impl Plugin for SilentTyping {
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
-      set(options.enabled);
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if matches!(key, OptionsKey::Enabled) {
+         set(options.enabled);
+      }
 
       let shown = BUTTON.with_borrow(|button| button.is_some());
       if options.show_button && !shown {

@@ -41,6 +41,10 @@ use crate::{
       Handler,
       Outcome,
       Place,
+      menu::{
+         self,
+         Answer,
+      },
       wasm::uri,
       worker::{
          Job,
@@ -60,6 +64,7 @@ const ACCENT: i64 = 0xFF58_65F2;
 const DANGER: i64 = 0xFFDA_373C;
 const FILL: i64 = 0xFF4E_5058;
 const LINE: i64 = 0x33F6_F6F7;
+const PICKED: i64 = 0x3397_979F;
 
 /// Phone page ids for wasm pages, clear of the ones JS pages count up from.
 const FIRST_PAGE: u32 = 1 << 31;
@@ -204,15 +209,20 @@ fn label(text: &str, size: f64, weight: i32, color: i64) -> Draft {
    )
 }
 
-/// A label inside something pressable, which a selectable text would take
-/// the press from.
+/// A label that stays as it is under a press.
 fn caption(text: &str, size: f64, weight: i32, color: i64) -> Draft {
    let mut caption = label(text, size, weight, color);
    caption.set(Prop::SELECTABLE, None);
    caption
 }
 
+/// `draft` sending `press`, which a selectable text in it would take.
 fn pressable(mut draft: Draft, label: &str, press: Handler) -> Draft {
+   fn unselectable(draft: &mut Draft) {
+      draft.set(Prop::SELECTABLE, None);
+      draft.kids.iter_mut().for_each(unselectable);
+   }
+   unselectable(&mut draft);
    draft.set(Prop::ROLE, Some(str("button")));
    draft.set(Prop::ACCESSIBILITY_LABEL, Some(str(label)));
    draft.set(Prop::ON, Some(Value::Arr(vec![str("press")])));
@@ -224,14 +234,17 @@ fn pressable(mut draft: Draft, label: &str, press: Handler) -> Draft {
 /// scrolls under.
 const UNDER_FOOTER: f32 = 48.0;
 
-/// A control: picks as settings rows with a check on the pick, and a
-/// checkbox as one row checked while it is. Phoenix has no settings row like
-/// the others, so the runtime refuses them on phones before a page can hold
-/// one.
+/// A control: a select as one row with its pick, a radio's entries as rows
+/// with a check on the pick, and a checkbox as one row checked while it is.
+/// Phoenix has no settings row like the others, so the runtime refuses them on
+/// phones before a page can hold one.
 fn control(page: u32, node: &PageNode) -> Draft {
    match &node.kind {
-      PageKind::Select { entries, selected } | PageKind::Radio { entries, selected } => {
+      PageKind::Select { entries, selected } => {
          select(page, node.key, entries, selected.as_deref())
+      },
+      PageKind::Radio { entries, selected } => {
+         radio(page, node.key, entries, selected.as_deref())
       },
       PageKind::Checkbox { label, checked } => {
          group(std::iter::once(check_row(label, *checked, Handler::Tree {
@@ -297,7 +310,11 @@ pub fn draft(page: u32, node: &PageNode) -> Draft {
                (prop!("gap"), Value::F64(f64::from(gap.px()))),
                (prop!("align"), str(align(*at))),
             ],
-            kids(),
+            if *wrap {
+               kids()
+            } else {
+               side_by_side(page, node)
+            },
          )
       },
       PageKind::Column { gap, align: at } => {
@@ -317,6 +334,13 @@ pub fn draft(page: u32, node: &PageNode) -> Draft {
          columns,
       } => scroll(page, node, *max_height, *columns),
       PageKind::Text { text, style, color } => styled(text, *style, *color),
+      PageKind::Button {
+         label: text,
+         icon: None,
+         style: ButtonStyle::Ghost,
+         active,
+         disabled,
+      } => list_row(page, node, text, *active, *disabled),
       PageKind::Button {
          label: text,
          icon,
@@ -341,24 +365,7 @@ pub fn draft(page: u32, node: &PageNode) -> Draft {
             Vec::new(),
          )
       },
-      PageKind::Icon(icon) => {
-         let Some(uri) = uri(Some(icon)) else {
-            return view(ViewKind::View, Vec::new(), Vec::new());
-         };
-         let mut image = view(
-            ViewKind::Image,
-            vec![
-               (prop!("uri"), str(&uri)),
-               (prop!("width"), Value::F64(20.0)),
-               (prop!("height"), Value::F64(20.0)),
-            ],
-            Vec::new(),
-         );
-         if !matches!(icon, IconSpec::Url(_)) {
-            image.set(Prop::TINT, Some(Value::I64(MUTED)));
-         }
-         image
-      },
+      PageKind::Icon(icon) => glyph(icon),
       PageKind::Toggle { label: text, on } => toggle(page, node.key, text, *on),
       PageKind::Divider => {
          view(
@@ -384,9 +391,66 @@ fn template(node: &phoenix_ui_mobile::Node) -> Draft {
    draft
 }
 
-/// The entries as rows of Phoenix's settings with a check on the pick, the
-/// way plugin select settings draw a select.
+/// The pick as one row of Phoenix's settings, which opens a sheet with all the
+/// entries: there can be as many as the servers one is in.
 fn select(page: u32, key: u32, entries: &[SelectEntry], selected: Option<&str>) -> Draft {
+   let label = entries
+      .iter()
+      .find(|entry| selected == Some(entry.value.as_str()))
+      .map_or("Select", |entry| entry.label.as_str());
+   // `root > row > [icon, label, chevron wrap > chevron]`
+   let mut row = template(&templates().button_row);
+   row.props.retain(|(prop, _)| !is_radius(*prop));
+   if let Some(inner) = row.kids.first_mut()
+      && inner.kids.len() == 3
+   {
+      inner.kids.remove(0);
+      inner.kids[0].set(Prop::TEXT, Some(str(label)));
+      if entries.is_empty() {
+         inner.kids.pop();
+      }
+   }
+   row.set(Prop::ACCESSIBILITY_ID, None);
+   let row = if entries.is_empty() {
+      row.set(Prop::ON, None);
+      row.set(Prop::ROLE, None);
+      row.set(Prop::ACCESSIBILITY_LABEL, Some(str(label)));
+      row
+   } else {
+      pressable(row, label, Handler::TreeSelect {
+         page,
+         key,
+         entries: entries.to_vec(),
+         selected: selected.map(str::to_owned),
+      })
+   };
+   group(std::iter::once(row))
+}
+
+/// Opens the sheet with a select's `entries`, a check on the pick.
+pub fn open_select(page: u32, key: u32, entries: Vec<SelectEntry>, selected: Option<&str>) {
+   if entries.is_empty() {
+      return;
+   }
+   let items = menu::options(
+      entries
+         .iter()
+         .map(|entry| (entry.label.as_str(), selected == Some(entry.value.as_str()))),
+   );
+   queue(Job::Menu {
+      title: None,
+      body: None,
+      items,
+      answer: Answer::Select {
+         page,
+         key,
+         values: entries.into_iter().map(|entry| entry.value).collect(),
+      },
+   });
+}
+
+/// The entries as rows of Phoenix's settings with a check on the pick.
+fn radio(page: u32, key: u32, entries: &[SelectEntry], selected: Option<&str>) -> Draft {
    group(entries.iter().map(|entry| {
       let on = selected == Some(entry.value.as_str());
       check_row(&entry.label, on, Handler::TreePick {
@@ -491,6 +555,85 @@ fn scroll(page: u32, node: &PageNode, max_height: Option<u32>, columns: u8) -> D
       props.push((prop!("maxHeight"), Value::F64(f64::from(height))));
    }
    view(ViewKind::Scroll, props, vec![content])
+}
+
+/// `icon` in its own colors where it has any, and muted otherwise.
+fn glyph(icon: &IconSpec) -> Draft {
+   let Some(uri) = uri(Some(icon)) else {
+      return view(ViewKind::View, Vec::new(), Vec::new());
+   };
+   let mut image = view(
+      ViewKind::Image,
+      vec![
+         (prop!("uri"), str(&uri)),
+         (prop!("width"), Value::F64(20.0)),
+         (prop!("height"), Value::F64(20.0)),
+      ],
+      Vec::new(),
+   );
+   let colored = match icon {
+      IconSpec::Mana(_) => false,
+      IconSpec::Svg(svg) => svg.contains("fill=\"#") || svg.contains("stroke=\"#"),
+      IconSpec::Url(_) => true,
+   };
+   if !colored {
+      image.set(Prop::TINT, Some(Value::I64(MUTED)));
+   }
+   image
+}
+
+/// What `node` holds, for a row.
+fn side_by_side(page: u32, node: &PageNode) -> Vec<Draft> {
+   let side = |child: &PageNode| {
+      let mut kid = draft(page, child);
+      match child.kind {
+         // As on Desktop, a column gets the width its siblings leave, where a
+         // filling one would push those after it off the page.
+         PageKind::Column { .. } => {
+            kid.set(prop!("width"), None);
+            kid.set(prop!("flex"), Some(Value::F64(1.0)));
+         },
+         PageKind::Divider => {
+            kid.set(prop!("width"), Some(Value::F64(1.0)));
+            kid.set(prop!("height"), None);
+         },
+         _ => {},
+      }
+      kid
+   };
+   node.children.iter().map(side).collect()
+}
+
+/// A row of a list to pick from, which holds its children or else says `text`,
+/// with Discord's `background-mod-strong` behind the picked one.
+fn list_row(page: u32, node: &PageNode, text: &str, active: bool, disabled: bool) -> Draft {
+   let mut kids = side_by_side(page, node);
+   if kids.is_empty() {
+      kids.push(caption(text, 14.0, 500, if active { TEXT } else { MUTED }));
+   }
+   let mut row = view(
+      ViewKind::View,
+      vec![
+         (prop!("direction"), str("row")),
+         (prop!("align"), str("center")),
+         (prop!("gap"), Value::F64(8.0)),
+         (Prop::PADDING, Value::Rect([8.0, 8.0, 8.0, 8.0])),
+         (prop!("radius"), Value::F64(5.0)),
+      ],
+      kids,
+   );
+   if active {
+      row.set(prop!("background"), Some(Value::I64(PICKED)));
+   }
+   if disabled {
+      row.set(prop!("opacity"), Some(Value::F64(0.5)));
+      return row;
+   }
+   pressable(row, text, Handler::Tree {
+      page,
+      key: node.key,
+      toggle: None,
+   })
 }
 
 fn button(
@@ -622,4 +765,88 @@ fn input(page: u32, key: u32, text: &str, placeholder: &str, multiline: bool) ->
       input.press = Some(Handler::TreeInput { page, key });
    }
    root
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_ui_mobile::get_prop;
+
+   use super::*;
+
+   fn entries() -> Vec<SelectEntry> {
+      ["ro", "en", "es"]
+         .map(|value| {
+            SelectEntry {
+               value: value.to_owned(),
+               label: value.to_uppercase(),
+            }
+         })
+         .to_vec()
+   }
+
+   fn texts(draft: &Draft) -> Vec<String> {
+      let own = draft.props.iter().filter_map(|(prop, value)| {
+         match value {
+            Value::Str(text) if *prop == Prop::TEXT => Some(text.clone()),
+            _ => None,
+         }
+      });
+      own.chain(draft.kids.iter().flat_map(texts)).collect()
+   }
+
+   fn images(draft: &Draft) -> usize {
+      let own = usize::from(get_prop(&draft.props, Prop::URI).is_some());
+      own + draft.kids.iter().map(images).sum::<usize>()
+   }
+
+   #[test]
+   fn a_select_is_one_row_with_its_pick() {
+      let group = select(1, 2, &entries(), Some("en"));
+      assert_eq!(texts(&group), ["EN"]);
+      let [row] = group.kids.as_slice() else {
+         panic!("one row");
+      };
+      assert!(matches!(
+         &row.press,
+         Some(Handler::TreeSelect { page: 1, key: 2, entries, selected })
+            if entries.len() == 3 && selected.as_deref() == Some("en")
+      ));
+   }
+
+   #[test]
+   fn an_empty_select_is_not_pressable() {
+      let full = select(1, 2, &entries(), None);
+      assert!(get_prop(&full.kids[0].props, Prop::ON).is_some());
+      assert!(get_prop(&full.kids[0].props, Prop::ROLE).is_some());
+      assert_eq!(images(&full), 1, "the chevron");
+
+      let group = select(1, 2, &[], None);
+      assert_eq!(texts(&group), ["Select"]);
+      let row = &group.kids[0];
+      assert!(row.press.is_none());
+      assert!(get_prop(&row.props, Prop::ON).is_none());
+      assert!(get_prop(&row.props, Prop::ROLE).is_none());
+      assert!(matches!(
+         get_prop(&row.props, Prop::ACCESSIBILITY_LABEL),
+         Some(Value::Str(label)) if label == "Select"
+      ));
+      assert_eq!(images(&group), 0, "no chevron");
+   }
+
+   #[test]
+   fn a_select_with_no_pick_asks_for_one() {
+      assert_eq!(texts(&select(1, 2, &entries(), None)), ["Select"]);
+   }
+
+   #[test]
+   fn a_radio_lists_its_entries() {
+      assert_eq!(texts(&radio(1, 2, &entries(), Some("en"))), ["RO", "EN", "ES"]);
+   }
+
+   #[test]
+   fn the_sheet_checks_the_pick() {
+      let items = menu::options([("RO", false), ("EN", true)].into_iter());
+      assert!(items[0].icon.is_none());
+      assert_eq!(items[1].icon.as_deref(), Some(ICON_CHECK));
+   }
 }

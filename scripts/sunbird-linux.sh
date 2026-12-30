@@ -25,16 +25,20 @@ data=${XDG_DATA_HOME:-$HOME/.local/share}
 home=$data/sunbird
 terminal_entry=$HOME/.local/bin/sunbird
 # Discord rewrites this entry on every start while it has X-Discord-AppImage.
+# Hidden: desktops match Discord's window to it by name, so it gives the
+# taskbar Discord's icon, where one is installed, while the menu lists
+# Sunbird's own entry.
 entry=$data/applications/com.discord.libdiscord.desktop
-old_entry=$data/applications/sunbird.desktop
+menu_entry=$data/applications/sunbird.desktop
 gate_entry=$data/applications/sunbird-gate-only.desktop
+icon=$data/icons/hicolor/scalable/apps/tools.sunbird.Sunbird.svg
 
 if [ "${1:-}" = --uninstall ]; then
    if [ -L "$terminal_entry" ] && [ "$(readlink "$terminal_entry")" = "$home/sunbird" ]; then
       rm -f "$terminal_entry"
    fi
    # The login entry Sunbird's settings add (`crates/ui-desktop/src/linux.rs`).
-   rm -rf "$home" "$entry" "$old_entry" "$gate_entry" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/sunbird.desktop"
+   rm -rf "$home" "$entry" "$menu_entry" "$gate_entry" "$icon" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/sunbird.desktop"
    echo "Sunbird is uninstalled. Discord itself was not changed."
    exit 0
 fi
@@ -63,7 +67,7 @@ case $channel in
       ;;
 esac
 # A refresh keeps the menu entry starting without the runtime if it did.
-if [ -n "$launcher_only" ] && grep -qs '^Exec=.* --no-runtime' "$entry" "$old_entry"; then
+if [ -n "$launcher_only" ] && grep -qs '^Exec=.* --no-runtime' "$entry" "$menu_entry"; then
    no_runtime=1
 fi
 
@@ -109,8 +113,10 @@ if [ -z "$discord" ]; then
          for root in "${DISCORD_USER_DATA_DIR:-}" "${XDG_CONFIG_HOME:-}" "$HOME/.config"; do
             [ -n "$root" ] || continue
             for channel_dir in discord discordcanary discordptb discorddevelopment; do
+               # Patterns inside $( ) open with a paren: macOS's sh is bash 3.2,
+               # which ends the substitution at a bare one.
                for build in "$root/$channel_dir"/phoenix-[0-9]*.[0-9]*.[0-9]*; do
-                  case ${build##*/phoenix-} in *[!0-9.]* | *.*.*.*) continue ;; esac
+                  case ${build##*/phoenix-} in (*[!0-9.]* | *.*.*.*) continue ;; esac
                   for exe in bin/discord-phoenix bin/DiscordDevelopment \
                      Discord DiscordCanary DiscordPTB DiscordDevelopment; do
                      [ -f "$build/$exe" ] && [ -x "$build/$exe" ] || continue
@@ -328,7 +334,7 @@ case \$discord in
       builds=\${discord%/phoenix-[0-9]*/*}
       rest=\${discord#"\$builds"/phoenix-*/}
       newest=\$(for dir in "\$builds"/phoenix-[0-9]*.[0-9]*.[0-9]*; do
-         case \${dir##*/phoenix-} in *[!0-9.]* | *.*.*.*) continue ;; esac
+         case \${dir##*/phoenix-} in (*[!0-9.]* | *.*.*.*) continue ;; esac
          [ -e "\$dir/\$rest" ] && printf '%s\\n' "\${dir##*/phoenix-}"
       done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
       [ -n "\$newest" ] && discord=\$builds/phoenix-\$newest/\$rest
@@ -519,28 +525,103 @@ if [ -L "$terminal_entry" ] && [ "$(readlink "$terminal_entry")" = "$home/sunbir
 else
    echo "Terminal launcher: $home/sunbird"
 fi
-# The launcher compares this with the site's installer to know when to
-# replace itself. A piped install has no file to hash, so its first start
-# fetches the installer once.
-if [ "${0#*/}" != "$0" ] && [ -f "$0" ]; then
-   gzip -c <"$0" | tail -c8 | od -An -N4 -tu4 | tr -d ' \n' >"$home/installer.crc"
-else
-   rm -f "$home/installer.crc"
-fi
-
 exec_args=
 [ -n "$no_runtime" ] && exec_args=" --no-runtime"
-rm -f "$old_entry"
-cat >"$entry" <<EOF
+# The logo in .github/assets on a filled square, so it shows on light and
+# dark panels. Only the menu needs it, so an unwritable icon folder never
+# stops the entries or the loader download.
+if mkdir -p "${icon%/*}" 2>/dev/null && cat 2>/dev/null >"$icon" <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+  <rect x="4" y="4" width="112" height="112" rx="26" fill="#2b2d31"/>
+  <circle cx="74" cy="36" r="17" fill="#f2b04e"/>
+  <path d="M16 82 C 35 56, 52 56, 63 74 C 74 56, 91 54, 105 66" fill="none" stroke="#f2f2f0" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+EOF
+then
+   :
+else
+   echo "Couldn't write Sunbird's icon to $icon, so the menu shows a generic one." >&2
+fi
+# An image chosen in Sunbird's settings (icon=custom in launcher.conf, drawn
+# beside it as icon-<crc>.png) stays on the entries a refresh rewrites. Each
+# keeps its own icon's name beside it, which is what the settings go back to.
+custom_icon=
+runtime_home=${LIBDISCORD_DATA_DIR:-$data/discord-phoenix}/sunbird
+if [ "$(sed -n 's/^ *icon *= *//p' "$runtime_home/launcher.conf" 2>/dev/null | tail -n 1 | tr -d ' \r')" = custom ]; then
+   for found in "$runtime_home"/icon-*.png; do
+      [ -f "$found" ] && custom_icon=$found
+   done
+fi
+# The icon lines of an entry whose own icon is $1.
+icon_lines() {
+   if [ -n "$custom_icon" ]; then
+      printf 'Icon=%s\nX-Sunbird-Icon=%s\n' "$custom_icon" "$1"
+   else
+      printf 'Icon=%s\n' "$1"
+   fi
+}
+cat >"$menu_entry" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Sunbird
 Comment=Discord with Sunbird
 Exec="$home/sunbird"$exec_args %U
-Icon=com.discord.libdiscord
-StartupWMClass=com.discord.libdiscord
+$(icon_lines tools.sunbird.Sunbird)
 Terminal=false
 Categories=Network;InstantMessaging;
+MimeType=x-scheme-handler/discord;
+EOF
+# The desktop's icon theme, which KDE keeps here too for GTK apps.
+theme=$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null | tr -d "'")
+# Whether an icon named $1 resolves: in pixmaps, in the desktop's theme or one
+# it inherits from, or in hicolor, which all themes fall back to, on any folder
+# of the icon search path. The first index.theme found names a theme's parents.
+has_icon() (
+   icon=$1
+   IFS=:
+   set -- "$HOME/.icons"
+   for share in "$data" ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do
+      set -- "$@" "$share/icons"
+      for found in "$share/pixmaps/$icon".*; do
+         [ -e "$found" ] && return 0
+      done
+   done
+   # Comma lists, as in Inherits=. Each theme is looked at once, since themes
+   # may inherit each other.
+   todo=$theme,hicolor, seen=,,
+   while [ -n "$todo" ]; do
+      name=${todo%%,*} todo=${todo#*,} index=
+      case $seen in (*",$name,"*) continue ;; esac
+      seen=$seen$name,
+      for icons; do
+         for found in "$icons/$name"/*/*/"$icon".*; do
+            [ -e "$found" ] && return 0
+         done
+         [ -n "$index" ] || [ ! -f "$icons/$name/index.theme" ] || index=$icons/$name/index.theme
+      done
+      [ -z "$index" ] || todo=$todo$(sed -n 's/^Inherits *= *//p' "$index" | tr '\n' ,),
+   done
+   return 1
+)
+# Discord's packages carry no icon, so outside an AppImage, which installs
+# com.discord.libdiscord, the theme's discord icon stands in. Adwaita and
+# Breeze have none, and a name nothing resolves shows a blank or generic icon.
+discord_icon=tools.sunbird.Sunbird
+for name in discord com.discord.libdiscord; do
+   if has_icon "$name"; then discord_icon=$name; fi
+done
+cat >"$entry" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Discord
+Comment=Discord with Sunbird
+Exec="$home/sunbird"$exec_args %U
+$(icon_lines "$discord_icon")
+StartupWMClass=com.discord.libdiscord
+NoDisplay=true
+Terminal=false
+Categories=Network;InstantMessaging;
+# Kept so a discord:// default saved for this entry still opens Sunbird.
 MimeType=x-scheme-handler/discord;
 EOF
 # For when the plugin runtime crashes on a Discord build it doesn't know yet.
@@ -550,11 +631,20 @@ Type=Application
 Name=Sunbird (access gate only)
 Comment=Discord past the access gate, without plugins
 Exec="$home/sunbird" --no-runtime %U
-Icon=com.discord.libdiscord
+$(icon_lines tools.sunbird.Sunbird)
 Terminal=false
 Categories=Network;InstantMessaging;
 EOF
 command -v update-desktop-database >/dev/null && update-desktop-database "$data/applications" || true
+# The launcher compares this with the site's installer to know when to
+# replace itself. A piped install has no file to hash, so its first start
+# fetches the installer once. Written after the entries, so a refresh that
+# stops before them runs again on the next start.
+if [ "${0#*/}" != "$0" ] && [ -f "$0" ]; then
+   gzip -c <"$0" | tail -c8 | od -An -N4 -tu4 | tr -d ' \n' >"$home/installer.crc"
+else
+   rm -f "$home/installer.crc"
+fi
 
 if [ -n "$launcher_only" ]; then
    echo "Sunbird's launcher is refreshed."

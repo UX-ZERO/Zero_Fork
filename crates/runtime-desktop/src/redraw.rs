@@ -31,22 +31,34 @@ pub struct EntityId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
-   Composer { client: usize, channel: u64 },
    Messages,
    Members,
    Dms,
+   /// Profile popouts and the friends widget, which draw member decorations.
+   Profiles,
    Channels,
    ServerRail,
    ServerTooltip(u64),
    View(usize),
    Settings,
+   /// The view around the Settings sidebar and the page, which draws the page's
+   /// title.
+   SettingsPane,
    Overlays,
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   Lens,
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   VoiceMessage,
 }
+
+/// Work for [`with_app`], handed the live `&mut App`.
+pub type Task = Box<dyn FnOnce(*mut c_void) + Send>;
 
 #[derive(Default)]
 struct Queue {
    registrations: Vec<(Target, EntityId)>,
    pending:       HashSet<EntityId>,
+   tasks:         Vec<Task>,
    wake_pending:  bool,
 }
 
@@ -58,12 +70,18 @@ enum Enqueue {
 
 impl Queue {
    fn register(&mut self, key: Target, entity: EntityId) {
-      if let Some((current, _)) = self.registrations.iter_mut().find(|(target, id)| {
-         *id == entity
-            && (*target == key
-               || matches!((*target, key), (Target::Composer { .. }, Target::Composer { .. })))
-      }) {
-         *current = key;
+      // One message plays at a time, and those before it need no redraw.
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      if key == Target::VoiceMessage {
+         self.registrations.retain(|&(target, _)| target != key);
+      }
+      // Server tooltips can fill the registry while a chat is still visible.
+      if let Some(at) = self
+         .registrations
+         .iter()
+         .rposition(|&entry| entry == (key, entity))
+      {
+         self.registrations[at..].rotate_left(1);
          return;
       }
       if self.registrations.len() == MAX_REGISTRATIONS {
@@ -74,10 +92,6 @@ impl Queue {
 
    fn enqueue(&mut self, targets: &[Target]) -> Enqueue {
       self.enqueue_matching(|target| targets.contains(&target))
-   }
-
-   fn invalidate_composers(&mut self) -> Enqueue {
-      self.enqueue_matching(|target| matches!(target, Target::Composer { .. }))
    }
 
    fn enqueue_matching(&mut self, mut matches: impl FnMut(Target) -> bool) -> Enqueue {
@@ -100,7 +114,7 @@ impl Queue {
    }
 
    fn complete(&mut self) -> bool {
-      self.wake_pending = !self.pending.is_empty();
+      self.wake_pending = !self.pending.is_empty() || !self.tasks.is_empty();
       self.wake_pending
    }
 
@@ -185,6 +199,16 @@ fn queue() -> MutexGuard<'static, Queue> {
 ///
 /// Called on GPUI's UI thread with a live Window, or null.
 pub unsafe fn read_current_view(window: *mut c_void) -> Option<EntityId> {
+   // SAFETY: the caller's.
+   unsafe { read_view(window, 0) }
+}
+
+/// The view `above` levels up from the one [`read_current_view`] reads.
+///
+/// # Safety
+///
+/// As [`read_current_view`].
+unsafe fn read_view(window: *mut c_void, above: usize) -> Option<EntityId> {
    let view = &LAYOUT.get()?.view;
    if window.is_null() {
       return None;
@@ -205,9 +229,9 @@ pub unsafe fn read_current_view(window: *mut c_void) -> Option<EntityId> {
    if ptr.is_null() || len > isize::MAX as usize / size_of::<EntityId>() {
       return None;
    }
-   let last = len.checked_sub(1)?;
-   // SAFETY: last is within the initialized render stack on this UI thread.
-   Some(unsafe { ptr.add(last).read() })
+   let at = len.checked_sub(1 + above)?;
+   // SAFETY: `at` is within the initialized render stack on this UI thread.
+   Some(unsafe { ptr.add(at).read() })
 }
 
 struct App {
@@ -260,6 +284,8 @@ pub unsafe fn observe_app(app: *mut c_void) {
       #[cfg(not(target_os = "linux"))]
       if let Some(wake) = transport::Wake::new() {
          let _ = WAKE.set(wake);
+         #[cfg(all(x86_desktop, windows))]
+         crate::unread_badge::active::sync_front();
       }
    }
 }
@@ -268,6 +294,13 @@ pub fn register(target: Target, entity: EntityId) {
    if APP.get().is_some() {
       queue().register(target, entity);
    }
+}
+
+pub fn has_target(target: Target) -> bool {
+   queue()
+      .registrations
+      .iter()
+      .any(|&(registered, _)| registered == target)
 }
 
 pub fn invalidate(targets: &[Target]) -> bool {
@@ -290,12 +323,6 @@ pub fn invalidate_or_fallback(targets: &[Target]) {
    }
 }
 
-pub fn invalidate_composers_or_fallback() {
-   if !invalidate_with(Queue::invalidate_composers) {
-      crate::accessories::invalidate_discord_windows();
-   }
-}
-
 /// # Safety
 ///
 /// Called on GPUI's UI thread with the live Window of the current render, or null.
@@ -306,11 +333,45 @@ pub unsafe fn capture(target: Target, window: *mut c_void) {
    }
 }
 
+/// [`capture`] for the view around the one being drawn.
+///
+/// # Safety
+///
+/// As [`capture`].
+pub unsafe fn capture_parent(target: Target, window: *mut c_void) {
+   // SAFETY: the caller's.
+   if let Some(entity) = unsafe { read_view(window, 1) } {
+      register(target, entity);
+   }
+}
+
+/// Runs `task` with the live `&mut App` on GPUI's UI thread, inside an
+/// update the way a listener runs. False, with `task` dropped unrun, before
+/// Discord has drawn a chat bar or where this build has no transport.
+pub fn with_app(task: Task) -> bool {
+   let (Some(_), Some(wake)) = (APP.get(), WAKE.get()) else {
+      return false;
+   };
+   let mut queue = queue();
+   queue.tasks.push(task);
+   mem::replace(&mut queue.wake_pending, true) || post(wake, &mut queue)
+}
+
+/// The live `&mut App`, for a detour that Discord's render on GPUI's UI
+/// thread called and did not hand one. None before [`observe_app`] saw it.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn rendering_app() -> Option<*mut c_void> {
+   let (layout, app) = (LAYOUT.get()?, APP.get()?);
+   (app.thread == std::thread::current().id())
+      .then(|| ptr::with_exposed_provenance_mut(app.cell + layout.app.app_ptr))
+}
+
 fn post(wake: &transport::Wake, queue: &mut Queue) -> bool {
    if wake.post() {
       true
    } else {
       queue.pending.clear();
+      queue.tasks.clear();
       queue.wake_pending = false;
       false
    }
@@ -357,21 +418,36 @@ impl AppGuard {
 
    fn notify(&self, mut entities: HashSet<EntityId>) -> (HashSet<EntityId>, bool) {
       let layout = self.layout;
+      let dead = remove_dead(&mut entities, |id| {
+         // SAFETY: the guard keeps App alive and exclusively borrowed on the UI
+         // thread, with the entity slot layout verified in GPUI.
+         unsafe { is_live(self.app, &layout.app.entities, id) }
+      });
+      if entities.is_empty() {
+         return (dead, false);
+      }
+      let notified = self.update(|app| {
+         for id in entities {
+            // SAFETY: `app` is this guard's App, inside its update.
+            unsafe { (layout.notify)(app, id.generation, id.idx) };
+         }
+      });
+      (dead, notified)
+   }
+
+   /// Runs `body` inside an App update and flushes its effects the way
+   /// `App::update` does. False when the update depth would overflow.
+   fn update(&self, body: impl FnOnce(*mut c_void)) -> bool {
+      let layout = self.layout;
       // SAFETY: the guard keeps App alive and exclusively borrowed on the UI
       // thread, with the exact update-depth field and calls verified in GPUI.
       unsafe {
-         let dead = remove_dead(&mut entities, |id| is_live(self.app, &layout.app.entities, id));
-         if entities.is_empty() {
-            return (dead, false);
-         }
          let depth = self.app.cast::<usize>().byte_add(layout.app.update_depth);
          let Some(next) = depth.read().checked_add(1) else {
-            return (dead, false);
+            return false;
          };
          depth.write(next);
-         for id in entities {
-            (layout.notify)(self.app, id.generation, id.idx);
-         }
+         body(self.app);
          (layout.finish_update)(self.app);
          let arg = match layout.app.post_update_arg {
             PostUpdateArg::App => self.app,
@@ -384,8 +460,8 @@ impl AppGuard {
             },
          };
          (layout.post_update)(arg);
-         (dead, true)
       }
+      true
    }
 }
 
@@ -408,6 +484,19 @@ impl Drop for AppGuard {
          }
       }
    }
+}
+
+/// Whether the entity whose id `id` points at is still in `app`'s map.
+///
+/// # Safety
+///
+/// `app` is the live App on the UI thread and `id` points at an `EntityId`.
+pub unsafe fn is_entity_live(app: *mut c_void, id: *const EntityId) -> bool {
+   let Some(layout) = LAYOUT.get() else {
+      return false;
+   };
+   // SAFETY: the caller's App and id, with the slot layout verified in GPUI.
+   unsafe { is_live(app, &layout.app.entities, id.read()) }
 }
 
 /// # Safety
@@ -444,7 +533,7 @@ fn drain() {
 
    {
       let mut queue = queue();
-      if queue.pending.is_empty() {
+      if queue.pending.is_empty() && queue.tasks.is_empty() {
          queue.wake_pending = false;
          drop(queue);
          return;
@@ -454,14 +543,23 @@ fn drain() {
    let fallback = match AppGuard::acquire(layout, app) {
       Borrow::Ready(app) => {
          // GPUI callbacks can enqueue new work while effects are flushed.
+         let tasks = mem::take(&mut queue().tasks);
+         if !tasks.is_empty() {
+            app.update(|cx| {
+               for task in tasks {
+                  let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(cx)));
+               }
+            });
+         }
          let batch = mem::take(&mut queue().pending);
+         let redraws = !batch.is_empty();
          let (dead, notified) = app.notify(batch);
          drop(app);
          let mut queue = queue();
          queue.prune(&dead);
          let post_failed = queue.complete() && !post(wake, &mut queue);
          drop(queue);
-         post_failed || !notified
+         post_failed || redraws && !notified
       },
       Borrow::Busy => {
          if wake.retry() {
@@ -883,14 +981,8 @@ mod transport {
 mod tests {
    use super::*;
 
-   const KEY: Target = Target::Composer {
-      client:  1,
-      channel: 2,
-   };
-   const OTHER: Target = Target::Composer {
-      client:  1,
-      channel: 3,
-   };
+   const KEY: Target = Target::View(2);
+   const OTHER: Target = Target::View(3);
 
    const fn entity(idx: u32) -> EntityId {
       EntityId { generation: 1, idx }
@@ -917,19 +1009,6 @@ mod tests {
    }
 
    #[test]
-   fn invalidates_all_composers_only() {
-      let mut queue = Queue::default();
-      assert!(matches!(queue.invalidate_composers(), Enqueue::Unavailable));
-      queue.register(KEY, entity(1));
-      queue.register(KEY, entity(2));
-      queue.register(OTHER, entity(3));
-      queue.register(Target::Settings, entity(4));
-      assert!(matches!(queue.invalidate_composers(), Enqueue::Post));
-      assert!(matches!(queue.invalidate_composers(), Enqueue::Coalesced));
-      assert_eq!(queue.pending, HashSet::from([entity(1), entity(2), entity(3)]));
-   }
-
-   #[test]
    fn isolates_server_tooltips_by_guild() {
       let mut queue = Queue::default();
       let guild = Target::ServerTooltip(1);
@@ -941,6 +1020,25 @@ mod tests {
       assert_eq!(mem::take(&mut queue.pending), HashSet::from([entity(1)]));
       assert!(matches!(queue.enqueue(&[other]), Enqueue::Coalesced));
       assert_eq!(queue.pending, HashSet::from([entity(2)]));
+   }
+
+   #[test]
+   fn a_recently_drawn_view_stays_registered_when_the_queue_fills() {
+      let mut queue = Queue::default();
+      queue.register(KEY, entity(1));
+      for guild in 0..u64::try_from(MAX_REGISTRATIONS - 2).unwrap() {
+         queue.register(Target::ServerTooltip(guild), entity(2));
+      }
+      queue.register(KEY, entity(3));
+      queue.register(KEY, entity(1));
+      queue.register(OTHER, entity(4));
+
+      assert!(matches!(queue.enqueue(&[KEY]), Enqueue::Post));
+      assert_eq!(queue.pending, HashSet::from([entity(1), entity(3)]));
+      assert!(matches!(
+         queue.enqueue(&[Target::ServerTooltip(0)]),
+         Enqueue::Unavailable
+      ));
    }
 
    #[test]

@@ -44,6 +44,9 @@ const DM_STATUS: &[u8] = b"dm-status";
 const NAME_STYLE: u64 = 19;
 /// How many steps before a call its arguments are set.
 const NEAR: usize = 12;
+/// How far from formatting `member-{}-{}` a row loads the id, which 101557
+/// hashes into the element id first.
+const ID_REACH: usize = 32;
 const CALL_REACH: usize = 40;
 const CHILD_REACH: usize = 400;
 const ENV_REACH: isize = 0x80;
@@ -182,22 +185,24 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
       .flat_map(|row| handed_id(ix, row, anchors, &starts, first))
       .collect::<Vec<_>>();
    builders.sort_unstable();
-   let counts = builders
+   let mut counts = builders
       .chunk_by(|a, b| a == b)
       .map(|run| (run.len(), run[0]))
       .collect::<Vec<_>>();
+   // A style setter on 2.0.101321's Linux build takes the same slot in as many
+   // rows, and is called from many other places too, as 101557's element id
+   // hashing is.
+   let only_rows = |&(rows, builder): &(usize, usize)| {
+      ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
+   };
+   if counts.iter().any(only_rows) {
+      counts.retain(only_rows);
+   }
    let most = counts.iter().map(|&(rows, _)| rows).max().unwrap_or(0);
-   let mut leaders = counts
+   let leaders = counts
       .into_iter()
       .filter(|&(rows, _)| rows == most && rows >= 2)
       .collect::<Vec<_>>();
-   // A style setter on 2.0.101321's Linux build takes the same slot in as many
-   // rows, and is called from many other places too.
-   if leaders.len() > 1 {
-      leaders.retain(|&(rows, builder)| {
-         ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
-      });
-   }
    let &[(_, builder)] = &leaders[..] else {
       return Err(format!(
          "member name builder matched {} times",
@@ -267,18 +272,26 @@ fn handed_id(
       })
       .map(|(at, _)| at)
       .collect::<Vec<_>>();
-   let formats = |at: usize| {
+   let within = |at: usize, reach: usize| {
       uses
          .iter()
-         .any(|&used| at + NEAR >= used && at <= used + NEAR)
+         .any(|&used| at + reach >= used && at <= used + reach)
    };
-   let ids = (0..code.steps.len())
-      .filter(|&at| formats(at))
-      .filter_map(|at| {
-         let (_, base, offset) = load(&code.steps[at])?;
-         code.stack(at, base, offset)
-      })
+   let formats = |at: usize| within(at, NEAR);
+   let mut ids = uses
+      .iter()
+      .filter_map(|&at| hashed_id(ix.isa, &code, at))
       .collect::<Vec<_>>();
+   if ids.is_empty() {
+      ids.extend(
+         (0..code.steps.len())
+            .filter(|&at| within(at, ID_REACH))
+            .filter_map(|at| {
+               let (_, base, offset) = load(&code.steps[at])?;
+               code.stack(at, base, offset)
+            }),
+      );
+   }
    let mut called = code
       .steps
       .iter()
@@ -295,6 +308,53 @@ fn handed_id(
    called.sort_unstable();
    called.dedup();
    called
+}
+
+/// The two branches hashing a member id, with or without a second component.
+/// Both call the same writer on the same state, and only the first hashes the
+/// extra word. A wrapper taking a reference can copy the id into a tuple.
+fn hashed_id(isa: Isa, code: &Code, anchor: usize) -> Option<isize> {
+   let first = usize::from(isa.arg(0)?);
+   let second = usize::from(isa.arg(1)?);
+   let mut calls = (anchor.saturating_sub(100)..anchor)
+      .rev()
+      .filter_map(|at| Some((at, callee(&code.steps[at])?)));
+   let (last, tail) = calls.next()?;
+   let (extra, word) = calls.next()?;
+   let (start, head) = calls.next()?;
+   let state @ Val::Stack(_) = code.regs[extra][first] else {
+      return None;
+   };
+   let args = |at: usize| (code.regs[at][first], code.regs[at][second]);
+   if head != tail || head == word || args(start) != args(last) {
+      return None;
+   }
+   let slot = match args(start) {
+      (writer, Val::Spilled { slot, bias: 0 }) if writer == state => slot,
+      (Val::Stack(tuple), writer) if writer == state => tuple,
+      _ => return None,
+   };
+   // ARM64 can inline the wrapper, reloading the word from the tuple.
+   let copied = |call: usize| {
+      (call.saturating_sub(ID_REACH)..call).rev().find_map(|at| {
+         let (value, base, offset) = store(&code.steps[at])?;
+         (code.stack(at, base, offset) == Some(slot)).then_some(code.regs[at][usize::from(value)])
+      })
+   };
+   let source = copied(start);
+   if source != copied(last) {
+      return None;
+   }
+   let id = match source {
+      Some(Val::Spilled { slot: id, bias: 0 }) => id,
+      None if args(start).0 == state => slot,
+      _ => return None,
+   };
+   // Spilled also tracks the shorter second component. Only the id is a u64.
+   (start.saturating_sub(ID_REACH)..start).find_map(|at| {
+      let (_, base, offset) = load(&code.steps[at])?;
+      code.stack(at, base, offset).filter(|&slot| slot == id)
+   })
 }
 
 /// The call adding the node the builder call at `built` returned to the row:
@@ -788,7 +848,13 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
       let (base, frame) = x86_frame(win64);
       let at = code.steps.iter().position(|step| status.contains(&step.at));
       let (some, user) = at
-         .and_then(|at| option_user(&code.steps, at, base))
+         .and_then(|at| {
+            option_user(&code.steps, at, base).or_else(|| {
+               (win64 && at < call)
+                  .then(|| saved_option_user(ix, &code.steps[..call], at, base))
+                  .flatten()
+            })
+         })
          .ok_or_else(|| format!("DM recipient slots not decoded in {:#x}", row.start))?;
       let window = isa.slot_arg(2)
          .filter(|_| super::gpui::context_app_accessor(ix, &row).is_some())
@@ -831,6 +897,101 @@ fn is_child(ix: &Index<'_>, target: usize) -> bool {
          };
          child.size() / 4 <= 64 && keeps(0) && keeps(8)
       })
+}
+
+/// Windows 2.0.101989 loads the tag and id together but saves the tag later.
+/// The status reads the id, then the row reloads the saved tag. Require the
+/// matching pair from the same props and no reuse before the name is drawn.
+fn saved_option_user(
+   ix: &Index<'_>,
+   steps: &[Step],
+   anchor: usize,
+   base: Reg,
+) -> Option<(usize, usize)> {
+   let mut pairs = Vec::new();
+   for (at, triple) in steps.windows(3).enumerate() {
+      let (Some((tag, owner, 0)), Some((id, from, 8)), Some((src, frame, user))) =
+         (load(&triple[0]), load(&triple[1]), store(&triple[2]))
+      else {
+         continue;
+      };
+      if at + 2 >= anchor
+         || owner != from
+         || tag == owner
+         || tag == id
+         || src != id
+         || frame != base
+         || !steps[anchor..]
+            .iter()
+            .take(8)
+            .any(|s| matches!(load(s), Some((_, b, p)) if b == base && p == user))
+      {
+         continue;
+      }
+      let mut saved = Vec::new();
+      flow::follow(ix.isa, &steps[at + 1..], tag, |s, holds| {
+         if let Some((reg, b, offset)) = store(s)
+            && holds(reg)
+            && b == base
+         {
+            saved.push((s.at, offset));
+         }
+      });
+      if let [(site, some)] = saved[..]
+         && site < steps[anchor].at
+         && some != user
+         && some > 0
+         && user > 0
+         && some % 8 == 0
+         && user % 8 == 0
+         && steps[anchor..]
+            .iter()
+            .any(|s| matches!(load(s), Some((_, b, p)) if b == base && p == some))
+         && !steps[at + 3..].iter().any(|s| {
+            super::selectable::accesses(ix, s).iter().any(|a| {
+               let end = a.offset.saturating_add_unsigned(a.size);
+               let overlaps = |slot| a.offset < slot + 8 && end > slot;
+               a.write && a.base == base && (overlaps(user) || (s.at > site && overlaps(some)))
+            })
+         })
+      {
+         pairs.push((usize::try_from(some).ok()?, usize::try_from(user).ok()?));
+      }
+   }
+   crate::one("DM row tag and id", &pairs).ok()
+}
+
+#[test]
+fn saved_recipient_requires_both_words_intact() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   let saved = |owner: u8, tail: &[u8]| {
+      let mut code = vec![
+         0x48, 0x8B, owner, 0x48, 0x8B, 0x50 | owner, 8, // tag, id
+         0x48, 0x89, 0x55, 32, 0x48, 0x89, 0x45, 16, // save id, tag
+         0x48, 0x8B, 0x55, 32, 0x48, 0x8B, 0x45, 16, // reload both
+      ];
+      code.extend_from_slice(tail);
+      let end = BASE + code.len();
+      let image = image(Format::Pe, code);
+      let isa = Isa::X86_64 { win64: true };
+      let ix = Index::new(&image, isa);
+      saved_option_user(&ix, &op::decode(&image, isa, BASE, end), 4, 5)
+   };
+   assert_eq!(saved(1, &[0x89, 0x45, 24]), Some((16, 32)));
+   assert_eq!(saved(0, &[]), None); // the tag overwrote the props pointer
+   assert_eq!(saved(1, &[0x89, 0x45, 32]), None);
+   assert_eq!(saved(1, &[0xC6, 0x45, 23, 0]), None);
+   assert_eq!(saved(1, &[0x89, 0x45, 30]), None);
+   assert_eq!(saved(1, &[0x48, 0xC7, 0x45, 16, 0, 0, 0, 0]), None);
 }
 
 /// The frame slots after the `dm-status` load at `anchor`: the row copies the
@@ -1173,7 +1334,7 @@ pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
       && body(first).is_some_and(|steps| Some(steps) == body(second))
 }
 
-fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
+pub(crate) fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
    let code = ix.image.read(step.at, usize::from(step.len))?;
    let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
    (!insn.is_invalid()).then_some(insn)
@@ -1189,7 +1350,7 @@ pub(crate) fn hookable(ix: &Index<'_>, step: &Step) -> bool {
 }
 
 /// The register x86 frame slots are addressed from, `rbp` on Win64.
-const fn x86_frame(win64: bool) -> (Reg, Frame) {
+pub(crate) const fn x86_frame(win64: bool) -> (Reg, Frame) {
    if win64 {
       (5, Frame::Reg(Register::RBP))
    } else {
@@ -1197,14 +1358,14 @@ const fn x86_frame(win64: bool) -> (Reg, Frame) {
    }
 }
 
-const fn loaded(step: &Step) -> Option<usize> {
+pub(crate) const fn loaded(step: &Step) -> Option<usize> {
    match step.op {
       Op::Addr { target, .. } | Op::Global { target, .. } => Some(target),
       _ => None,
    }
 }
 
-const fn callee(step: &Step) -> Option<usize> {
+pub(crate) const fn callee(step: &Step) -> Option<usize> {
    match step.op {
       Op::Call(target) => Some(target),
       _ => None,
@@ -1212,7 +1373,7 @@ const fn callee(step: &Step) -> Option<usize> {
 }
 
 /// `(reg, base, offset)` of an 8-byte load.
-const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
+pub(super) const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
    match step.op {
       Op::Load {
          reg,
@@ -1225,7 +1386,7 @@ const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
 }
 
 /// `(value, base, offset)` of an 8-byte register store.
-const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
+pub(super) const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
    match step.op {
       Op::Store {
          value: Value::Reg(value),
@@ -1235,4 +1396,30 @@ const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
       } => Some((value, base, offset)),
       _ => None,
    }
+}
+
+#[test]
+fn member_hash_uses_the_same_id_in_both_branches() {
+   use crate::index::test_image::{BASE, arm64};
+
+   let read = |words: &[u32]| {
+      arm64(words, |ix| {
+         let code = Code::new(ix, ix.func(BASE).unwrap().steps());
+         hashed_id(ix.isa, &code, code.steps.len())
+      })
+   };
+   // Both paths copy the id at sp+32 to a tuple at sp+24 before hashing
+   // its first word. Only one path hashes the second component.
+   let mut words = [
+      0xF940_13E9, 0xF900_0FE9, 0x9101_03E0, 0xF940_0FE1, 0x9400_000C,
+      0x9101_03E0, 0x9400_000E,
+      0xF940_13E9, 0xF900_0FE9, 0x9101_03E0, 0xF940_0FE1, 0x9400_0005,
+      0xD65F_03C0,
+   ];
+   assert_eq!(read(&words), Some(32));
+   words[7] = 0xF940_17E9; // ldr x9, [sp, #40]
+   assert_eq!(read(&words), None);
+   words[0] = 0xB940_23E9; // ldr w9, [sp, #32]
+   words[7] = words[0];
+   assert_eq!(read(&words), None);
 }
