@@ -44,6 +44,7 @@ use phoenix_runtime::{
       Observed,
       RequestAction,
       api_path,
+      hook_response,
       log_response_headers,
       observe_request,
       run_response_hooks,
@@ -488,6 +489,11 @@ pub fn hooked() -> bool {
    INSTALLED.get().is_some()
 }
 
+/// Whether responses pass through Sunbird, which response rewrites need.
+pub fn rewrites_responses() -> bool {
+   INSTALLED.get().is_some_and(|installed| installed.poll.is_some())
+}
+
 /// Locates Desktop Phoenix's `ReqwestTransport` and `SendFuture` vtable slots
 /// and installs request/response interception.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -745,7 +751,7 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
       Some((Observed::Later(later), sent)) => {
          match unsafe { deferred::wrap(self_ptr, req, later, sent) } {
             Ok(future) => return future,
-            Err(sent) => with_sent(RequestAction::Pass, sent),
+            Err((action, sent)) => with_sent(action, sent),
          }
       },
    };
@@ -792,19 +798,19 @@ unsafe fn finish(
                }
                return;
             },
-            RequestAction::Replace(new_body) => {
-               if req_ref.body.tag == req_ref.bytes_tag && !req_ref.body.bytes.vtable.is_null() {
-                  let old_vtable = req_ref.body.bytes.vtable;
-                  let old_ptr = req_ref.body.bytes.ptr;
-                  let old_len = req_ref.body.bytes.len;
-                  let old_data = req_ref.body.bytes.data.load(Ordering::Relaxed);
-                  // SAFETY: drops the old `Bytes` via its own vtable.
-                  unsafe { ((*old_vtable).drop)(old_data, old_ptr, old_len) };
-                  req_ref.body.bytes = make_owned_bytes(new_body);
-               } else if req_ref.body.tag == req_ref.empty_tag {
-                  req_ref.body.tag = req_ref.bytes_tag;
-                  req_ref.body.bytes = make_owned_bytes(new_body);
+            RequestAction::Replace(new_body) => replace_body(&mut req_ref, new_body),
+            RequestAction::Rewrite { path, body } => {
+               // SAFETY: reading the live URL of `req`.
+               let target = unsafe { read_str(req_ref.url) }
+                  .and_then(|url| phoenix_runtime::discord::rewritten_url(url, &path));
+               if !target.is_some_and(|target| set_url(&mut req_ref, &target)) {
+                  log::error!("discord onRequest: could not send to another path, dropping");
+                  if !fail_message(&mut req_ref) {
+                     req_ref.url.len = 0;
+                  }
+                  return;
                }
+               replace_body(&mut req_ref, body);
             },
          }
          if installed.poll.is_some() {
@@ -908,8 +914,8 @@ mod deferred {
    };
 
    /// Moves `req` into a future that waits for `later`, or hands `sent`
-   /// back when responses aren't hooked, since a pending result needs their
-   /// layout.
+   /// back with the action to take now when responses aren't hooked, since a
+   /// pending result needs their layout.
    ///
    /// # Safety
    ///
@@ -919,16 +925,16 @@ mod deferred {
       req: *mut c_void,
       later: Later,
       sent: Option<Vec<u8>>,
-   ) -> Result<RawPinnedFuture, Option<Vec<u8>>> {
+   ) -> Result<RawPinnedFuture, (RequestAction, Option<Vec<u8>>)> {
       let Some(installed) = INSTALLED.get() else {
-         return Err(sent);
+         return Err((later.ended(), sent));
       };
       let vtable: *const c_void = match installed.poll {
          Some(Poll::Buffered(_)) => (&raw const BUFFERED).cast(),
          Some(Poll::Streamed { .. }) => (&raw const STREAMED).cast(),
          None => {
             log::warn!("onRequest: responses aren't hooked, so a hook that waits is skipped");
-            return Err(sent);
+            return Err((later.ended(), sent));
          },
       };
       let size = installed.request.size;
@@ -1118,38 +1124,35 @@ unsafe fn streamed_poll_detour(future: *mut c_void, cx: *mut c_void) -> Streamed
    let status = i32::from(unsafe { ptr::from_ref(&result).byte_add(status).cast::<u16>().read() });
    if result.body_kind == STREAM_BODY && !result.body.vtable.is_null() {
       result.body = body_stream::wrap(result.body, in_flight, status);
-   } else if panic::catch_unwind(AssertUnwindSafe(|| {
-      run_response_hooks(in_flight, status, Vec::new())
-   }))
-   .is_err()
-   {
-      log::error!("discord desktop: streamed_poll_detour panicked");
+   } else {
+      // The hooks have no body to change, so Discord doesn't wait for them.
+      drop(hook_response(in_flight, status, Vec::new()));
    }
    result
 }
 
-/// A response body stream that collects Discord's chunks, runs the response
-/// hooks on the whole body when it ends, and yields that as one chunk. The
-/// status is already Discord's by then, so hooks change only the body.
+/// A response body stream that collects Discord's chunks, has the response
+/// hooks run on the whole body when it ends, and yields what they leave as one
+/// chunk. It is pending until then, since the thread that polls it also sends
+/// what the hooks ask Discord for. The status is already Discord's by then, so
+/// hooks change only the body.
 mod body_stream {
    use std::{
       ffi::c_void,
       mem,
-      panic::{
-         self,
-         AssertUnwindSafe,
-      },
       ptr,
       slice,
       sync::atomic::{
          AtomicPtr,
          Ordering,
       },
+      task::Context,
    };
 
    use phoenix_runtime::discord::{
+      HookedResponse,
       InFlight,
-      run_response_hooks,
+      hook_response,
    };
 
    use crate::discord::{
@@ -1183,6 +1186,8 @@ mod body_stream {
       inner:     RawPinnedFuture,
       body:      Vec<u8>,
       in_flight: Option<InFlight>,
+      /// The whole body, while the hooks run on it.
+      hooked:    Option<HookedResponse>,
       status:    i32,
       done:      bool,
    }
@@ -1202,6 +1207,7 @@ mod body_stream {
          inner,
          body: Vec::new(),
          in_flight: Some(in_flight),
+         hooked: None,
          status,
          done: false,
       });
@@ -1247,29 +1253,38 @@ mod body_stream {
          return end();
       }
       loop {
+         if let Some(hooked) = &mut wrapped.hooked {
+            // SAFETY: `poll_next` gets Discord's `&mut Context`. Discord's std
+            // declares `Context` and `Waker` as ours does, so they're laid out
+            // alike.
+            let waker = unsafe { &*cx.cast::<Context<'_>>() }.waker();
+            let Some((_, body)) = hooked.poll(waker) else {
+               return Item {
+                  tag: PENDING,
+                  ..end()
+               };
+            };
+            wrapped.hooked = None;
+            wrapped.done = true;
+            if body.is_empty() {
+               return end();
+            }
+            return Item {
+               tag:   CHUNK,
+               bytes: make_owned_bytes(body),
+            };
+         }
          // SAFETY: the inner stream is polled with Discord's own context.
          let item = unsafe { (inner_vtable(wrapped).poll_next)(wrapped.inner.data, cx) };
          match item.tag {
             CHUNK => take_chunk(&item, &mut wrapped.body),
             END => {
-               wrapped.done = true;
-               let original = mem::take(&mut wrapped.body);
-               let status = wrapped.status;
-               let hooked = wrapped.in_flight.take().and_then(|in_flight| {
-                  let body = original.clone();
-                  panic::catch_unwind(AssertUnwindSafe(|| {
-                     run_response_hooks(in_flight, status, body).1
-                  }))
-                  .ok()
-               });
-               let body = hooked.unwrap_or(original);
-               if body.is_empty() {
+               let Some(in_flight) = wrapped.in_flight.take() else {
+                  wrapped.done = true;
                   return item;
-               }
-               return Item {
-                  tag:   CHUNK,
-                  bytes: make_owned_bytes(body),
                };
+               let body = mem::take(&mut wrapped.body);
+               wrapped.hooked = Some(hook_response(in_flight, wrapped.status, body));
             },
             PENDING => return item,
             _ => {
@@ -1321,10 +1336,8 @@ mod body_stream {
       // Discord drops bodies it never reads, like a DELETE's 204, so the hooks
       // still see the response, with what arrived of its body.
       if let Some(in_flight) = wrapped.in_flight.take() {
-         let (status, body) = (wrapped.status, mem::take(&mut wrapped.body));
-         let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-            run_response_hooks(in_flight, status, body)
-         }));
+         let body = mem::take(&mut wrapped.body);
+         mem::drop(hook_response(in_flight, wrapped.status, body));
       }
       let vtable = inner_vtable(&wrapped);
       // SAFETY: drops Discord's stream in place, once.
@@ -1336,6 +1349,91 @@ mod body_stream {
          // size and alignment.
          unsafe { dealloc(wrapped.inner.data.cast(), vtable.size, vtable.align) };
       }
+   }
+
+   /// A body in two chunks, answered by Free Listen Along, which makes any
+   /// account's profile a Premium one.
+   #[test]
+   fn a_body_comes_out_whole_once_its_hooks_are_done() {
+      use std::{
+         sync::Arc,
+         task::{
+            Wake,
+            Waker,
+         },
+         thread::{
+            self,
+            Thread,
+         },
+         time::{
+            Duration,
+            Instant,
+         },
+      };
+
+      const LONG: Duration = Duration::from_secs(5);
+
+      struct Unpark(Thread);
+      impl Wake for Unpark {
+         fn wake(self: Arc<Self>) {
+            self.0.unpark();
+         }
+      }
+      unsafe fn next(chunks: *mut c_void, _cx: *mut c_void) -> Item {
+         // SAFETY: the test's own chunks, the last one first.
+         let chunks = unsafe { &mut *chunks.cast::<Vec<Option<&[u8]>>>() };
+         let chunk = chunks.pop().expect("a stream that ended is not polled");
+         chunk.map_or_else(end, |chunk| {
+            Item {
+               tag:   CHUNK,
+               bytes: make_owned_bytes(chunk.to_vec()),
+            }
+         })
+      }
+      unsafe fn drop_nothing(_: *mut c_void) {}
+      static DISCORDS: Vtable = Vtable {
+         drop: drop_nothing,
+         size: 0,
+         align: 1,
+         poll_next: next,
+         size_hint,
+      };
+
+      phoenix_runtime::discord::premium_spotify(true);
+      let watched = phoenix_runtime::discord::watch_response("GET", "https://api.spotify.com/v1/me");
+      phoenix_runtime::discord::premium_spotify(false);
+      let in_flight = watched.expect("the profile is watched");
+      let mut chunks: Vec<Option<&[u8]>> = vec![None, Some(b"\"free\"}"), Some(b"{\"product\":")];
+      let inner = RawPinnedFuture {
+         data:   (&raw mut chunks).cast(),
+         vtable: (&raw const DISCORDS).cast(),
+      };
+      let stream = wrap(inner, in_flight, 200);
+      let waker = Waker::from(Arc::new(Unpark(thread::current())));
+      let mut cx = Context::from_waker(&waker);
+      let mut poll = || {
+         let started = Instant::now();
+         loop {
+            // SAFETY: the stream just made, with a context as Discord's.
+            let item = unsafe { poll_next(stream.data, (&raw mut cx).cast()) };
+            if item.tag != PENDING {
+               break item;
+            }
+            thread::park_timeout(LONG);
+            assert!(
+               started.elapsed() < LONG,
+               "the hooks wake the stream's poller"
+            );
+         }
+      };
+
+      let (whole, last) = (poll(), poll());
+      let mut body = Vec::new();
+      take_chunk(&whole, &mut body);
+      assert_eq!(body, b"{\"product\":\"premium\"}");
+      assert_eq!(last.tag, END);
+      // SAFETY: made above, dropped once.
+      unsafe { drop(stream.data) };
    }
 }
 
@@ -1408,10 +1506,10 @@ fn fail_message(req: &mut HostRequest<'_>) -> bool {
    api_path(url).is_some_and(|path| writes_message(&method, path)) && redirect_to_missing(req)
 }
 
-/// Points an API request at `target`, without its body, so no request reaches
-/// Discord. A URL shorter than `target` moves to a buffer from Discord's
-/// allocator. False when that fails, and the request is left as it was.
-fn redirect_to_url(req: &mut HostRequest<'_>, target: &str) -> bool {
+/// Puts `target` in place of the request's URL. A URL shorter than `target`
+/// moves to a buffer from Discord's allocator. False when that fails, and the
+/// request is left as it was.
+fn set_url(req: &mut HostRequest<'_>, target: &str) -> bool {
    if req.url.ptr.is_null() {
       return false;
    }
@@ -1433,6 +1531,16 @@ fn redirect_to_url(req: &mut HostRequest<'_>, target: &str) -> bool {
       unsafe { ptr::copy_nonoverlapping(target.as_ptr(), req.url.ptr, target.len()) };
       req.url.len = target.len();
    }
+   true
+}
+
+/// Points an API request at `target`, without its body, so no request reaches
+/// Discord. False when the URL can't be replaced, and the request is left as
+/// it was.
+fn redirect_to_url(req: &mut HostRequest<'_>, target: &str) -> bool {
+   if !set_url(req, target) {
+      return false;
+   }
    if req.body.tag == req.bytes_tag && !req.body.bytes.vtable.is_null() {
       let body = &req.body.bytes;
       // SAFETY: drops the body's `Bytes` via its own vtable, once.
@@ -1440,6 +1548,22 @@ fn redirect_to_url(req: &mut HostRequest<'_>, target: &str) -> bool {
       req.body.tag = req.empty_tag;
    }
    true
+}
+
+/// Puts `body` in place of the request's own.
+fn replace_body(req: &mut HostRequest<'_>, body: Vec<u8>) {
+   if req.body.tag == req.bytes_tag && !req.body.bytes.vtable.is_null() {
+      let old_vtable = req.body.bytes.vtable;
+      let old_ptr = req.body.bytes.ptr;
+      let old_len = req.body.bytes.len;
+      let old_data = req.body.bytes.data.load(Ordering::Relaxed);
+      // SAFETY: drops the old `Bytes` via its own vtable.
+      unsafe { ((*old_vtable).drop)(old_data, old_ptr, old_len) };
+      req.body.bytes = make_owned_bytes(body);
+   } else if req.body.tag == req.empty_tag {
+      req.body.tag = req.bytes_tag;
+      req.body.bytes = make_owned_bytes(body);
+   }
 }
 
 /// Points an API request at [`missing`]'s local 404. False when the listener
@@ -1657,8 +1781,8 @@ fn observe(
    let sent = match sent {
       RequestAction::Pass => None,
       RequestAction::Drop => return (Observed::Now(RequestAction::Drop), None),
-      RequestAction::Respond { status, body } => {
-         return (Observed::Now(RequestAction::Respond { status, body }), None);
+      answered @ (RequestAction::Respond { .. } | RequestAction::Rewrite { .. }) => {
+         return (Observed::Now(answered), None);
       },
       RequestAction::Replace(body) => Some(body),
    };
@@ -1724,6 +1848,28 @@ pub fn send(
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
    let (url, merged) = front_session(path, headers)?;
+   outgoing::send(method, &url, merged, body)
+}
+
+/// Sends `method path` as `user`, in front or not, with the session of the
+/// requests its own client made. `NoSession` when no client runs as `user`
+/// or none of its requests passed yet, never another account's session.
+pub fn send_as(
+   user: u64,
+   method: &str,
+   path: &str,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+) -> Result<Response, DiscordError> {
+   if !clients::kept() {
+      return Err(DiscordError::NoSession);
+   }
+   let held = clients::credentials_of(&user.to_string());
+   if held.is_empty() {
+      return Err(DiscordError::NoSession);
+   }
+   let holds = |credential: &str| held.iter().any(|own| own.as_slice() == credential.as_bytes());
+   let (url, merged) = session_request(Account::Holding(&holds), path, headers)?;
    outgoing::send(method, &url, merged, body)
 }
 

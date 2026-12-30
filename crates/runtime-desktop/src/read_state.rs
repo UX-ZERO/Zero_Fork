@@ -77,10 +77,30 @@ pub unsafe fn observe_workspace(cx: *const c_void) {
       .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(context);
 }
 
+/// The main window's `Context<Workspace>` in this update of `app`, while the
+/// workspace lives.
+///
+/// # Safety
+///
+/// `app` is the live App on the UI thread.
+pub unsafe fn workspace(app: *mut c_void) -> Option<Context> {
+   let mut context = (*WORKSPACE
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+   context[0] = app.addr();
+   // SAFETY: the caller's App, and the entity id follows the App pointer in
+   // the Context.
+   unsafe { crate::redraw::is_entity_live(app, (&raw const context[1]).cast()) }.then_some(context)
+}
+
 /// Runs Mark As Read for each of `guilds` on Discord's UI thread, which
 /// acks them the way the menu row does, and returns once Discord's ack went
 /// through.
 pub fn mark_read(guilds: &[u64]) -> Result<(), DiscordError> {
+   // Discord sends no bulk acknowledgement when no menu action runs.
+   if guilds.is_empty() {
+      return Ok(());
+   }
    let (shape, handler) = *HANDLER.get().ok_or(DiscordError::NotInBuild {
       what: "the server menu's Mark As Read",
    })?;
@@ -88,20 +108,11 @@ pub fn mark_read(guilds: &[u64]) -> Result<(), DiscordError> {
    let acked = phoenix_runtime::discord::await_response("POST", ACK);
    let (done, ran) = mpsc::channel();
    let task = Box::new(move |app: *mut c_void| {
-      let held = *WORKSPACE
-         .lock()
-         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      let Some(mut context) = held else {
+      // SAFETY: `app` is the live App inside an update on the UI thread.
+      let Some(mut context) = (unsafe { workspace(app) }) else {
          let _ = done.send(Err(DiscordError::NoWindow));
          return;
       };
-      context[0] = app.addr();
-      // SAFETY: `app` is the live App inside an update on the UI thread, and
-      // the entity id follows the App pointer in the Context.
-      if !unsafe { crate::redraw::is_entity_live(app, (&raw const context[1]).cast()) } {
-         let _ = done.send(Err(DiscordError::NoWindow));
-         return;
-      }
       for &guild in &guilds {
          let action = Action {
             name: MARK_GUILD_READ,
@@ -133,4 +144,9 @@ pub fn mark_read(guilds: &[u64]) -> Result<(), DiscordError> {
       },
       Err(_) => Err(DiscordError::NotSent { path: ACK }),
    }
+}
+
+#[test]
+fn marking_no_servers_read_needs_no_client() {
+   assert!(mark_read(&[]).is_ok());
 }

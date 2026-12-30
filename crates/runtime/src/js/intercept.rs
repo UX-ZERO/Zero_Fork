@@ -5,7 +5,6 @@ use std::sync::{
    Arc,
    Mutex,
    PoisonError,
-   mpsc::Sender,
 };
 
 use rquickjs::{
@@ -15,6 +14,7 @@ use rquickjs::{
    Function,
    Object,
    Value,
+   function::Opt,
 };
 
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
    js::{
       Engine,
       Registry,
+      messages::cancel_on_error,
       restart_budget,
       rewrite_refused,
       saw,
@@ -50,13 +51,15 @@ impl Engine {
          path:      path.to_owned(),
          body:      body.to_vec(),
          changed:   false,
+         moved:     false,
          verdict:   Arc::clone(verdict),
+         unmet:     false,
       };
       self.with(|ctx| run_request_chain(&ctx, chain));
    }
 
    /// Runs matching `phoenix.discord.onResponse` hooks (sync or async) on an
-   /// incoming Discord API reply, sending the final body through `done`.
+   /// incoming Discord API reply, handing the final body to `done`.
    pub fn intercept_response(
       &self,
       matched: Vec<u64>,
@@ -64,7 +67,7 @@ impl Engine {
       path: String,
       status: i32,
       body: Vec<u8>,
-      done: Sender<(i32, Vec<u8>)>,
+      done: discord::Deliver,
    ) {
       let pending = Pending {
          remaining: matched,
@@ -158,21 +161,51 @@ fn extract_hook_response<'js>(
    Some((status, body))
 }
 
-/// What the rest of a request chain needs. Dropping it settles the body as
-/// the hooks so far left it.
+/// Extracts `{ path: string }` returned by `onRequest`, the API path to send
+/// the request to instead. A path [`discord::rewrite_allowed`] refuses is
+/// logged and ignored.
+fn extract_hook_path(plugin: &str, from: &str, value: &Value<'_>) -> Option<String> {
+   let path = value.as_object()?.get::<_, Option<String>>("path").ok()??;
+   if path == from {
+      return None;
+   }
+   if !discord::rewrite_allowed(from, &path) {
+      log::error!("[{plugin}] onRequest: refused to send {from} to another path");
+      return None;
+   }
+   Some(path)
+}
+
+/// What the rest of a request chain needs. Dropping it settles the path and
+/// body as the hooks so far left them.
 struct RequestChain {
    remaining: Vec<u64>,
    method:    String,
    path:      String,
    body:      Vec<u8>,
    changed:   bool,
+   /// A hook sent the request to another path.
+   moved:     bool,
    verdict:   Arc<discord::Verdict>,
+   /// A promise is pending, and a hook that must not be skipped is not done.
+   unmet:     bool,
 }
 
 impl Drop for RequestChain {
    fn drop(&mut self) {
-      self.verdict.settle(if self.changed {
-         discord::RequestAction::Replace(std::mem::take(&mut self.body))
+      // The promise was collected, so nothing settles it anymore.
+      if self.unmet {
+         self.verdict.settle(discord::RequestAction::Drop);
+         return;
+      }
+      let body = std::mem::take(&mut self.body);
+      self.verdict.settle(if self.moved {
+         discord::RequestAction::Rewrite {
+            path: std::mem::take(&mut self.path),
+            body,
+         }
+      } else if self.changed {
+         discord::RequestAction::Replace(body)
       } else {
          discord::RequestAction::Pass
       });
@@ -180,6 +213,15 @@ impl Drop for RequestChain {
 }
 
 impl RequestChain {
+   /// Drops the request when the hook that failed on it is `required`, which
+   /// it returns.
+   fn failed(&self, required: bool) -> bool {
+      if required {
+         self.verdict.settle(discord::RequestAction::Drop);
+      }
+      required
+   }
+
    /// Applies one hook's result, and returns `false` when it dropped the
    /// request.
    fn apply<'js>(&mut self, ctx: &Ctx<'js>, plugin: &str, result: &Value<'js>) -> bool {
@@ -199,25 +241,40 @@ impl RequestChain {
          self.body = body;
          self.changed = true;
       }
+      if let Some(path) = extract_hook_path(plugin, &self.path, result) {
+         self.path = path;
+         self.moved = true;
+      }
       true
    }
 }
 
+/// Takes the chain once its promise settled.
+fn resumed(shared: &Mutex<Option<RequestChain>>) -> Option<RequestChain> {
+   let mut chain = take_pending(shared)?;
+   chain.unmet = false;
+   Some(chain)
+}
+
 /// Chains matching `onRequest` hooks like [`run_response_chain`].
 fn run_request_chain<'js>(ctx: &Ctx<'js>, mut chain: RequestChain) {
-   while !chain.remaining.is_empty() {
+   while !chain.remaining.is_empty() && !chain.verdict.expired() {
       let hook_id = chain.remaining.remove(0);
       let hook = ctx.userdata::<Registry<'js>>().and_then(|registry| {
          let map = registry.request_hooks.borrow();
-         let (plugin, function) = map.get(&hook_id)?;
-         Some((plugin.clone(), function.clone()))
+         let (plugin, function, required) = map.get(&hook_id)?;
+         Some((plugin.clone(), function.clone(), *required))
       });
-      let Some((plugin, function)) = hook else {
+      let Some((plugin, function, required)) = hook else {
          continue;
       };
       let body_str = String::from_utf8_lossy(&chain.body).into_owned();
       let Ok(req) = Object::new(ctx.clone()) else {
-         break;
+         log::error!("[{plugin}] onRequest: no memory for the request");
+         if chain.failed(required) {
+            return;
+         }
+         continue;
       };
       let _ = req.set("method", chain.method.as_str());
       let _ = req.set("path", chain.path.as_str());
@@ -230,6 +287,9 @@ fn run_request_chain<'js>(ctx: &Ctx<'js>, mut chain: RequestChain) {
          Ok(result) => result,
          Err(err) => {
             log::error!("[{plugin}] onRequest: {err}");
+            if chain.failed(required) {
+               return;
+            }
             continue;
          },
       };
@@ -240,11 +300,23 @@ fn run_request_chain<'js>(ctx: &Ctx<'js>, mut chain: RequestChain) {
          continue;
       };
 
+      chain.verdict.before_promise(&chain.body);
+      // This hook and those behind it have not had their say yet.
+      let needed = required
+         || ctx.userdata::<Registry<'js>>().is_some_and(|registry| {
+            let map = registry.request_hooks.borrow();
+            chain
+               .remaining
+               .iter()
+               .any(|id| map.get(id).is_some_and(|(.., required)| *required))
+         });
+      chain.verdict.drop_unless_settled(needed);
+      chain.unmet = needed;
       let shared = Arc::new(Mutex::new(Some(chain)));
       let ok_shared = Arc::clone(&shared);
       let ok_plugin = plugin.clone();
       let ok = Function::new(ctx.clone(), move |value: Value<'_>| {
-         if let Some(mut rest) = take_pending(&ok_shared)
+         if let Some(mut rest) = resumed(&ok_shared)
             && rest.apply(value.ctx(), &ok_plugin, &value)
          {
             run_request_chain(value.ctx(), rest);
@@ -254,7 +326,9 @@ fn run_request_chain<'js>(ctx: &Ctx<'js>, mut chain: RequestChain) {
       let err_plugin = plugin.clone();
       let err_fn = Function::new(ctx.clone(), move |reason: Value<'_>| {
          log::error!("[{err_plugin}] onRequest: {reason:?}");
-         if let Some(rest) = take_pending(&err_shared) {
+         if let Some(rest) = resumed(&err_shared)
+            && !rest.failed(required)
+         {
             run_request_chain(reason.ctx(), rest);
          }
       });
@@ -264,7 +338,11 @@ fn run_request_chain<'js>(ctx: &Ctx<'js>, mut chain: RequestChain) {
       })();
       if let Err(err) = attach.catch(ctx) {
          log::error!("[{plugin}] onRequest promise: {err}");
-         drop(take_pending(&shared));
+         if let Some(rest) = resumed(&shared)
+            && !rest.failed(required)
+         {
+            run_request_chain(ctx, rest);
+         }
       }
       return;
    }
@@ -278,7 +356,7 @@ struct Pending {
    path:      String,
    status:    i32,
    body:      Vec<u8>,
-   done:      Sender<(i32, Vec<u8>)>,
+   done:      discord::Deliver,
 }
 
 fn take_pending<T>(shared: &Mutex<Option<T>>) -> Option<T> {
@@ -361,13 +439,12 @@ fn run_response_chain<'js>(ctx: &Ctx<'js>, mut pending: Pending) {
       })();
       if let Err(err) = attach.catch(ctx) {
          log::error!("[{plugin}] onResponse promise: {err}");
-         // Dropping the sender causes `run_response_hooks` to deliver the
-         // original frame.
+         // Dropping its `done` delivers the original frame.
          drop(take_pending(&shared));
       }
       return;
    }
-   let _ = pending.done.send((pending.status, pending.body));
+   (pending.done)(pending.status, pending.body);
 }
 
 pub fn add_discord_hooks<'js>(
@@ -382,9 +459,13 @@ pub fn add_discord_hooks<'js>(
       "onRequest",
       Function::new(
          ctx.clone(),
-         move |ctx: Ctx<'js>, filter: Object<'js>, handler: Function<'js>| {
+         move |ctx: Ctx<'js>,
+               filter: Object<'js>,
+               handler: Function<'js>,
+               options: Opt<Value<'js>>| {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let required = cancel_on_error(&options)?;
             let parsed = discord::RequestFilter {
                method:        filter.get::<_, Option<String>>("method")?,
                path_prefix:   filter.get::<_, Option<String>>("pathPrefix")?,
@@ -395,7 +476,7 @@ pub fn add_discord_hooks<'js>(
                .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
                .request_hooks
                .borrow_mut()
-               .insert(id, (owner.clone(), handler));
+               .insert(id, (owner.clone(), handler, required));
             discord::add_request_hook(id, owner.clone(), parsed, Arc::clone(&granted));
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
                if let Some(registry) = ctx.userdata::<Registry<'js>>() {

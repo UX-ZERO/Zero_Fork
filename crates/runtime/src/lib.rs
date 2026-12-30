@@ -42,7 +42,7 @@ use crate::permissions::Permissions;
 
 pub mod account;
 pub mod arguments;
-mod atomic_file;
+pub mod atomic_file;
 pub mod capabilities;
 pub mod codecs;
 pub mod console;
@@ -59,17 +59,30 @@ pub mod local;
 pub mod located;
 pub mod markup;
 pub mod native;
+pub mod pending_delete;
 pub mod permissions;
 mod platform;
+pub mod plugin_list;
 mod plugin_platform;
 mod plugin_registry;
 pub mod presence;
 pub mod remote;
 pub mod repos;
+mod secrets;
+mod settings;
 pub mod store;
+pub mod timestamps;
 pub mod traffic;
 pub mod update;
 pub mod wasm;
+
+/// Document-start filter for `YouTube` embeds. Desktop also parses inline player data.
+#[cfg(any(target_os = "android", all(x86_desktop, any(windows, target_os = "linux"))))]
+pub const YOUTUBE_EMBED_ADS: &str = if cfg!(target_os = "android") {
+   concat!(include_str!("youtube.js"), "(false);")
+} else {
+   concat!(include_str!("youtube.js"), "(true);")
+};
 
 pub use platform::{
    Align,
@@ -80,23 +93,37 @@ pub use platform::{
    CommandOutcome,
    CommandRefusal,
    Completion,
+   ComposerTarget,
    Decoration,
+   DecorationHit,
    DialogSize,
    DialogSpec,
    DiscordBuild,
+   DmChannelMove,
+   DmListLayoutSpec,
+   DmSectionEvent,
+   DmSectionMove,
+   DmSectionOrder,
+   DmSectionSpec,
    Face,
    FloatingPanelLook,
+   FolderAct,
    Gesture,
    Glyph,
+   HeldKeys,
    Here,
    Holding,
    IconSpec,
+   ImageLens,
    Look,
    LookError,
    MenuEntry,
+   MenuSide,
    MenuTarget,
+   MessageFold,
    MountSlot,
    Notice,
+   OpenChoice,
    PageEvent,
    PageKind,
    PageControl,
@@ -112,8 +139,17 @@ pub use platform::{
    Platform,
    ProgressSpec,
    Rendered,
+   RoleColorPlace,
+   RowAlign,
+   RowLook,
+   SecretError,
    SelectEntry,
+   Share,
+   ShareSource,
+   ShareSources,
    ShortcutSpec,
+   ShortcutWait,
+   SoundSource,
    SliderMark,
    Space,
    TapModifiers,
@@ -127,11 +163,13 @@ pub use platform::{
    WasmCompletions,
    WasmDecorator,
    WasmGifAction,
+   WasmMediaAction,
    WasmTab,
    steps_fit,
 };
 
 pub use plugin_platform::PluginPlatform;
+pub use wasm::session::Busy;
 
 #[derive(Debug, flub::Error)]
 pub enum Error {
@@ -216,6 +254,10 @@ static PLATFORM: OnceLock<&'static dyn Platform> = OnceLock::new();
 /// Phoenix's Staff Settings page reads `(user.flags | flag_override) & 1`, and
 /// the platforms set that bit while this is on.
 static STAFF: AtomicBool = AtomicBool::new(false);
+/// Whether the mobile message box moves above plugin buttons when text wraps.
+static EXPAND_COMPOSER: AtomicBool = AtomicBool::new(true);
+#[cfg(any(target_os = "android", test))]
+static DEVELOPER_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Keeps every plugin off for this start without saving that over the user's
 /// choices. Set by the platform before [`start`].
@@ -343,6 +385,10 @@ pub struct Header {
    /// `// @min-sunbird <version>`, the oldest loader the plugin runs on,
    /// compared to [`update::VERSION`] as a string.
    pub min_sunbird: Option<String>,
+   /// `// @min-discord <YYYY-MM-DD>`, the oldest Discord build the plugin runs
+   /// on, by the UTC day its source was committed
+   /// ([`update::discord_outdated`]).
+   pub min_discord: Option<String>,
    /// `// @restart`, for plugins whose switch and settings apply only after
    /// Discord restarts.
    pub restart:     bool,
@@ -374,6 +420,7 @@ impl From<&str> for Header {
             },
             "enabled" => header.default_off = value == "false",
             "min-sunbird" => header.min_sunbird = Some(value.to_owned()),
+            "min-discord" => header.min_discord = Some(value.to_owned()),
             "restart" => header.restart = value != "false",
             _ => {},
          }
@@ -423,6 +470,13 @@ pub enum Control {
       chosen:  Vec<String>,
    },
    Number(f64),
+   Slider {
+      value: f64,
+      min:   f64,
+      max:   f64,
+      step:  f64,
+   },
+   Color(String),
    Button,
    Notice {
       danger: bool,
@@ -459,6 +513,8 @@ impl Control {
          | Self::Text(_)
          | Self::Secret(_)
          | Self::Number(_)
+         | Self::Slider { .. }
+         | Self::Color(_)
          | Self::Button
          | Self::Notice { .. }
          | Self::Shortcut { .. } => None,
@@ -527,6 +583,17 @@ fn after_js_hooks(
                other => other,
             }
          },
+         // The wasm hooks matched the path Phoenix asked for, and see the one
+         // the request now goes to.
+         discord::RequestAction::Rewrite { path, body } => {
+            match wasm::imports::intercept_request(wasm, method, &path, &body) {
+               discord::RequestAction::Pass => discord::RequestAction::Rewrite { path, body },
+               discord::RequestAction::Replace(body) => {
+                  discord::RequestAction::Rewrite { path, body }
+               },
+               other => other,
+            }
+         },
       };
    }
    js
@@ -541,32 +608,29 @@ pub fn intercept_response(
    path: String,
    status: i32,
    body: Vec<u8>,
-   done: std::sync::mpsc::Sender<(i32, Vec<u8>)>,
+   done: discord::Deliver,
 ) {
    let (wasm, matched) = matched
       .into_iter()
       .partition::<Vec<u64>, _>(|id| *id & wasm::OWNED != 0);
-   let done = if wasm.is_empty() {
+   let done: discord::Deliver = if wasm.is_empty() {
       done
    } else {
-      let (js_done, js_result) = std::sync::mpsc::channel::<(i32, Vec<u8>)>();
       let (method, path) = (method.clone(), path.clone());
-      wasm::session::detach(move || {
-         let Ok((status, body)) = js_result.recv() else {
-            return;
-         };
-         let _ = done.send(wasm::imports::intercept_response(
-            &wasm, &method, &path, status, body,
-         ));
-      });
-      js_done
+      Box::new(move |status, body| {
+         wasm::session::response_job(move || {
+            let (status, body) =
+               wasm::imports::intercept_response(&wasm, &method, &path, status, body);
+            done(status, body);
+         });
+      })
    };
    if matched.is_empty() {
-      let _ = done.send((status, body));
+      done(status, body);
    } else if let Some(engine) = engine() {
       engine.intercept_response(matched, method, path, status, body, done);
    } else {
-      let _ = done.send((status, body));
+      done(status, body);
    }
 }
 
@@ -641,6 +705,14 @@ pub fn wasm_on_send(text: String, channel: Option<&str>) -> Option<String> {
    wasm::imports::on_send(text, channel)
 }
 
+/// What `text` sent in `channel` would be posted as, past every plugin's send
+/// and request hooks, or `None` when one keeps it from going out. Nothing is
+/// sent. Blocks on each plugin with a hook.
+#[must_use]
+pub fn wasm_sent_as(channel: &str, text: String) -> Option<String> {
+   wasm::imports::rehearse_send(channel, text)
+}
+
 /// Whether a wasm plugin draws at `decoration`.
 #[must_use]
 pub fn wasm_decorates(decoration: Decoration) -> bool {
@@ -661,10 +733,10 @@ pub fn wasm_try_decorate(decoration: Decoration, id: u64) -> Option<Vec<Rendered
    wasm::decorations::try_render(decoration, id)
 }
 
-/// What wasm decorator `decorator` draws for `id`. Blocks on its plugin, so
-/// call it off Discord's UI threads.
-#[must_use]
-pub fn wasm_decorate_with(decorator: u64, id: u64) -> Option<Rendered> {
+/// What wasm decorator `decorator` draws for `id`, or [`Busy`] when its plugin
+/// stayed busy, so the caller can ask again. Blocks on its plugin, so call it
+/// off Discord's UI threads.
+pub fn wasm_decorate_with(decorator: u64, id: u64) -> Result<Option<Rendered>, Busy> {
    wasm::decorations::render_one(decorator, id)
 }
 
@@ -718,6 +790,35 @@ pub fn wasm_voice_join(channel: u64) -> bool {
    wasm::actions::voice_join(channel)
 }
 
+/// Sends a DM list header interaction event to the active layout owner plugin.
+pub fn wasm_dm_section(owner: Option<u64>, event: DmSectionEvent) {
+   wasm::actions::dm_section(owner, event);
+}
+
+pub use wasm::actions::wasm_decorator_clicks;
+
+/// Whether a wasm plugin asking about clicks took the click on `message`, the
+/// message's JSON.
+///
+/// Blocks on each plugin in turn, and each one hears it. A click on what
+/// a decorator drew on the message reaches its plugin alone.
+#[must_use]
+pub fn wasm_message_click(message: &str, hit: Option<DecorationHit>) -> bool {
+   wasm::actions::clicked(message, hit)
+}
+
+/// Tells the wasm plugin behind image lens `id` what zoom and size a press
+/// ended with, if it changed either.
+pub fn wasm_lens_changed(id: u64, zoom: f64, size: f64) {
+   wasm::actions::lens_changed(id, zoom, size);
+}
+
+/// Tells the wasm plugins that asked about a click on the "(edited)" mark of
+/// message `message`.
+pub fn wasm_edited_click(message: u64) {
+   wasm::actions::edited_clicked(message);
+}
+
 /// Passes what the user did on wasm page `page` to the plugin that opened it.
 pub fn wasm_page_event(page: u64, event: PageEvent) {
    wasm::pages::event(page, event);
@@ -730,7 +831,7 @@ pub fn wasm_tab_opened(tab: u64, user: u64) {
 
 /// Sends a press to the wasm button or shortcut the platform holds as `id`.
 pub fn wasm_button_pressed(id: u64) {
-   wasm::imports::pressed(id);
+   wasm::imports::pressed(id, None);
 }
 
 /// The mount slots wasm plugin `plugin` has a button in.
@@ -760,6 +861,12 @@ pub fn wasm_menu_press(action: u64, child: Option<u32>, target: MenuTarget, id: 
 /// Runs wasm GIF picker action `action` on `gif`.
 pub fn wasm_gif_press(action: u64, gif: PickedGif) {
    wasm::actions::gif_press(action, gif);
+}
+
+/// Runs wasm media button `action` on `message`, the message the pressed
+/// media is in.
+pub fn wasm_media_press(action: u64, message: &str) {
+   wasm::actions::media_press(action, message);
 }
 
 /// Redraws the platform's settings pages.
@@ -798,6 +905,33 @@ pub fn set_staff_enabled(enabled: bool) {
    if let Some(engine) = engine() {
       engine.save_choices();
    }
+}
+
+/// Whether the message box expands above plugin buttons when text wraps.
+#[must_use]
+pub fn expand_composer_enabled() -> bool {
+   EXPAND_COMPOSER.load(Ordering::Acquire)
+}
+
+/// Turns expanding the message box above plugin buttons on or off and
+/// remembers the choice across restarts.
+pub fn set_expand_composer_enabled(enabled: bool) {
+   EXPAND_COMPOSER.store(enabled, Ordering::Release);
+   if let Some(engine) = engine() {
+      engine.save_choices();
+   }
+}
+
+#[cfg(any(target_os = "android", test))]
+#[must_use]
+pub fn developer_mode() -> bool {
+   DEVELOPER_MODE.load(Ordering::Acquire)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub fn set_developer_mode(enabled: bool) {
+   DEVELOPER_MODE.store(enabled, Ordering::Release);
+   save_choices();
 }
 
 /// Whether the localhost debug shell (`127.0.0.1:4242`) is enabled.
@@ -1018,12 +1152,12 @@ fn add(
    origin: &str,
    repo: Option<&str>,
 ) -> Result<installer::Installed, Error> {
-   native::forget(&name);
+   let _guard = initial_plugins::file_lock();
    let previous = plugins().into_iter().find(|plugin| plugin.name == name);
    if bytes.starts_with(WASM_MAGIC) {
       {
          let replaced = installer::Replaced::of(previous.as_ref(), wasm::version_of(&bytes));
-         save_wasm(&name, &bytes)?;
+         save_wasm_locked(&name, &bytes, true)?;
          repos::record(&name, repo);
          needs_restart(&name);
          return Ok(installer::Installed { name, replaced });
@@ -1036,33 +1170,49 @@ fn add(
    })?;
    installer::check(&name, &source)?;
    let replaced = installer::Replaced::of(previous.as_ref(), Header::from(source.as_str()).version);
-   save_source(&name, source)?;
+   save_source_locked(&name, source, true, true)?;
    repos::record(&name, repo);
    needs_restart(&name);
    Ok(installer::Installed { name, replaced })
+}
+
+fn stage_plugin(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, Error> {
+   let pending = dir.join(format!(".{name}.pending"));
+   atomic_file::replace(&pending, bytes).map_err(io_error(&pending))?;
+   Ok(pending)
+}
+
+fn publish_plugin(name: &str, pending: &Path, file: &Path, reinstall: bool) -> Result<(), Error> {
+   let publish = || std::fs::rename(pending, file).map_err(io_error(file));
+   if reinstall {
+      native::revoke(name, publish)
+   } else {
+      publish()
+   }
 }
 
 /// Loads a wasm component as plugin `name` and writes it to
 /// `home/plugins/<name>.wasm`, replacing a JS plugin of the same name.
 pub fn save_wasm(name: &str, bytes: &[u8]) -> Result<(), Error> {
    let _guard = initial_plugins::file_lock();
-   save_wasm_locked(name, bytes)
+   save_wasm_locked(name, bytes, false)
 }
 
-fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
+fn save_wasm_locked(name: &str, bytes: &[u8], reinstall: bool) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let host = wasm::host().ok_or(Error::Wasm(wasm::WasmError::NotStarted))?;
    let dir = state.plugins_dir();
    let file = dir.join(format!("{name}.wasm"));
-   let pending = dir.join(format!(".{name}.pending"));
    // A copy this host can't run leaves the running one in place.
    let checked = host.check(name, bytes).map_err(Error::Wasm)?;
    let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;
-   std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
-   atomic_file::replace(&pending, bytes).map_err(io_error(&pending))?;
-   if let Err(err) = std::fs::rename(&pending, &file) {
+   let pending = stage_plugin(&dir, name, bytes)?;
+   if let Err(err) = publish_plugin(name, &pending, &file, reinstall) {
       let _ = std::fs::remove_file(&pending);
-      return Err(io_error(&file)(err));
+      return Err(err);
+   }
+   if reinstall {
+      native::reset_questions(name);
    }
    // Unloading the JS copy forgets every hook registered under its name, so
    // it goes before the component's `init` registers its own.
@@ -1090,36 +1240,36 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
 /// is not saved, and the version that ran before runs on.
 pub fn save_source(name: &str, source: String) -> Result<(), Error> {
    let _guard = initial_plugins::file_lock();
-   save_source_locked(name, source, true)
+   save_source_locked(name, source, true, false)
 }
 
-fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<(), Error> {
+fn save_source_locked(
+   name: &str,
+   source: String,
+   enable_new: bool,
+   reinstall: bool,
+) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let dir = state.plugins_dir();
    let file = dir.join(format!("{name}.js"));
-   // Written beside the plugin first, so a crash leaves its file whole.
-   let pending = dir.join(format!(".{name}.pending"));
-   let write = || {
-      std::fs::create_dir_all(&dir)?;
-      let mut handle = std::fs::File::create(&pending)?;
-      std::io::Write::write_all(&mut handle, source.as_bytes())?;
-      handle.sync_all()
-   };
-   write().map_err(io_error(&pending))?;
-   let started = engine().map_or(Ok(()), |mut engine| {
-      engine.install(name, source, enable_new)
+   let pending = stage_plugin(&dir, name, source.as_bytes())?;
+   // Switching formats never carries a component's permission over to JS.
+   let reinstall = reinstall || wasm_owner(name).is_some();
+   let mut engine = state.js.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   let result = engine.install(name, source, enable_new, reinstall, || {
+      publish_plugin(name, &pending, &file, reinstall)
    });
-   if let Err(error) = started {
+   drop(engine);
+   if let Err(error) = result {
       let _ = std::fs::remove_file(&pending);
-      return Err(Error::PluginStart {
-         name: name.to_owned(),
-         error,
-      });
+      return Err(error);
    }
    plugins_changed();
-   std::fs::rename(&pending, &file).map_err(io_error(&file))?;
-   if let Some(host) = wasm_owner(name) {
-      host.unload(name);
+   let owned = wasm_owner(name).is_some();
+   if let Some(host) = wasm::host() {
+      host.replace(name);
+   }
+   if owned {
       let component = dir.join(format!("{name}.wasm"));
       match std::fs::remove_file(&component) {
          Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
@@ -1186,6 +1336,12 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
       repos::record(name, None);
       let Some(prepared) = prepared else {
          host.unload(name);
+         // Or it would come back with its old switch and settings once
+         // installed anew.
+         if let Some(engine) = engine() {
+            engine.forget_settings(name);
+            engine.save_choices();
+         }
          return Ok(Uninstalled::Removed);
       };
       host.activate_bundled(name, prepared, state.storage_path(name));

@@ -15,16 +15,20 @@
 pub mod actions;
 pub mod appearance;
 pub mod completions;
+pub mod folds;
 mod bindings;
 pub mod commands;
 pub mod decorations;
 pub mod endpoint;
 pub mod entities;
+mod database;
+pub mod files;
 pub mod imports;
 pub mod json;
 pub mod pages;
 pub mod picks;
 pub mod regex;
+mod secrets;
 pub mod session;
 pub mod tabs;
 
@@ -126,6 +130,8 @@ pub enum WasmError {
    Manifest { name: String },
    #[error("{name}: needs Sunbird {min} or newer")]
    TooOld { name: String, min: String },
+   #[error("{name}: needs a Discord build from {min} or later, update Discord")]
+   DiscordTooOld { name: String, min: String },
    /// The plugin imports a function or type this host lacks: one added after
    /// this Sunbird, or one removed since the plugin was built.
    #[error("{name}: built for another Sunbird, check for updates ({detail})")]
@@ -148,6 +154,7 @@ struct Manifest {
    #[serde(default)]
    enabled:     Option<bool>,
    min_sunbird: Option<String>,
+   min_discord: Option<String>,
    #[serde(default)]
    restart:     bool,
 }
@@ -160,16 +167,18 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 23] = [
+const GRANTED: &[(&str, Option<Permission>)] = &[
    ("types", None),
    ("entities", None),
    ("host", None),
    ("log", None),
    ("storage", None),
+   ("secrets", None),
    ("settings", None),
    ("ui", None),
    ("tweaks", None),
    ("appearance", None),
+   ("sounds", None),
    ("commands", None),
    ("regex", None),
    ("json", None),
@@ -179,9 +188,13 @@ const GRANTED: [(&str, Option<Permission>); 23] = [
    ("discord", Some(Permission::DiscordRead)),
    ("discord-write", Some(Permission::DiscordWrite)),
    ("http", Some(Permission::Http)),
+   ("database", Some(Permission::Database)),
+   ("files", Some(Permission::Files)),
+   ("file-picker", Some(Permission::FilePicker)),
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
    ("gateway-send", Some(Permission::GatewaySend)),
+   ("global-shortcuts", Some(Permission::GlobalShortcuts)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -191,7 +204,12 @@ pub struct Guest {
    plugin:   Arc<Shared>,
    /// The session that owns this store, which registrations hold.
    session:  Weak<Session>,
+   /// A fresh allocation per session. Taken before the stopping handler runs.
+   secret_owner: Option<Arc<str>>,
    table:    ResourceTable,
+   /// Gateway entries awaiting acknowledgement in this store only.
+   applying: Vec<u64>,
+   recording: Option<u64>,
    /// What each held switch holds, by setting key.
    holds:    BTreeMap<String, imports::Held>,
    /// The shortcuts the platform listens for, by setting key.
@@ -206,23 +224,49 @@ pub struct Guest {
    /// the call may use.
    cpu_at:   Duration,
    allowed:  Duration,
-   /// Why `init` refused, which the executor turns into the failed state.
-   refused:  Option<String>,
+   /// `None` until `init` returns. The executor turns a refusal into the failed state.
+   init:     Option<Result<(), String>>,
+   /// While `on-request` runs on a request that can be held: the token the
+   /// plugin asked to hold it under, if it did.
+   hold:     imports::HoldAsk,
+   /// While `message-clicked` runs: where the click landed.
+   clicked:       bindings::sunbird::plugin::ui::ClickSpot,
+   clicked_piece: Option<bindings::sunbird::plugin::ui::ClickedPiece>,
+   /// One entry per in-flight composer press. Async handlers can overlap.
+   composers:     Vec<crate::ComposerTarget>,
 }
 
 /// A plugin's state that outlives its store across restarts.
 pub struct Shared {
    name:        String,
    permissions: Arc<Permissions>,
-   specs:       Mutex<Vec<bindings::sunbird::plugin::settings::Spec>>,
+   specs:       Mutex<Vec<imports::Definition>>,
    shortcuts:   Mutex<Vec<bindings::sunbird::plugin::settings::Shortcut>>,
    chosen:      Mutex<BTreeMap<String, Chosen>>,
    storage:     PathBuf,
    io:          Mutex<Io>,
    stored:      Arc<Mutex<imports::Stored>>,
+   database:    Mutex<Option<rusqlite::Connection>>,
 }
 
 impl Shared {
+   fn accept_setting(&self, key: &str, value: Chosen) -> Option<Chosen> {
+      if let Some(spec) = lock(&self.specs)
+         .iter()
+         .find(|spec| spec.setting.key == key)
+      {
+         return spec.setting.control.accept(value);
+      }
+      lock(&self.shortcuts)
+         .iter()
+         .find(|shortcut| shortcut.key == key)
+         .and_then(|shortcut| {
+            imports::shortcut_setting(shortcut, None)
+               .control
+               .accept(value)
+         })
+   }
+
    /// Hands this plugin's secret settings to the logger to scrub, since its
    /// own log lines and errors pass through the same console as JS plugins'.
    fn redact_secrets(&self) {
@@ -230,7 +274,7 @@ impl Shared {
       let secrets = lock(&self.specs)
          .iter()
          .filter_map(|spec| {
-            match imports::setting_of(spec, chosen.get(&spec.key)).control {
+            match spec.current(&chosen) {
                crate::Control::Secret(value) => Some(value),
                _ => None,
             }
@@ -247,6 +291,9 @@ pub struct Exports {
    settings:      Option<handlers::settings_handler::Guest>,
    ui:            Option<handlers::ui_handler::Guest>,
    menu:          Option<handlers::menu_handler::Guest>,
+   click:         Option<handlers::click_handler::Guest>,
+   lens:          Option<handlers::lens_handler::Guest>,
+   edited:        Option<handlers::edited_handler::Guest>,
    gateway:       Option<handlers::gateway_handler::Guest>,
    rewrite:       Option<handlers::rewrite_handler::Guest>,
    discord:       Option<handlers::discord_handler::Guest>,
@@ -260,7 +307,9 @@ pub struct Exports {
    gif:           Option<handlers::gif_handler::Guest>,
    voice:         Option<handlers::voice_join_handler::Guest>,
    account:       Option<handlers::account_handler::Guest>,
+   stopping:      Option<handlers::stopping_handler::Guest>,
    gateway_send:  Option<handlers::gateway_send_handler::Guest>,
+   dm_list:       Option<handlers::dm_list_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -284,6 +333,9 @@ impl Exports {
          settings:      optional!(settings_handler),
          ui:            optional!(ui_handler),
          menu:          optional!(menu_handler),
+         click:         optional!(click_handler),
+         lens:          optional!(lens_handler),
+         edited:        optional!(edited_handler),
          gateway:       optional!(gateway_handler),
          rewrite:       optional!(rewrite_handler),
          discord:       optional!(discord_handler),
@@ -297,7 +349,9 @@ impl Exports {
          gif:           optional!(gif_handler),
          voice:         optional!(voice_join_handler),
          account:       optional!(account_handler),
+         stopping:      optional!(stopping_handler),
          gateway_send:  optional!(gateway_send_handler),
+         dm_list:       optional!(dm_list_handler),
       })
    }
 }
@@ -405,6 +459,9 @@ pub struct Host {
    plugins: Mutex<BTreeMap<String, Arc<Plugin>>>,
    /// The components the patcher bundled, which a Discord update carries over.
    bundled: Mutex<BTreeMap<String, Source>>,
+   /// The sessions of plugins turned off or removed whose last call still
+   /// runs, by plugin.
+   leaving: Mutex<BTreeMap<String, Arc<Session>>>,
    clock:   Clock,
    cache:   PathBuf,
 }
@@ -418,6 +475,25 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[must_use]
 pub fn host() -> Option<&'static Host> {
    HOST.get()
+}
+
+/// Android added `membarrier` to the app seccomp allowlist in API 29
+/// (Android 10). Earlier 64-bit devices kill the process with `SIGSYS` when
+/// Cranelift flushes a newly published JIT image's pipeline.
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn android_needs_pulley() -> bool {
+   const MEMBARRIER_API: u32 = 29;
+   let mut value = [0u8; 92];
+   // SAFETY: `ro.build.version.sdk` is NUL-terminated and `value` holds
+   // Bionic's `PROP_VALUE_MAX` (92) bytes.
+   let len = unsafe {
+      libc::__system_property_get(c"ro.build.version.sdk".as_ptr(), value.as_mut_ptr().cast())
+   };
+   usize::try_from(len)
+      .ok()
+      .and_then(|len| std::str::from_utf8(&value[..len]).ok())
+      .and_then(|sdk| sdk.trim().parse::<u32>().ok())
+      .is_some_and(|api| api < MEMBARRIER_API)
 }
 
 /// Starts the engine. Plugins load afterwards through [`Host::load`].
@@ -445,15 +521,23 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
    if cfg!(target_pointer_width = "64") {
       config.memory_reservation(128 << 20);
    }
-   // iOS forbids writable executable pages, so it runs Pulley bytecode
-   // there, without the signal handlers native code traps through.
+   // iOS forbids writable executable pages, and Android before API 29
+   // (Android 10) kills the process with SIGSYS on the `membarrier` syscall
+   // Cranelift's aarch64 icache flush calls, so both run Pulley bytecode.
    let pulley = if cfg!(target_pointer_width = "32") {
       Some("pulley32")
    } else if cfg!(target_os = "ios") {
       config.signals_based_traps(false);
       Some("pulley64")
    } else {
-      None
+      #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+      {
+         android_needs_pulley().then_some("pulley64")
+      }
+      #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+      {
+         None
+      }
    };
    if let Some(pulley) = pulley {
       config.target(pulley).map_err(failed("engine"))?;
@@ -480,10 +564,15 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
          linker,
          plugins: Mutex::new(BTreeMap::new()),
          bundled: Mutex::new(BTreeMap::new()),
+         leaving: Mutex::new(BTreeMap::new()),
          clock,
          cache,
       }
    }))
+}
+
+fn forget_secrets(name: &str) {
+   crate::console::redact(crate::console::Owner::Wasm(name.to_owned()), []);
 }
 
 fn hash(value: &impl std::hash::Hash) -> u64 {
@@ -782,6 +871,7 @@ impl Host {
          author:      manifest.author,
          default_off: manifest.enabled == Some(false),
          min_sunbird: manifest.min_sunbird,
+         min_discord: manifest.min_discord,
          restart:     manifest.restart,
       };
       let crc = crc32fast::hash(bytes);
@@ -800,6 +890,7 @@ impl Host {
             specs:       Mutex::new(Vec::new()),
             shortcuts:   Mutex::new(Vec::new()),
             chosen:      Mutex::new(chosen),
+            database:    Mutex::default(),
             stored:      imports::stored(&storage),
             storage,
             io:          Mutex::default(),
@@ -813,7 +904,9 @@ impl Host {
       let previous = lock(&self.plugins).insert(name.to_owned(), Arc::clone(&plugin));
       if let Some(previous) = previous {
          previous.stop(Lifecycle::Off);
+         crate::native::cancel_questions(name);
       }
+      self.cut_short(name);
       let Some(pre) = pre else {
          return false;
       };
@@ -830,7 +923,10 @@ impl Host {
       let guest = Guest {
          plugin:   Arc::clone(&plugin.shared),
          session:  Arc::downgrade(&session),
+         secret_owner: Some(crate::secrets::owner(crate::update::Format::Wasm, &plugin.shared.name)),
          table:    ResourceTable::new(),
+         applying: Vec::new(),
+         recording: None,
          holds:    BTreeMap::new(),
          keys:     BTreeMap::new(),
          gif_handler:   false,
@@ -839,7 +935,11 @@ impl Host {
          burst:    Duration::ZERO,
          cpu_at:   Duration::ZERO,
          allowed:  Duration::ZERO,
-         refused:  None,
+         init:     None,
+         hold:     imports::HoldAsk::Closed,
+         clicked:       bindings::sunbird::plugin::ui::ClickSpot::Message,
+         clicked_piece: None,
+         composers:     Vec::new(),
       };
       let mut store = session::store(&self.engine, guest);
       session::arm(&mut store, INSTANTIATE_BUDGET);
@@ -873,9 +973,7 @@ impl Host {
       session.run(Box::new(move |accessor, instance| {
          Box::pin(async move {
             let started = instance.lifecycle.call_init(accessor).await?;
-            if let Err(message) = started {
-               accessor.with(|mut access| access.get().refused = Some(message));
-            }
+            accessor.with(|mut access| access.get().init = Some(started));
             Ok(())
          })
       }));
@@ -1006,7 +1104,7 @@ impl Host {
          return Err(crate::ToggleError::Unsupported);
       }
       if !enabled {
-         plugin.stop(Lifecycle::Off);
+         self.leave(&plugin);
          return Ok(());
       }
       let token = token();
@@ -1017,6 +1115,7 @@ impl Host {
          }
          *state = Lifecycle::Starting { token, traps: 0 };
       }
+      self.cut_short(name);
       self.restart(&plugin, token);
       Ok(())
    }
@@ -1030,8 +1129,16 @@ impl Host {
       choices_path: &Path,
       bundled: BTreeMap<String, Vec<u8>>,
    ) -> Vec<String> {
+      // Client Theme moved to the desktop Themes tab. Old copies would
+      // clear the user's saved theme when they start.
+      let retired = |name: &str| {
+         name == "client-theme" || crate::js::RETIRED.iter().any(|(old, _)| *old == name)
+      };
       let mut found = BTreeMap::new();
       for (name, bytes) in bundled {
+         if retired(&name) {
+            continue;
+         }
          let source = self.store_bundled(&bytes);
          lock(&self.bundled).insert(name.clone(), source.clone());
          found.insert(name, Ok((source, bytes)));
@@ -1046,6 +1153,7 @@ impl Host {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|_| path.extension().is_some_and(|ext| ext == "wasm"))
+            .filter(|name| !retired(name))
             .map(str::to_owned)
          else {
             continue;
@@ -1124,16 +1232,84 @@ impl Host {
       (enabled, disabled)
    }
 
+   /// Removes a plugin after its last call.
    pub fn unload(&self, name: &str) {
       let plugin = lock(&self.plugins).remove(name);
       if let Some(plugin) = plugin {
-         plugin.stop(Lifecycle::Off);
-         crate::console::redact(crate::console::Owner::Wasm(name.to_owned()), []);
+         self.leave(&plugin);
+         self.forget_if_gone(name);
       }
+   }
+
+   /// Removes a plugin at once, or ends the last call of a removed one, for
+   /// the JS plugin that took its place.
+   pub fn replace(&self, name: &str) {
+      let plugin = lock(&self.plugins).remove(name);
+      if let Some(plugin) = plugin {
+         plugin.stop(Lifecycle::Off);
+      }
+      self.cut_short(name);
+      self.forget_if_gone(name);
+   }
+
+   /// Turns `plugin` off as the user asked, after its last call.
+   fn leave(&self, plugin: &Plugin) {
+      let session = {
+         let mut state = lock(&plugin.state);
+         match std::mem::replace(&mut *state, Lifecycle::Off) {
+            Lifecycle::Running { session, .. } => {
+               lock(&self.leaving).insert(plugin.shared.name.clone(), Arc::clone(&session));
+               Some(session)
+            },
+            _ => None,
+         }
+      };
+      if let Some(session) = session {
+         session.finish();
+      }
+      crate::native::unload(&plugin.shared.name);
+   }
+
+   /// Ends the last call of the plugin `name` if it still runs.
+   fn cut_short(&self, name: &str) {
+      let leaving = lock(&self.leaving).remove(name);
+      if let Some(leaving) = leaving {
+         leaving.close();
+      }
+   }
+
+   /// Closes `session` after its last call. A removed plugin's secrets are
+   /// scrubbed from its log lines until then.
+   fn left(&self, session: &Arc<Session>) {
+      let name = &session.shared.name;
+      {
+         let mut leaving = lock(&self.leaving);
+         if !leaving
+            .get(name)
+            .is_some_and(|now| Arc::ptr_eq(now, session))
+         {
+            return;
+         }
+         leaving.remove(name);
+      }
+      session.close();
+      self.forget_if_gone(name);
+   }
+
+   fn forget_if_gone(&self, name: &str) {
+      // A replacement must not register its secrets between the check and the clear.
+      let plugins = lock(&self.plugins);
+      if !plugins.contains_key(name) && !lock(&self.leaving).contains_key(name) {
+         forget_secrets(name);
+      }
+      drop(plugins);
    }
 
    pub fn set_setting(&self, name: &str, key: &str, value: Chosen) {
       let Some(plugin) = self.plugin(name) else {
+         return;
+      };
+      let Some(value) = plugin.shared.accept_setting(key, value) else {
          return;
       };
       lock(&plugin.shared.chosen).insert(key.to_owned(), value.clone());
@@ -1337,8 +1513,13 @@ impl Plugin {
          installed: true,
          header: self.header.clone(),
          settings: specs
-            .iter()
-            .map(|spec| imports::setting_of(spec, chosen.get(&spec.key)))
+            .into_iter()
+            .map(|spec| {
+               Setting {
+                  control: spec.current(&chosen),
+                  ..spec.setting
+               }
+            })
             .chain(
                shortcuts
                   .iter()
@@ -1354,8 +1535,16 @@ impl Plugin {
 #[derive(Default)]
 pub struct Choices {
    /// `None` when the user never toggled it, so its default applies.
-   pub(super) enabled: Option<bool>,
+   pub enabled: Option<bool>,
    chosen:             BTreeMap<String, Chosen>,
+}
+
+impl Choices {
+   /// A saved setting, before the plugin applies its defaults.
+   #[must_use]
+   pub fn setting(&self, key: &str) -> Option<&Chosen> {
+      self.chosen.get(key)
+   }
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -1497,6 +1686,15 @@ fn vet(name: &str, bytes: &[u8]) -> Result<Manifest, WasmError> {
          min:  min.clone(),
       });
    }
+   if manifest.platform.supported()
+      && let Some(min) = &manifest.min_discord
+      && crate::update::discord_outdated(min)
+   {
+      return Err(WasmError::DiscordTooOld {
+         name: name.to_owned(),
+         min:  min.clone(),
+      });
+   }
    Ok(manifest)
 }
 
@@ -1544,6 +1742,20 @@ mod platform_tests {
    }
 
    #[test]
+   fn old_client_theme_is_skipped_on_disk_and_in_bundles() {
+      let dir = std::env::temp_dir().join(format!("sunbird-retired-{}", std::process::id()));
+      std::fs::create_dir_all(&dir).unwrap();
+      let host = start(&dir).unwrap();
+      let bytes = foreign_component("retired");
+      std::fs::write(dir.join("client-theme.wasm"), &bytes).unwrap();
+      let bundled = BTreeMap::from([("client-theme".to_owned(), bytes)]);
+      host.load_installed(&dir, &dir.join("plugins.json"), bundled);
+      assert!(host.plugin("client-theme").is_none());
+      assert!(host.bundled("client-theme").is_none());
+      let _ = std::fs::remove_dir_all(dir);
+   }
+
+   #[test]
    fn foreign_component_stays_listed_without_a_session() {
       // A valid component containing only a manifest. It has no lifecycle export to start.
       let bytes = foreign_component("a");
@@ -1568,6 +1780,17 @@ mod platform_tests {
       assert!(plugin.session().is_none());
       assert!(host.toggled().0.iter().any(|enabled| enabled == name));
       host.unload(name);
+   }
+
+   #[test]
+   fn a_discord_with_no_build_date_runs_every_plugin() {
+      // Tests have no platform, so the running Discord's day is unknown.
+      let bytes = component(r#"{"description":"dated","min-discord":"2999-01-01"}"#);
+      assert_eq!(
+         manifest(&bytes).unwrap().min_discord.as_deref(),
+         Some("2999-01-01")
+      );
+      assert!(vet("dated", &bytes).is_ok());
    }
 
    #[test]

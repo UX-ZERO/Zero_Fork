@@ -22,6 +22,7 @@ const out = dev ? `${args[1]}/` : fileURLToPath(new URL('../plugins/', import.me
 const only = dev ? args.slice(2) : [];
 interface Listed {
   name: string;
+  version?: string;
   description: string;
   warning?: string;
   platform?: Phoenix.Manifest['platform'];
@@ -30,7 +31,14 @@ interface Listed {
 // One line per plugin from crates/plugin-pack.
 interface Packed {
   name: string;
-  manifest: { description: string; version?: string; warning?: string; unlisted?: boolean; platform?: Phoenix.Manifest['platform'] };
+  manifest: {
+    description: string;
+    version?: string;
+    warning?: string;
+    unlisted?: boolean;
+    platform?: Phoenix.Manifest['platform'];
+    'min-discord'?: string;
+  };
 }
 
 // web/discord.json's `loaders`, a Discord build that this Sunbird no longer runs on mapped to the last release
@@ -80,10 +88,28 @@ const discordLoaders = (): Record<string, DiscordLoader> => {
   return map;
 };
 
+// The runtime reads one manifest field per leading comment line.
+const banner = (m: Phoenix.Manifest) => [
+  `description ${m.description}`,
+  `version ${m.version}`,
+  `author ${m.author}`,
+  m.platform && `platform ${[m.platform].flat().join(',')}`,
+  m.enabled === false && 'enabled false',
+  m.warning && `warning ${m.warning}`,
+  m.unlisted && 'unlisted',
+  m.minSunbird && `min-sunbird ${m.minSunbird}`,
+  m.minDiscord && `min-discord ${m.minDiscord}`,
+  m.restart && 'restart',
+  m.permissions?.length && `permissions ${m.permissions.join(' ')}`,
+].flatMap((field) => field ? [`// @${field.replace(/[\r\n\u2028\u2029]+/g, ' ')}`] : []).join('\n');
+
 const index: Listed[] = [];
 const wasm: string[] = [];
 // Each plugin's version, which crates/runtime/src/update.rs compares to decide whether it updates.
 const versions: Record<string, string> = {};
+// Each plugin's oldest Discord build, by the day its source was committed, so the runtime holds back an update the
+// running Discord is too old for instead of replacing a copy that works.
+const minDiscord: Record<string, string> = {};
 for (const name of readdirSync(`${root}plugins`).sort()) {
   const entry = `${root}plugins/${name}/src/index.ts`;
   if (!existsSync(entry) || (only.length > 0 && !only.includes(name))) continue;
@@ -92,11 +118,14 @@ for (const name of readdirSync(`${root}plugins`).sort()) {
   if (manifest.unlisted && !dev) continue;
   const r = spawnSync(esbuild, [entry, '--bundle', '--format=iife', '--target=es2023', '--log-level=warning', `--banner:js=${banner(manifest)}`, `--outfile=${out}${name}.js`],
     { stdio: 'inherit' });
+  if (r.error) throw r.error;
   if (r.status !== 0) process.exit(r.status ?? 1);
   versions[name] = manifest.version;
+  if (manifest.minDiscord) minDiscord[name] = manifest.minDiscord;
   index.push({
     name,
     description: manifest.description,
+    version: manifest.version,
     platform: manifest.platform,
     ...(manifest.warning ? { warning: manifest.warning } : {}),
   });
@@ -124,9 +153,11 @@ for (const line of manifests.split('\n').filter(Boolean)) {
   if (manifest.unlisted && !dev) continue;
   wasm.push(name);
   if (manifest.version) versions[name] = manifest.version;
+  if (manifest['min-discord']) minDiscord[name] = manifest['min-discord'];
   index.push({
     name,
     description: manifest.description,
+    version: manifest.version,
     platform: manifest.platform,
     ...(manifest.warning ? { warning: manifest.warning } : {}),
     format: 'wasm',
@@ -183,10 +214,14 @@ if (existsSync(so)) {
   // `"<loader file>": <crc>` line of this file, so the map must never repeat either.
   const discord_loaders = discordLoaders();
   const plugin_versions = Object.fromEntries(Object.entries(versions).sort(([a], [b]) => a.localeCompare(b)));
+  const plugin_min_discord = Object.fromEntries(Object.entries(minDiscord).sort(([a], [b]) => a.localeCompare(b)));
   writeFileSync(
     fileURLToPath(new URL('../version.json', import.meta.url)),
-    JSON.stringify({ loader, loader_crcs, launcher_crcs, plugins, wasm_plugins, plugin_versions, discord_loaders }, null, 2)
-      + '\n',
+    JSON.stringify(
+      { loader, loader_crcs, launcher_crcs, plugins, wasm_plugins, plugin_versions, plugin_min_discord, discord_loaders },
+      null,
+      2,
+    ) + '\n',
   );
 } else {
   console.log('no libphoenix-android-arm64.so, leaving web/version.json as it is');

@@ -87,10 +87,14 @@ let
         ]
         ++ map files selected
         ++ lib.optional config ../.cargo
+        ++ lib.optional (has "phoenix-ui-desktop" || has "phoenix-runtime-mobile") ../crates/keychain.rs
         ++ lib.optional (has "phoenix-hook") ../crates/platform.rs
         ++ lib.optional (has "phoenix-runtime") ../wit
         ++ lib.optional (has "phoenix-runtime-desktop") ../crates/inject
-        ++ lib.optional (has "phoenix-inject") ../crates/loader/winres.rs
+        ++ lib.optionals (has "phoenix-inject") [
+          ../crates/loader/winres.rs
+          ../crates/ui-desktop/src/tools.sunbird.Sunbird.png
+        ]
         ++ lib.optional (tests && has "phoenix-themes") ../docs/element-rules.md
         ++
           lib.optionals (has "plugin-harness" && builtins.pathExists ../crates/plugin-harness/src/calls.rs)

@@ -103,12 +103,52 @@ struct Drawn {
 /// is used, so the OS origin never matters.
 struct Drag {
    panel: u64,
-   grab:  (f32, f32),
+   grab:  phoenix_ui_desktop::Pointer,
    from:  (f32, f32),
+   moved: bool,
+}
+
+impl Drag {
+   /// A press alone must not replace the requested corner with the one a
+   /// narrow window draws. Once moved, a drag can return to its starting point.
+   fn target(&mut self, at: (f32, f32)) -> Option<(f32, f32)> {
+      if !self.moved && at == (self.grab.x, self.grab.y) {
+         return None;
+      }
+      self.moved = true;
+      Some((
+         self.from.0 + (at.0 - self.grab.x),
+         self.from.1 + (at.1 - self.grab.y),
+      ))
+   }
+}
+
+#[test]
+fn a_press_alone_keeps_the_requested_panel_corner() {
+   let start = (640.4, 185.6);
+   let mut drag = Drag {
+      panel: 1,
+      grab:  phoenix_ui_desktop::Pointer {
+         x:            start.0,
+         y:            start.1,
+         primary_down: true,
+         #[cfg(target_os = "linux")]
+         press:        1,
+      },
+      from:  (600.0, 160.0),
+      moved: false,
+   };
+   assert_eq!(drag.target(start), None);
+   assert!(!drag.moved);
+   assert_eq!(drag.target((620.4, 185.6)), Some((580.0, 160.0)));
+   assert_eq!(drag.target(start), Some(drag.from));
 }
 
 static FLOATING_PANELS: Mutex<Vec<FloatingPanel>> = Mutex::new(Vec::new());
 static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
+static SIZE_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static FRAME_SIZE: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 /// Whether the press being dispatched landed on a control inside a card. A
 /// card that drags anywhere hears a press after the control under the
 /// pointer does, since the bubble phase runs innermost first, so a mark left
@@ -167,6 +207,10 @@ fn clear_control_press() {
 
 /// What a floating panel draws around its sections.
 #[derive(Clone, Copy)]
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "each chrome option is its own flag, as in the plugin API"
+)]
 pub struct Chrome {
    /// Whether a press anywhere on the card drags it, not only its header.
    pub drag_anywhere: bool,
@@ -174,6 +218,8 @@ pub struct Chrome {
    /// collapse or close it.
    pub minimizable:   bool,
    pub closable:      bool,
+   /// Whether a press outside the card closes it, as its close control does.
+   pub close_outside: bool,
    pub max_height:    PanelHeight,
    pub width:         PanelWidth,
    /// What the plugin allows the card's width to be. None either way is no
@@ -190,6 +236,7 @@ impl Default for Chrome {
          drag_anywhere: false,
          minimizable:   true,
          closable:      true,
+         close_outside: false,
          max_height:    PanelHeight::Standard,
          width:         PanelWidth::Standard,
          min_width:     None,
@@ -376,16 +423,26 @@ fn clamp(at: (f32, f32), panel: &FloatingPanel) -> (f32, f32) {
    )
 }
 
-/// Discord's window in points: the OS's answer, or on Linux, where nothing
-/// answers it, what the panels' own stack last measured.
-fn window_size() -> Option<(f32, f32)> {
+/// A plugin can ask for the size before opening its first panel. Linux
+/// needs a full-window listener to measure it on the next pointer move.
+pub fn plugin_window_size() -> Option<(f32, f32)> {
+   if cfg!(all(target_os = "linux", x86_desktop)) && !SIZE_REQUESTED.swap(true, Ordering::Relaxed) {
+      crate::modal::refresh_overlays();
+   }
+   window_size()
+}
+
+/// Discord's window in the points GPUI uses for floating panels.
+pub fn window_size() -> Option<(f32, f32)> {
    let asked = phoenix_ui_desktop::window_size();
+   #[cfg(target_os = "macos")]
+   let asked = asked.or_else(|| *FRAME_SIZE.lock().unwrap_or_else(PoisonError::into_inner));
    #[cfg(all(target_os = "linux", x86_desktop))]
    let asked = asked.or_else(crate::window_track::size);
    asked
 }
 
-fn window_height() -> Option<f32> {
+pub fn window_height() -> Option<f32> {
    window_size().map(|(_, height)| height)
 }
 
@@ -426,20 +483,24 @@ fn body_width(panel: &Drawn) -> crate::modal::BodyWidth {
 /// the frame asks for the next one.
 fn step_drag() -> bool {
    let mut drag = drag();
-   let Some(live) = drag.as_ref() else {
+   let Some(live) = drag.as_mut() else {
       return false;
    };
    // A released button ends the drag, and so does a pointer that answers
    // nothing (Linux's reader goes quiet outside Discord's window). A release
    // still carries where the pointer let go, which may be past the last frame.
-   let pointer = phoenix_ui_desktop::pointer();
+   let pointer = live.grab.during_drag();
    let held = pointer.is_some_and(|at| at.primary_down);
    let (panel, from) = (live.panel, live.from);
-   let to = pointer.map(|at| (from.0 + at.x - live.grab.0, from.1 + at.y - live.grab.1));
+   let to = pointer.and_then(|at| live.target((at.x, at.y)));
+   let moved = live.moved;
    if !held {
       *drag = None;
    }
    drop(drag);
+   if !moved {
+      return held;
+   }
    let mut panels = panels();
    let Some(found) = panels.iter_mut().find(|found| found.id == panel) else {
       // The panel closed under the drag.
@@ -509,17 +570,14 @@ fn begin_drag(panel: u64) {
    };
    // A drag starts from the drawn corner, which a narrow window pulled
    // inwards, or the pointer would move without the panel at first.
-   let mut held = panels();
-   let Some(found) = held.iter_mut().find(|found| found.id == panel) else {
+   let Some(from) = read_panel(panel, |found| clamp(found.at, found)) else {
       return;
    };
-   found.at = clamp(found.at, found);
-   let from = found.at;
-   drop(held);
    *drag() = Some(Drag {
       panel,
-      grab: (pointer.x, pointer.y),
+      grab: pointer,
       from,
+      moved: false,
    });
    // Nothing else repaints while the pointer is over our overlay.
    crate::modal::refresh_overlays();
@@ -540,12 +598,19 @@ fn toggle_minimized(panel: u64) {
 }
 
 /// Every panel, stacked over the window in one absolutely positioned
-/// container, or `None` when there are none.
+/// container, or `None` when there are none and nothing is to be measured.
 ///
 /// # Safety
 ///
 /// Called during a GPUI render with its live `window` and `app` pointers.
 pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+   // AppKit geometry is main-thread only. A worker holding the JS lock
+   // must not block on the UI thread to read it.
+   #[cfg(target_os = "macos")]
+   {
+      *FRAME_SIZE.lock().unwrap_or_else(PoisonError::into_inner) =
+         phoenix_ui_desktop::window_size();
+   }
    let dragging = step_drag();
    let drawn: Vec<Drawn> = panels()
       .iter()
@@ -567,7 +632,11 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    // table the draw registers into again, so each frame drops the tables of
    // panels the list no longer holds.
    crate::modal::retain_panel_actions(&drawn.iter().map(|panel| panel.id).collect::<Vec<u64>>());
-   if drawn.is_empty() {
+   // Plugins and the server row can need this stack's bounds without a panel.
+   let measures = cfg!(all(target_os = "linux", x86_desktop))
+      && (SIZE_REQUESTED.load(Ordering::Relaxed) || crate::elements::pads_body());
+   if drawn.is_empty() && !measures {
+      crate::modal::take_panel_menu(window, app);
       return None;
    }
    // The container spans the window but carries no background and takes no
@@ -582,6 +651,22 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    // window's.
    #[cfg(all(target_os = "linux", x86_desktop))]
    crate::window_track::track(&mut stack);
+   // A panel that closes on a press outside it lies over a full-window
+   // backdrop: a card swallows its own presses, so a press that lands here
+   // missed every card, and it closes the frontmost panel that asked and
+   // stops there instead of reaching Discord underneath.
+   let closes_outside = drawn.iter().rev().find(|panel| panel.chrome.close_outside);
+   if let Some(id) = closes_outside.map(|panel| panel.id)
+      && let Some(mut backdrop) = gpui::raw_div()
+   {
+      gpui::style_div(&mut backdrop, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.lengths(&s.at.inset, gpui_px(0.0));
+      });
+      if crate::modal::listen_mouse_down(&mut backdrop, id as *mut u8, &OUTSIDE_VTBL) {
+         stack = gpui::push_div(stack, backdrop);
+      }
+   }
    for panel in drawn {
       // Its actions are registered again below, in the order they were, so
       // a press from the frame before still runs its own.
@@ -592,6 +677,9 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       {
          stack = gpui::push_div(stack, frame);
       }
+   }
+   if let Some(menu) = crate::modal::take_panel_menu(window, app) {
+      stack = gpui::push_div(stack, menu);
    }
    if dragging {
       crate::modal::schedule_next_frame(window, app);
@@ -793,6 +881,7 @@ static CONTROL_VTBL: RcFnVtbl = RcFnVtbl::zst(control_press as *const c_void);
 static RAISE_VTBL: RcFnVtbl = RcFnVtbl::zst(raise_press as *const c_void);
 static DRAG_VTBL: RcFnVtbl = RcFnVtbl::zst(drag_press as *const c_void);
 static CLOSE_VTBL: RcFnVtbl = RcFnVtbl::zst(close_press as *const c_void);
+static OUTSIDE_VTBL: RcFnVtbl = RcFnVtbl::zst(outside_press as *const c_void);
 static MINIMIZE_VTBL: RcFnVtbl = RcFnVtbl::zst(minimize_press as *const c_void);
 
 /// A press that landed on a control, which the card above it then leaves
@@ -871,20 +960,44 @@ unsafe fn close_press(
 ) {
    let _ = std::panic::catch_unwind(|| {
       if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
-         let id = data as u64;
-         let on_close = read_panel(id, |panel| panel.on_close.clone()).flatten();
-         // The plugin may have closed it itself in the meantime, and then it
-         // hears no close of the user's.
-         if !close(id) {
-            return;
-         }
-         crate::modal::page_work(move || {
-            if let Some(on_close) = on_close {
-               on_close();
-            }
-            crate::js::ui::closed_floating_panel(id);
-         });
+         dismiss(data as u64);
       }
+   });
+}
+
+/// Closes `id` for the user, telling its plugin unless the plugin had
+/// already closed it itself: then it hears no close of the user's.
+fn dismiss(id: u64) {
+   let on_close = read_panel(id, |panel| panel.on_close.clone()).flatten();
+   if !close(id) {
+      return;
+   }
+   crate::modal::dismiss_page(move || {
+      if let Some(on_close) = on_close {
+         on_close();
+      }
+      crate::js::ui::closed_floating_panel(id);
+   });
+}
+
+/// A press that missed every card, over a panel that closes on one: it
+/// closes that panel and stops, so the press never reaches Discord below it.
+unsafe fn outside_press(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE || !crate::modal::hovered(hitbox, window) {
+         return;
+      }
+      // SAFETY: GPUI hands its live `app` to every mouse listener, as a
+      // modal's backdrop does.
+      unsafe { crate::modal::stop_propagation(app) };
+      dismiss(data as u64);
    });
 }
 

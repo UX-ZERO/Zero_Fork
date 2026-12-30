@@ -161,15 +161,25 @@ pub struct Channel {
    pub flags:           u64,
    pub position:        u32,
    pub last_message_id: Option<String>,
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub recipient_ids:   Vec<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub parent_id:       Option<String>,
 }
 
 /// A channel's row of `read_states`, keyed by the channel.
 #[derive(Serialize, Deserialize)]
 pub struct ReadState {
-   pub ack_message_id: Option<String>,
-   pub mention_count:  u32,
-   pub badge_count:    u32,
-   pub flags:          u64,
+   pub ack_message_id:  Option<String>,
+   /// Often newer than the channel row's own `last_message_id`.
+   pub last_message_id: Option<String>,
+   // Windows 2.0.101989 omits these fields when they are zero.
+   #[serde(default)]
+   pub mention_count:   u32,
+   #[serde(default)]
+   pub badge_count:     u32,
+   #[serde(default)]
+   pub flags:           u64,
 }
 
 /// When a mute ends, `None` for good.
@@ -185,10 +195,11 @@ pub struct ChannelOverride {
    pub mute_config: Option<MuteConfig>,
 }
 
-/// A server's row of `user_guild_settings`.
+/// A row of `user_guild_settings`. Direct messages have a null server id.
 #[derive(Serialize, Deserialize)]
 pub struct GuildSettings {
-   pub guild_id:          String,
+   #[serde(deserialize_with = "Deserialize::deserialize")] // Required even when null.
+   pub guild_id:          Option<String>,
    pub muted:             bool,
    pub mute_config:       Option<MuteConfig>,
    pub channel_overrides: Vec<ChannelOverride>,
@@ -280,5 +291,22 @@ impl Drift {
          what,
          column: err.column(),
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{ReadState, Table};
+
+   #[test]
+   fn read_states_can_omit_zero_counters_and_flags() {
+      let row = r#"{"ack_message_id":"10","last_message_id":"20"}"#;
+      Table::ReadStates.check(row).unwrap();
+      let state: ReadState = serde_json::from_str(row).unwrap();
+      assert_eq!((state.mention_count, state.badge_count, state.flags), (0, 0, 0));
+      let full = r#"{"mention_count":2,"badge_count":1,"flags":4}"#;
+      let state: ReadState = serde_json::from_str(full).unwrap();
+      assert_eq!((state.mention_count, state.badge_count, state.flags), (2, 1, 4));
+      assert!(Table::ReadStates.check(r#"{"mention_count":"bad"}"#).is_err());
    }
 }

@@ -36,8 +36,22 @@ pub(super) const SERVER_INVITE: &str = "https://discord.gg/HuJbSbZctZ";
 pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    root = heading(b, root, "Developer");
    root = b.push_div(root, developer_card(b));
+   if crate::composer::room::supported() {
+      root = heading(b, root, "Chat");
+      let card = b.card(12.0, 16.0, 8.0, 0.20);
+      let switch = b.switch_row(
+         "sunbird-wide-composer",
+         "Expand long drafts",
+         Some("Use the full width below plugin buttons when your message wraps."),
+         crate::config::load().wide_composer,
+         Action::SetWideComposer,
+      );
+      root = b.push_div(root, b.push_div(card, switch));
+   }
    root = heading(b, root, "Startup");
    root = b.push_div(root, startup_card(b));
+   root = heading(b, root, "Appearance");
+   root = b.push_div(root, appearance_card(b));
    root
 }
 
@@ -91,6 +105,26 @@ fn developer_card(b: &Builder) -> RawDiv {
          BtnVariant::Secondary,
          BtnSize::Medium,
          Action::OpenDevTools,
+      ),
+   );
+   dev_card = b.push_div(dev_card, b.divider());
+   let (title, place) = if cfg!(target_os = "macos") {
+      ("Menu Bar Icon", "menu bar")
+   } else {
+      ("Tray Icon", "system tray")
+   };
+   dev_card = b.push_div(
+      dev_card,
+      b.switch_row(
+         "sunbird-tray-icon",
+         title,
+         Some(&format!(
+            "Show Sunbird's menu in the {place}. Without it, use these settings, or {} for \
+             DevTools.",
+            phoenix_ui_desktop::DEVTOOLS_SHORTCUT
+         )),
+         crate::config::load().tray_icon,
+         Action::SetTrayIcon,
       ),
    );
    dev_card = b.push_div(dev_card, b.divider());
@@ -157,7 +191,7 @@ fn startup_card(b: &Builder) -> RawDiv {
       b.switch_row(
          "sunbird-auto-update",
          "Auto-update Sunbird on launch",
-         Some("Download the newest Sunbird loader each time the launcher starts Discord."),
+         Some("Download the newest Sunbird loader and update plugins each time the launcher starts Discord."),
          config.auto_update,
          Action::SetStartupSetting(|config, on| config.auto_update = on),
       ),
@@ -182,6 +216,50 @@ fn startup_card(b: &Builder) -> RawDiv {
       );
    }
    start_card
+}
+
+/// The app icon: what is on, and the buttons that change it.
+fn appearance_card(b: &Builder) -> RawDiv {
+   use crate::config::AppIcon;
+
+   let icon = crate::config::load().icon;
+   let mut card = b.card(12.0, 16.0, 8.0, 0.20);
+   card = b.push_div(
+      card,
+      b.text_block("App Icon", &crate::app_icon::description()),
+   );
+   let mut buttons = b.h_row(8.0, false);
+   buttons = b.push_button(
+      buttons,
+      "sunbird-icon-choose",
+      "Choose Image",
+      BtnVariant::Secondary,
+      BtnSize::Medium,
+      Action::ChooseAppIcon,
+   );
+   // Only the Dock's default is Sunbird's mark, so only there is Discord's a
+   // choice of its own.
+   if cfg!(target_os = "macos") && icon != AppIcon::Discord {
+      buttons = b.push_button(
+         buttons,
+         "sunbird-icon-discord",
+         "Use Discord's",
+         BtnVariant::Secondary,
+         BtnSize::Medium,
+         Action::ResetAppIcon(AppIcon::Discord),
+      );
+   }
+   if icon != AppIcon::Default {
+      buttons = b.push_button(
+         buttons,
+         "sunbird-icon-reset",
+         "Reset",
+         BtnVariant::Secondary,
+         BtnSize::Medium,
+         Action::ResetAppIcon(AppIcon::Default),
+      );
+   }
+   b.push_div(card, buttons)
 }
 
 /// Sunbird's own update check, Discord's own update on Windows and Linux, then the
